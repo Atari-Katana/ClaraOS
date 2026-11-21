@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
@@ -548,40 +548,56 @@ fn resolve_dreadnought_backend(paths: &ClaraPaths, model: &ClaraUiModel) -> Drea
     DreadnoughtBackend::connect_existing("http://127.0.0.1:8080", 4096)
 }
 
+static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+fn tokio_rt() -> &'static tokio::runtime::Runtime {
+    TOKIO_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to initialize tokio runtime")
+    })
+}
+
 async fn query_dreadnought(
     backend: Arc<DreadnoughtBackend>,
     model_name: String,
     sys_prompt: String,
     user_msg: String,
 ) -> std::result::Result<String, String> {
-    let (_tx, rx) = watch::channel(false);
-    let req = GenerateRequest {
-        model: model_name,
-        messages: vec![ChatMessage::system(sys_prompt), ChatMessage::user(user_msg)],
-        max_tokens: 256,
-        temperature: 0.4,
-        stop_token_ids: Vec::new(),
-        priority: clara_inference::InferencePriority::UserInterrupt,
-        timeout: StdDuration::from_secs(60),
-    };
+    let handle = tokio_rt().spawn(async move {
+        let (_tx, rx) = watch::channel(false);
+        let req = GenerateRequest {
+            model: model_name,
+            messages: vec![ChatMessage::system(sys_prompt), ChatMessage::user(user_msg)],
+            max_tokens: 256,
+            temperature: 0.4,
+            stop_token_ids: Vec::new(),
+            priority: clara_inference::InferencePriority::UserInterrupt,
+            timeout: StdDuration::from_secs(60),
+        };
 
-    match backend.generate(&req, rx.clone()).await {
-        Ok(resp) => Ok(resp.content),
-        Err(first_err) => {
-            // If we were configured with a local Dreadnought binary that isn't started yet, start it once.
-            if backend.start().await.is_ok() {
-                backend
-                    .generate(&req, rx)
-                    .await
-                    .map(|r| r.content)
-                    .map_err(|e| e.to_string())
-            } else {
-                Err(format!(
-                    "{first_err}. Start Dreadnought (or set DREADNOUGHT_URL / DREADNOUGHT_BIN + CLARA_MODEL)."
-                ))
+        match backend.generate(&req, rx.clone()).await {
+            Ok(resp) => Ok(resp.content),
+            Err(first_err) => {
+                if backend.start().await.is_ok() {
+                    backend
+                        .generate(&req, rx)
+                        .await
+                        .map(|r| r.content)
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err(format!(
+                        "{first_err}. Start Dreadnought (or set DREADNOUGHT_URL / DREADNOUGHT_BIN + CLARA_MODEL)."
+                    ))
+                }
             }
         }
-    }
+    });
+
+    handle
+        .await
+        .map_err(|e| format!("inference task join error: {e}"))?
 }
 
 fn main() -> ExitCode {
