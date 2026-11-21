@@ -1,0 +1,22 @@
+[package]
+name = "clara-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Capability-based Bubblewrap sandbox and default-deny computer autonomy (Stage 9)"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+clara-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

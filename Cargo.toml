@@ -10,6 +10,7 @@ members = [
     "crates/clara-uto",
     "crates/clara-curiosity",
     "crates/clara-projects",
+    "crates/clara-sandbox",
     "crates/clara-daemon",
     "crates/clara-bench",
 ]
@@ -32,6 +33,7 @@ clara-bureau = { path = "crates/clara-bureau" }
 clara-uto = { path = "crates/clara-uto" }
 clara-curiosity = { path = "crates/clara-curiosity" }
 clara-projects = { path = "crates/clara-projects" }
+clara-sandbox = { path = "crates/clara-sandbox" }
 
 # HTTP / Streaming
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
