@@ -14,6 +14,7 @@ members = [
     "crates/clara-observatory",
     "crates/clara-conversation",
     "crates/clara-ui",
+    "crates/clara-voice",
     "crates/clara-daemon",
     "crates/clara-bench",
 ]
@@ -40,6 +41,7 @@ clara-sandbox = { path = "crates/clara-sandbox" }
 clara-observatory = { path = "crates/clara-observatory" }
 clara-conversation = { path = "crates/clara-conversation" }
 clara-ui = { path = "crates/clara-ui" }
+clara-voice = { path = "crates/clara-voice" }
 iced = "0.13"
 sha2 = "0.10"
 

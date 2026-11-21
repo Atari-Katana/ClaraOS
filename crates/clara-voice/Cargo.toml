@@ -1,0 +1,22 @@
+[package]
+name = "clara-voice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Optional local native STT/TTS voice pipeline with natural pacing and barge-in interruption (Stage 13)"
+
+[lints]
+workspace = true
+
+[dependencies]
+clara-conversation = { workspace = true }
+clara-core = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+clara-inference = { workspace = true }
+clara-memory = { workspace = true }
+clara-supervisor = { workspace = true }

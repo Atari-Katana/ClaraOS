@@ -880,6 +880,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "clara-voice"
+version = "0.1.0"
+dependencies = [
+ "clara-conversation",
+ "clara-core",
+ "clara-inference",
+ "clara-memory",
+ "clara-supervisor",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "clipboard-win"
 version = "5.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
