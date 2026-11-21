@@ -227,6 +227,9 @@ impl ClaraApp {
     }
 
     fn view_permissions(&self) -> Element<'_, Message> {
+        let r = &self.model.resources;
+        let fmt_mib = |v: Option<u64>| v.map_or_else(|| "N/A".to_string(), |m| format!("{m} MiB"));
+
         column![
             text("Resources & Safety Permissions").size(18),
             text(format!(
@@ -240,6 +243,18 @@ impl ClaraApp {
             text(format!(
                 "Max RAM Budget: {} MiB",
                 self.model.config.limits.max_ram_mib
+            )),
+            text(format!(
+                "Host RAM — Used: {} | Available: {} | Total: {}",
+                fmt_mib(r.ram_used_mib),
+                fmt_mib(r.ram_available_mib),
+                fmt_mib(r.ram_total_mib)
+            )),
+            text(format!(
+                "GPU VRAM — Used: {} | Available: {} | Total: {}",
+                fmt_mib(r.vram_used_mib),
+                fmt_mib(r.vram_available_mib),
+                fmt_mib(r.vram_total_mib)
             )),
             text(format!(
                 "Emergency Stop Active: {}",

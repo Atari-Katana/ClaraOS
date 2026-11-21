@@ -53,6 +53,87 @@ impl UiTab {
     }
 }
 
+/// Live host RAM and GPU VRAM telemetry (in MiB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResourceTelemetry {
+    pub ram_used_mib: Option<u64>,
+    pub ram_available_mib: Option<u64>,
+    pub ram_total_mib: Option<u64>,
+    pub vram_used_mib: Option<u64>,
+    pub vram_available_mib: Option<u64>,
+    pub vram_total_mib: Option<u64>,
+}
+
+impl ResourceTelemetry {
+    /// Sample current host RAM from `/proc/meminfo` and GPU VRAM from `nvidia-smi`.
+    #[must_use]
+    pub fn sample() -> Self {
+        let (ram_used_mib, ram_available_mib, ram_total_mib) = read_proc_meminfo_mib();
+        let (vram_used_mib, vram_available_mib, vram_total_mib) = query_nvidia_vram_mib();
+        Self {
+            ram_used_mib,
+            ram_available_mib,
+            ram_total_mib,
+            vram_used_mib,
+            vram_available_mib,
+            vram_total_mib,
+        }
+    }
+}
+
+fn read_proc_meminfo_mib() -> (Option<u64>, Option<u64>, Option<u64>) {
+    let Ok(contents) = std::fs::read_to_string("/proc/meminfo") else {
+        return (None, None, None);
+    };
+    let mut total_kib = None;
+    let mut avail_kib = None;
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    match (total_kib, avail_kib) {
+        (Some(tot), Some(avail)) => {
+            let used_mib = tot.saturating_sub(avail) / 1024;
+            (Some(used_mib), Some(avail / 1024), Some(tot / 1024))
+        }
+        (Some(tot), None) => (None, None, Some(tot / 1024)),
+        _ => (None, None, None),
+    }
+}
+
+fn query_nvidia_vram_mib() -> (Option<u64>, Option<u64>, Option<u64>) {
+    let Ok(out) = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=memory.used,memory.free,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    else {
+        return (None, None, None);
+    };
+    if !out.status.success() {
+        return (None, None, None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(first_line) = text.lines().next() else {
+        return (None, None, None);
+    };
+    let mut parts = first_line.split(',').map(|s| s.trim().parse::<u64>().ok());
+    let used = parts.next().flatten();
+    let free = parts.next().flatten();
+    let total = parts.next().flatten();
+    (used, free, total)
+}
+
 /// Live synchronized UI model.
 pub struct ClaraUiModel {
     pub config: ClaraConfig,
@@ -76,6 +157,7 @@ pub struct ClaraUiModel {
     pub memory_results: Vec<String>,
 
     pub observatory_summary: LongitudinalSummary,
+    pub resources: ResourceTelemetry,
     pub status_banner: String,
 }
 
@@ -113,6 +195,7 @@ impl ClaraUiModel {
             memory_query: String::new(),
             memory_results: Vec::new(),
             observatory_summary: LongitudinalSummary::default(),
+            resources: ResourceTelemetry::default(),
             status_banner: "Synchronized".to_string(),
         };
         model.refresh()?;
@@ -132,6 +215,7 @@ impl ClaraUiModel {
             .temporal_store
             .query_events_in_range(now - Duration::days(1), now + Duration::days(14))?;
         self.observatory_summary = self.observatory_store.longitudinal_summary()?;
+        self.resources = ResourceTelemetry::sample();
         Ok(())
     }
 
@@ -261,6 +345,8 @@ mod tests {
         let paths = ClaraPaths::resolve_with_env(&env).unwrap();
         let mut model = ClaraUiModel::open(&paths).unwrap();
         assert!(!model.emergency_stopped);
+        assert!(model.resources.ram_used_mib.is_some());
+        assert!(model.resources.ram_available_mib.is_some());
 
         model.new_task_title = "Review Stage 12 UI".into();
         model.add_user_task().unwrap();
