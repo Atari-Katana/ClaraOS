@@ -4,6 +4,7 @@ members = [
     "crates/clara-core",
     "crates/clara-supervisor",
     "crates/clara-inference",
+    "crates/clara-memory",
     "crates/clara-daemon",
     "crates/clara-bench",
 ]
@@ -20,13 +21,16 @@ description = "Clara OS — Persistent autonomous cognitive system in pure Rust"
 clara-core = { path = "crates/clara-core" }
 clara-supervisor = { path = "crates/clara-supervisor" }
 clara-inference = { path = "crates/clara-inference" }
+clara-memory = { path = "crates/clara-memory" }
 
 # HTTP / Streaming
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 futures-util = "0.3"
 
-# Durable storage
-rusqlite = { version = "0.32", features = ["bundled"] }
+# Durable storage, graph & vector index (Amendment 002)
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+petgraph = "0.8"
+usearch = "2.26"
 
 # Async runtime & concurrency
 tokio = { version = "1.41", features = ["full"] }
