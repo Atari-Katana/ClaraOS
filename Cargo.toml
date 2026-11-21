@@ -6,6 +6,7 @@ members = [
     "crates/clara-inference",
     "crates/clara-memory",
     "crates/clara-cognition",
+    "crates/clara-bureau",
     "crates/clara-daemon",
     "crates/clara-bench",
 ]
@@ -24,6 +25,7 @@ clara-supervisor = { path = "crates/clara-supervisor" }
 clara-inference = { path = "crates/clara-inference" }
 clara-memory = { path = "crates/clara-memory" }
 clara-cognition = { path = "crates/clara-cognition" }
+clara-bureau = { path = "crates/clara-bureau" }
 
 # HTTP / Streaming
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }

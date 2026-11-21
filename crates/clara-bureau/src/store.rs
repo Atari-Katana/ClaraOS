@@ -1,0 +1,373 @@
+//! Durable `SQLite` WAL persistence and append-only audit trail for the Bureau.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use chrono::{DateTime, Utc};
+use clara_core::temporal::RecordId;
+use rusqlite::{params, Connection, OptionalExtension};
+use uuid::Uuid;
+
+use crate::error::{BureauError, Result};
+use crate::types::{AgentLifecycle, AgentResult, BureauRole, BureauTaskSpec, ToolCapability};
+
+/// Stored task record in the Bureau database.
+#[derive(Debug, Clone)]
+pub struct StoredBureauTask {
+    pub spec: BureauTaskSpec,
+    pub lifecycle: AgentLifecycle,
+    pub attempts: u32,
+    pub result: Option<AgentResult>,
+}
+
+/// Durable `SQLite` store for Bureau tasks, checkpoints, and audit trails.
+pub struct BureauStore {
+    conn: Mutex<Connection>,
+}
+
+impl BureauStore {
+    /// Open or create a durable Bureau store at `db_path`.
+    pub fn open(db_path: &Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| clara_core::ClaraError::Io {
+                path: parent.display().to_string(),
+                source,
+            })?;
+        }
+        let conn = Connection::open(db_path)?;
+        Self::init(conn)
+    }
+
+    /// Open an in-memory Bureau store for isolated tests.
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS bureau_tasks (
+                id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                allowed_tools_json TEXT NOT NULL,
+                max_tokens INTEGER NOT NULL,
+                deadline TEXT NOT NULL,
+                parent_task_id TEXT,
+                max_retries INTEGER NOT NULL,
+                lifecycle TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                result_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS bureau_checkpoints (
+                task_id TEXT PRIMARY KEY REFERENCES bureau_tasks(id) ON DELETE CASCADE,
+                step INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS bureau_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                event TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                recorded_at TEXT NOT NULL
+            );",
+        )?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Insert a newly created Bureau task.
+    pub fn insert_task(&self, spec: &BureauTaskSpec, now: DateTime<Utc>) -> Result<()> {
+        let conn = self.conn.lock().expect("bureau store poisoned");
+        let tools_json = serde_json::to_string(&spec.allowed_tools)?;
+        let now_str = now.to_rfc3339();
+        conn.execute(
+            "INSERT INTO bureau_tasks (
+                id, role, goal, allowed_tools_json, max_tokens, deadline,
+                parent_task_id, max_retries, lifecycle, attempts, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?10)",
+            params![
+                spec.id.to_string(),
+                spec.role.as_str(),
+                spec.goal,
+                tools_json,
+                spec.max_tokens,
+                spec.deadline.to_rfc3339(),
+                spec.parent_task_id.map(|p| p.to_string()),
+                spec.max_retries,
+                AgentLifecycle::Created.as_str(),
+                now_str,
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO bureau_audit (task_id, event, detail, recorded_at) VALUES (?1, 'created', ?2, ?3)",
+            params![spec.id.to_string(), spec.goal, now_str],
+        )?;
+        Ok(())
+    }
+
+    /// Transition task lifecycle with validation and append-only audit entry.
+    pub fn transition(
+        &self,
+        task_id: RecordId,
+        next: AgentLifecycle,
+        detail: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("bureau store poisoned");
+        let tx = conn.transaction()?;
+        let cur_str: Option<String> = tx
+            .query_row(
+                "SELECT lifecycle FROM bureau_tasks WHERE id = ?1",
+                params![task_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cur_s) = cur_str else {
+            return Err(BureauError::NotFound(task_id.to_string()));
+        };
+        let cur = AgentLifecycle::from_db_str(&cur_s).unwrap_or(AgentLifecycle::Created);
+        if cur != next && !cur.can_transition_to(next) {
+            return Err(BureauError::InvalidTransition {
+                from: cur,
+                to: next,
+            });
+        }
+        let now_str = now.to_rfc3339();
+        tx.execute(
+            "UPDATE bureau_tasks SET lifecycle = ?1, updated_at = ?2 WHERE id = ?3",
+            params![next.as_str(), now_str, task_id.to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO bureau_audit (task_id, event, detail, recorded_at) VALUES (?1, ?2, ?3, ?4)",
+            params![task_id.to_string(), next.as_str(), detail, now_str],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Claim the oldest `Queued` task and transition it to `Running`.
+    pub fn claim_next_queued(&self, now: DateTime<Utc>) -> Result<Option<StoredBureauTask>> {
+        type TaskRow = (
+            String,
+            String,
+            String,
+            String,
+            usize,
+            String,
+            Option<String>,
+            u32,
+            u32,
+            Option<String>,
+        );
+        let mut conn = self.conn.lock().expect("bureau store poisoned");
+        let tx = conn.transaction()?;
+        let row: Option<TaskRow> = tx
+            .query_row(
+                "SELECT id, role, goal, allowed_tools_json, max_tokens, deadline,
+                        parent_task_id, max_retries, attempts, result_json
+                 FROM bureau_tasks
+                 WHERE lifecycle = 'queued'
+                 ORDER BY created_at ASC
+                 LIMIT 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((
+            id_s,
+            role_s,
+            goal,
+            tools_json,
+            max_tokens,
+            deadline_s,
+            parent_s,
+            max_retries,
+            attempts,
+            res_json,
+        )) = row
+        else {
+            return Ok(None);
+        };
+
+        let now_str = now.to_rfc3339();
+        tx.execute(
+            "UPDATE bureau_tasks SET lifecycle = 'running', attempts = attempts + 1, updated_at = ?1 WHERE id = ?2",
+            params![now_str, id_s],
+        )?;
+        tx.execute(
+            "INSERT INTO bureau_audit (task_id, event, detail, recorded_at) VALUES (?1, 'running', 'claimed by worker', ?2)",
+            params![id_s, now_str],
+        )?;
+        tx.commit()?;
+
+        let id = RecordId(Uuid::parse_str(&id_s).unwrap_or_default());
+        let role = BureauRole::from_db_str(&role_s).unwrap_or(BureauRole::Researcher);
+        let allowed_tools: Vec<ToolCapability> = serde_json::from_str(&tools_json)?;
+        let deadline =
+            DateTime::parse_from_rfc3339(&deadline_s).map_or(now, |d| d.with_timezone(&Utc));
+        let parent_task_id = parent_s
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s).ok().map(RecordId));
+        let result = res_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<AgentResult>(s).ok());
+
+        Ok(Some(StoredBureauTask {
+            spec: BureauTaskSpec {
+                id,
+                role,
+                goal,
+                allowed_tools,
+                max_tokens,
+                deadline,
+                parent_task_id,
+                max_retries,
+            },
+            lifecycle: AgentLifecycle::Running,
+            attempts: attempts + 1,
+            result,
+        }))
+    }
+
+    /// Save final structured result on a task.
+    pub fn save_result(
+        &self,
+        task_id: RecordId,
+        result: &AgentResult,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("bureau store poisoned");
+        let json = serde_json::to_string(result)?;
+        conn.execute(
+            "UPDATE bureau_tasks SET result_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![json, now.to_rfc3339(), task_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Save or update a task checkpoint.
+    pub fn save_checkpoint(
+        &self,
+        task_id: RecordId,
+        step: u32,
+        payload_json: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("bureau store poisoned");
+        conn.execute(
+            "INSERT INTO bureau_checkpoints (task_id, step, payload_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(task_id) DO UPDATE SET
+                step = excluded.step,
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at",
+            params![task_id.to_string(), step, payload_json, now.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Recover any `Running` or `Verifying` tasks after a crash back to `Queued`.
+    pub fn recover_interrupted(&self, now: DateTime<Utc>) -> Result<usize> {
+        let mut conn = self.conn.lock().expect("bureau store poisoned");
+        let tx = conn.transaction()?;
+        let now_str = now.to_rfc3339();
+        let count = tx.execute(
+            "UPDATE bureau_tasks SET lifecycle = 'queued', updated_at = ?1
+             WHERE lifecycle IN ('running', 'verifying')",
+            params![now_str],
+        )?;
+        if count > 0 {
+            tx.execute(
+                "INSERT INTO bureau_audit (task_id, event, detail, recorded_at)
+                 VALUES ('system', 'recovering', ?1, ?2)",
+                params![format!("requeued {count} interrupted tasks"), now_str],
+            )?;
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Record an audit event (e.g., tool call or escalation denial).
+    pub fn audit(
+        &self,
+        task_id: RecordId,
+        event: &str,
+        detail: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("bureau store poisoned");
+        conn.execute(
+            "INSERT INTO bureau_audit (task_id, event, detail, recorded_at) VALUES (?1, ?2, ?3, ?4)",
+            params![task_id.to_string(), event, detail, now.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Fetch current lifecycle state of a task.
+    pub fn get_lifecycle(&self, task_id: RecordId) -> Result<Option<AgentLifecycle>> {
+        let conn = self.conn.lock().expect("bureau store poisoned");
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT lifecycle FROM bureau_tasks WHERE id = ?1",
+                params![task_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.as_deref().and_then(AgentLifecycle::from_db_str))
+    }
+
+    /// Fetch stored result of a task.
+    pub fn get_result(&self, task_id: RecordId) -> Result<Option<AgentResult>> {
+        let conn = self.conn.lock().expect("bureau store poisoned");
+        let val: Option<Option<String>> = conn
+            .query_row(
+                "SELECT result_json FROM bureau_tasks WHERE id = ?1",
+                params![task_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val
+            .flatten()
+            .and_then(|s| serde_json::from_str::<AgentResult>(&s).ok()))
+    }
+
+    /// Count audit entries for a task.
+    pub fn audit_count(&self, task_id: RecordId) -> Result<usize> {
+        let conn = self.conn.lock().expect("bureau store poisoned");
+        let count: usize = conn.query_row(
+            "SELECT COUNT(*) FROM bureau_audit WHERE task_id = ?1",
+            params![task_id.to_string()],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+}

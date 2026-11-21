@@ -251,6 +251,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "clara-bureau"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clara-core",
+ "clara-inference",
+ "clara-memory",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "clara-cognition"
 version = "0.1.0"
 dependencies = [

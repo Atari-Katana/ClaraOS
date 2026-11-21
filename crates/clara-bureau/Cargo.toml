@@ -1,0 +1,26 @@
+[package]
+name = "clara-bureau"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native Rust Bureau dynamic agent pool, policy engine, and verification pipeline (Stage 5)"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+clara-core = { workspace = true }
+clara-inference = { workspace = true }
+clara-memory = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
