@@ -137,7 +137,7 @@ impl Default for InferenceConfig {
         Self {
             engine: "dreadnought".to_string(),
             dreadnought_endpoint: None,
-            default_model: None,
+            default_model: Some("Qwen3.8-27B-UD-IQ3_XXS.gguf".to_string()),
             max_queued_requests: 16,
         }
     }

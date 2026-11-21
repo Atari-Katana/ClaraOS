@@ -61,7 +61,7 @@ impl DreadnoughtConfig {
             target_model,
             draft_model: None,
             max_ctx,
-            startup_timeout: Duration::from_secs(60),
+            startup_timeout: Duration::from_secs(180),
         })
     }
 }

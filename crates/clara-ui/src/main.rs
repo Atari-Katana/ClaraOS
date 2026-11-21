@@ -537,12 +537,15 @@ fn resolve_dreadnought_backend(paths: &ClaraPaths, model: &ClaraUiModel) -> Drea
                 .map(PathBuf::from)
         });
 
-    if let Ok(mut cfg) = DreadnoughtConfig::isolated(&paths.state_dir, model_path, 4096) {
+    if let Ok(mut cfg) = DreadnoughtConfig::isolated(&paths.state_dir, model_path.clone(), 4096) {
         if let Ok(bin) = std::env::var("DREADNOUGHT_BIN") {
             if !bin.trim().is_empty() {
                 cfg.binary_path = PathBuf::from(bin);
                 return DreadnoughtBackend::new(cfg);
             }
+        }
+        if model_path.as_ref().is_some_and(|p| p.exists()) {
+            return DreadnoughtBackend::new(cfg);
         }
     }
     DreadnoughtBackend::connect_existing("http://127.0.0.1:8080", 4096)
@@ -574,7 +577,7 @@ async fn query_dreadnought(
             temperature: 0.4,
             stop_token_ids: Vec::new(),
             priority: clara_inference::InferencePriority::UserInterrupt,
-            timeout: StdDuration::from_secs(60),
+            timeout: StdDuration::from_secs(120),
         };
 
         match backend.generate(&req, rx.clone()).await {
