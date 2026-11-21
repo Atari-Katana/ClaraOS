@@ -636,10 +636,17 @@ name = "clara-bench"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "clara-bureau",
+ "clara-conversation",
  "clara-core",
+ "clara-curiosity",
  "clara-inference",
  "clara-memory",
+ "clara-observatory",
+ "clara-projects",
+ "clara-sandbox",
  "clara-supervisor",
+ "clara-ui",
  "clara-uto",
  "criterion",
  "serde_json",

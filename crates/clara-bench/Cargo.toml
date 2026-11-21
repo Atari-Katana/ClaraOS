@@ -11,10 +11,17 @@ workspace = true
 
 [dependencies]
 chrono = { workspace = true }
+clara-bureau = { workspace = true }
+clara-conversation = { workspace = true }
 clara-core = { workspace = true }
+clara-curiosity = { workspace = true }
 clara-inference = { workspace = true }
 clara-memory = { workspace = true }
+clara-observatory = { workspace = true }
+clara-projects = { workspace = true }
+clara-sandbox = { workspace = true }
 clara-supervisor = { workspace = true }
+clara-ui = { workspace = true }
 clara-uto = { workspace = true }
 criterion = { workspace = true }
 serde_json = { workspace = true }
