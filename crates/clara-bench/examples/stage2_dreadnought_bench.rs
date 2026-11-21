@@ -24,6 +24,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() {
     let bin = std::env::var("DREADNOUGHT_BIN").expect("set DREADNOUGHT_BIN");
     let model = std::env::var("CLARA_TEST_MODEL").expect("set CLARA_TEST_MODEL");
@@ -32,6 +33,16 @@ async fn main() {
     let mut cfg =
         DreadnoughtConfig::isolated(tmp.path(), Some(PathBuf::from(&model)), 2048).unwrap();
     cfg.binary_path = PathBuf::from(bin);
+    if let Ok(draft) = std::env::var("CLARA_DRAFT_MODEL") {
+        if !draft.trim().is_empty() {
+            cfg.draft_model = Some(PathBuf::from(draft));
+            cfg.spec_enabled = true;
+            cfg.spec_depth = std::env::var("CLARA_SPEC_DEPTH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2);
+        }
+    }
 
     let backend = DreadnoughtBackend::new(cfg);
     let mem_before = backend.memory_telemetry().await;

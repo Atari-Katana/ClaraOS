@@ -538,6 +538,14 @@ fn resolve_dreadnought_backend(paths: &ClaraPaths, model: &ClaraUiModel) -> Drea
         });
 
     if let Ok(mut cfg) = DreadnoughtConfig::isolated(&paths.state_dir, model_path.clone(), 4096) {
+        cfg.draft_model = model
+            .config
+            .inference
+            .draft_model
+            .as_ref()
+            .map(PathBuf::from);
+        cfg.spec_enabled = model.config.inference.spec_enabled;
+        cfg.spec_depth = model.config.inference.spec_depth;
         if let Ok(bin) = std::env::var("DREADNOUGHT_BIN") {
             if !bin.trim().is_empty() {
                 cfg.binary_path = PathBuf::from(bin);

@@ -36,6 +36,10 @@ pub struct DreadnoughtConfig {
     pub target_model: Option<PathBuf>,
     /// Optional draft model path for speculative decoding.
     pub draft_model: Option<PathBuf>,
+    /// Enable speculative decoding when `draft_model` is set.
+    pub spec_enabled: bool,
+    /// Speculative draft depth (`1..=7`).
+    pub spec_depth: usize,
     /// Maximum context length enforced by Dreadnought (`DREADNOUGHT_MAX_CTX`).
     pub max_ctx: usize,
     /// Maximum time to wait for `/health` on startup.
@@ -60,6 +64,8 @@ impl DreadnoughtConfig {
             data_dir: state_root.join("dreadnought-state"),
             target_model,
             draft_model: None,
+            spec_enabled: false,
+            spec_depth: 2,
             max_ctx,
             startup_timeout: Duration::from_secs(180),
         })
@@ -163,6 +169,8 @@ impl DreadnoughtBackend {
             data_dir: PathBuf::from(".dreadnought-state"),
             target_model: None,
             draft_model: None,
+            spec_enabled: false,
+            spec_depth: 2,
             max_ctx,
             startup_timeout: Duration::from_secs(30),
         };
@@ -196,6 +204,14 @@ impl DreadnoughtBackend {
         }
         if let Some(ref draft) = cfg.draft_model {
             cmd.env("DREADNOUGHT_DRAFT_MODEL", draft);
+            cmd.env(
+                "DREADNOUGHT_SPEC_ENABLED",
+                if cfg.spec_enabled { "1" } else { "0" },
+            );
+            cmd.env(
+                "DREADNOUGHT_SPEC_DEPTH",
+                cfg.spec_depth.clamp(1, 7).to_string(),
+            );
         }
 
         let started = Instant::now();

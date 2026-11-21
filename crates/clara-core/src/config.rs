@@ -128,8 +128,21 @@ pub struct InferenceConfig {
     pub dreadnought_endpoint: Option<String>,
     /// Optional model identifier or relative path within `$CLARA_DATA_HOME/models`.
     pub default_model: Option<String>,
+    /// Optional draft model for speculative decoding (when supported by target & engine).
+    #[serde(default)]
+    pub draft_model: Option<String>,
+    /// Enable speculative decoding when `draft_model` is configured.
+    #[serde(default)]
+    pub spec_enabled: bool,
+    /// Speculative draft tree depth (`1..=7`, default `2`).
+    #[serde(default = "default_spec_depth")]
+    pub spec_depth: usize,
     /// Maximum concurrent inference requests queued by the supervisor.
     pub max_queued_requests: usize,
+}
+
+const fn default_spec_depth() -> usize {
+    2
 }
 
 impl Default for InferenceConfig {
@@ -138,6 +151,9 @@ impl Default for InferenceConfig {
             engine: "dreadnought".to_string(),
             dreadnought_endpoint: None,
             default_model: Some("Qwen3.8-27B-UD-IQ3_XXS.gguf".to_string()),
+            draft_model: None,
+            spec_enabled: false,
+            spec_depth: default_spec_depth(),
             max_queued_requests: 16,
         }
     }
