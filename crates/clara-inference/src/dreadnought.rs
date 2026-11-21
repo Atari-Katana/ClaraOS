@@ -149,6 +149,31 @@ impl DreadnoughtBackend {
         }
     }
 
+    /// Connect to an already-running Dreadnought HTTP server (e.g. `http://127.0.0.1:8080`).
+    #[must_use]
+    pub fn connect_existing(base_url: impl Into<String>, max_ctx: usize) -> Self {
+        let url = base_url.into();
+        let cfg = DreadnoughtConfig {
+            binary_path: PathBuf::from("dreadnought"),
+            bind_addr: url
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .to_string(),
+            unix_socket: PathBuf::from("dreadnought.sock"),
+            data_dir: PathBuf::from(".dreadnought-state"),
+            target_model: None,
+            draft_model: None,
+            max_ctx,
+            startup_timeout: Duration::from_secs(30),
+        };
+        Self {
+            config: Mutex::new(cfg),
+            child: Mutex::new(None),
+            http: reqwest::Client::new(),
+            base_url: Mutex::new(url),
+        }
+    }
+
     /// Start Dreadnought and wait until `/health` reports `"ok"`.
     /// Returns cold-load duration in milliseconds.
     pub async fn start(&self) -> Result<f64> {

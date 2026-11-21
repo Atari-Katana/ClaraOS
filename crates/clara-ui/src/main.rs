@@ -1,19 +1,26 @@
 //! Entrypoint for the `clara-ui` native Rust desktop application (Iced).
 
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
-use chrono::Duration;
-use clara_core::temporal::RecordId;
+use chrono::{Duration, Utc};
+use clara_core::temporal::{Actor, RecordId};
 use clara_core::ClaraPaths;
+use clara_inference::{ChatMessage, DreadnoughtBackend, DreadnoughtConfig, GenerateRequest};
+use clara_memory::{AccessClass, MemoryClass, NewMemory, VerificationStatus};
 use clara_ui::{ClaraUiModel, UiTab};
 use iced::widget::{button, column, container, row, scrollable, text, text_input};
 use iced::{Element, Length, Task, Theme};
+use tokio::sync::watch;
 
 #[derive(Debug, Clone)]
 enum Message {
     SelectTab(UiTab),
     ChatInputChanged(String),
     SendChat,
+    ChatReplyReceived(std::result::Result<String, String>),
     TaskTitleChanged(String),
     AddTask,
     EventTitleChanged(String),
@@ -34,20 +41,31 @@ enum Message {
 
 struct ClaraApp {
     model: ClaraUiModel,
+    backend: Arc<DreadnoughtBackend>,
+    thinking: bool,
 }
 
 impl ClaraApp {
     fn new() -> (Self, Task<Message>) {
         let paths = ClaraPaths::resolve().expect("failed to resolve ClaraPaths");
         let model = ClaraUiModel::open(&paths).expect("failed to open ClaraUiModel");
-        (Self { model }, Task::none())
+        let backend = Arc::new(resolve_dreadnought_backend(&paths, &model));
+        (
+            Self {
+                model,
+                backend,
+                thinking: false,
+            },
+            Task::none(),
+        )
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SelectTab(tab) => self.model.active_tab = tab,
             Message::ChatInputChanged(s) => self.model.chat_input = s,
-            Message::SendChat => self.model.send_chat(),
+            Message::SendChat => return self.handle_send_chat(),
+            Message::ChatReplyReceived(res) => self.handle_chat_reply(res),
             Message::TaskTitleChanged(s) => self.model.new_task_title = s,
             Message::AddTask => {
                 if let Err(err) = self.model.add_user_task() {
@@ -106,6 +124,96 @@ impl ClaraApp {
             }
         }
         Task::none()
+    }
+
+    fn handle_send_chat(&mut self) -> Task<Message> {
+        if self.thinking {
+            return Task::none();
+        }
+        let msg = self.model.chat_input.trim().to_string();
+        if msg.is_empty() {
+            return Task::none();
+        }
+        self.model.chat_log.push(("User".to_string(), msg.clone()));
+        self.model.chat_input.clear();
+
+        if self.model.emergency_stopped {
+            self.model.chat_log.push((
+                "Clara Pennington".to_string(),
+                "System is in EMERGENCY STOP (Suspended). Clear emergency stop to resume."
+                    .to_string(),
+            ));
+            return Task::none();
+        }
+
+        let mem_hits = self
+            .model
+            .memory_engine
+            .search_semantic(&msg, 4, AccessClass::Internal, false, None)
+            .unwrap_or_default();
+        let mut sys_prompt = String::from(
+            "You are Clara Pennington, a persistent autonomous cognitive system running locally on Clara OS. Be concise, honest, and helpful.",
+        );
+        if !mem_hits.is_empty() {
+            sys_prompt.push_str("\nRelevant memories:\n");
+            for h in mem_hits {
+                sys_prompt.push_str("- ");
+                sys_prompt.push_str(&h.record.content);
+                sys_prompt.push('\n');
+            }
+        }
+
+        self.thinking = true;
+        self.model.status_banner = "Thinking via Dreadnought...".to_string();
+        let backend = Arc::clone(&self.backend);
+        let model_name = self
+            .model
+            .config
+            .inference
+            .default_model
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+
+        Task::perform(
+            async move { query_dreadnought(backend, model_name, sys_prompt, msg).await },
+            Message::ChatReplyReceived,
+        )
+    }
+
+    fn handle_chat_reply(&mut self, res: std::result::Result<String, String>) {
+        self.thinking = false;
+        match res {
+            Ok(reply) => {
+                let _ = self.model.memory_engine.write_record(NewMemory {
+                    memory_class: MemoryClass::Episodic,
+                    content: format!("Clara: {reply}"),
+                    subject_key: None,
+                    actor: Actor::Clara,
+                    source_provenance: "clara_ui_chat".into(),
+                    untrusted_source: false,
+                    observed_at: Utc::now(),
+                    valid_from: None,
+                    valid_until: None,
+                    confidence: 1.0,
+                    verification_status: VerificationStatus::Verified,
+                    access_class: AccessClass::Internal,
+                    project_id: None,
+                    event_id: None,
+                    idempotency_key: None,
+                });
+                self.model
+                    .chat_log
+                    .push(("Clara Pennington".to_string(), reply));
+                self.model.status_banner = "Synchronized".to_string();
+            }
+            Err(err) => {
+                self.model.chat_log.push((
+                    "Clara Pennington".to_string(),
+                    format!("[Inference error] {err}"),
+                ));
+                self.model.status_banner = "Inference unavailable".to_string();
+            }
+        }
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -401,6 +509,78 @@ impl ClaraApp {
         ]
         .spacing(6)
         .into()
+    }
+}
+
+fn resolve_dreadnought_backend(paths: &ClaraPaths, model: &ClaraUiModel) -> DreadnoughtBackend {
+    if let Ok(url) = std::env::var("DREADNOUGHT_URL") {
+        if !url.trim().is_empty() {
+            return DreadnoughtBackend::connect_existing(url, 4096);
+        }
+    }
+    if let Some(ref endpoint) = model.config.inference.dreadnought_endpoint {
+        if !endpoint.trim().is_empty() {
+            return DreadnoughtBackend::connect_existing(endpoint.clone(), 4096);
+        }
+    }
+    let model_path = std::env::var("CLARA_MODEL")
+        .or_else(|_| std::env::var("CLARA_TEST_MODEL"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            model
+                .config
+                .inference
+                .default_model
+                .as_ref()
+                .map(PathBuf::from)
+        });
+
+    if let Ok(mut cfg) = DreadnoughtConfig::isolated(&paths.state_dir, model_path, 4096) {
+        if let Ok(bin) = std::env::var("DREADNOUGHT_BIN") {
+            if !bin.trim().is_empty() {
+                cfg.binary_path = PathBuf::from(bin);
+                return DreadnoughtBackend::new(cfg);
+            }
+        }
+    }
+    DreadnoughtBackend::connect_existing("http://127.0.0.1:8080", 4096)
+}
+
+async fn query_dreadnought(
+    backend: Arc<DreadnoughtBackend>,
+    model_name: String,
+    sys_prompt: String,
+    user_msg: String,
+) -> std::result::Result<String, String> {
+    let (_tx, rx) = watch::channel(false);
+    let req = GenerateRequest {
+        model: model_name,
+        messages: vec![ChatMessage::system(sys_prompt), ChatMessage::user(user_msg)],
+        max_tokens: 256,
+        temperature: 0.4,
+        stop_token_ids: Vec::new(),
+        priority: clara_inference::InferencePriority::UserInterrupt,
+        timeout: StdDuration::from_secs(60),
+    };
+
+    match backend.generate(&req, rx.clone()).await {
+        Ok(resp) => Ok(resp.content),
+        Err(first_err) => {
+            // If we were configured with a local Dreadnought binary that isn't started yet, start it once.
+            if backend.start().await.is_ok() {
+                backend
+                    .generate(&req, rx)
+                    .await
+                    .map(|r| r.content)
+                    .map_err(|e| e.to_string())
+            } else {
+                Err(format!(
+                    "{first_err}. Start Dreadnought (or set DREADNOUGHT_URL / DREADNOUGHT_BIN + CLARA_MODEL)."
+                ))
+            }
+        }
     }
 }
 
