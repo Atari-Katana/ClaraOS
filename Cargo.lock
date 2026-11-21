@@ -251,6 +251,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "clara-cognition"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clara-core",
+ "clara-inference",
+ "clara-memory",
+ "clara-supervisor",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "clara-core"
 version = "0.1.0"
 dependencies = [

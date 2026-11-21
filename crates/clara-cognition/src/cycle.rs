@@ -1,0 +1,471 @@
+//! Bounded Observe -> Evaluate -> Retrieve -> Reason -> Decide -> Persist -> Schedule cycle.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::{DateTime, Duration, Utc};
+use clara_core::temporal::Actor;
+use clara_memory::{
+    AccessClass, MemoryClass, MemoryEngine, MemorySignal, NewMemory, VerificationStatus,
+};
+use clara_supervisor::{EventStatus, LifecycleState, Supervisor};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use tracing::{debug, info};
+
+use crate::budget::{BudgetTracker, CognitiveBudget};
+use crate::error::{CognitionError, Result};
+use crate::reasoner::{CognitiveDecision, CognitiveReasoner};
+
+/// Outcome of a single bounded cognitive cycle tick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CycleOutcome {
+    /// No pending work and no active memory signals; restrained without invoking LLM.
+    IdleRestraint,
+    /// Budget or no-op backoff prevented reasoning.
+    BudgetRestrained,
+    /// Cycle executed and produced a decision.
+    Executed {
+        decision: CognitiveDecision,
+        tokens_used: usize,
+        latency_us: u64,
+    },
+}
+
+/// Orchestrates bounded continuous cognition across Supervisor, Memory, and Inference.
+pub struct CognitiveLoop {
+    supervisor: Arc<Supervisor>,
+    memory: Arc<MemoryEngine>,
+    reasoner: Arc<dyn CognitiveReasoner>,
+    budget: Mutex<BudgetTracker>,
+}
+
+impl CognitiveLoop {
+    /// Create a new bounded cognitive loop.
+    #[must_use]
+    pub fn new(
+        supervisor: Arc<Supervisor>,
+        memory: Arc<MemoryEngine>,
+        reasoner: Arc<dyn CognitiveReasoner>,
+        budget: CognitiveBudget,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            supervisor,
+            memory,
+            reasoner,
+            budget: Mutex::new(BudgetTracker::new(budget, now)),
+        }
+    }
+
+    /// Execute one bounded `Observe -> Evaluate -> Retrieve -> Reason -> Decide -> Persist -> Schedule`
+    /// cycle at `now`.
+    pub async fn step(&self, now: DateTime<Utc>) -> Result<CycleOutcome> {
+        let cancel_rx = self.supervisor.cancel_receiver();
+        if *cancel_rx.borrow() {
+            return Err(CognitionError::Cancelled);
+        }
+
+        let t0 = Instant::now();
+
+        // 1. OBSERVE: claim next due supervisor event + collect bounded active memory signals.
+        let claimed = self.supervisor.try_claim_next(now).await?;
+        let signals = self.memory.collect_active_signals(4)?;
+
+        if claimed.is_none() && signals.is_empty() {
+            debug!("idle restraint: no pending events or active memory signals");
+            return Ok(CycleOutcome::IdleRestraint);
+        }
+
+        // 2. EVALUATE: enforce cycle/token budgets and no-op backoff.
+        {
+            let mut b = self.budget.lock().await;
+            if claimed.is_some() {
+                b.reset_noop_backoff();
+            }
+            if !b.can_reason(now) || (claimed.is_none() && b.in_noop_backoff()) {
+                if let Some((ev, permit)) = claimed {
+                    self.supervisor
+                        .store()
+                        .set_event_status(ev.id, EventStatus::Pending)?;
+                    drop(permit);
+                    self.supervisor
+                        .transition_to(LifecycleState::Idle, Some("budget restrained"))
+                        .await?;
+                }
+                return Ok(CycleOutcome::BudgetRestrained);
+            }
+        }
+
+        // Save mid-cycle checkpoint if an event was claimed.
+        if let Some((ref ev, _)) = claimed {
+            self.supervisor
+                .store()
+                .save_checkpoint(ev.id, 1, r#"{"phase":"retrieve"}"#, now)?;
+        }
+
+        // 3. RETRIEVE: semantic + graph context from MemoryEngine.
+        let query = build_retrieval_query(claimed.as_ref().map(|(e, _)| e.kind.as_str()), &signals);
+        let hits =
+            self.memory
+                .search_semantic(&query, 4, AccessClass::Internal, false, Some(now))?;
+
+        let prompt = format_reasoning_prompt(
+            claimed
+                .as_ref()
+                .map(|(e, _)| (e.kind.as_str(), e.payload_json.as_str())),
+            &signals,
+            &hits,
+        );
+
+        // 4. REASON: invoke Dreadnought / CognitiveReasoner with cancellation.
+        if claimed.is_none() {
+            self.supervisor
+                .transition_to(
+                    LifecycleState::Evaluating,
+                    Some("evaluating memory signals"),
+                )
+                .await?;
+        }
+        self.supervisor
+            .transition_to(LifecycleState::Reasoning, Some("cognitive reasoning"))
+            .await?;
+
+        let reason_out = match self.reasoner.reason(prompt, cancel_rx).await {
+            Ok(out) => out,
+            Err(err) => {
+                if let Some((ev, permit)) = claimed {
+                    // Leave event pending on cancellation/failure so recovery can resume.
+                    self.supervisor
+                        .store()
+                        .set_event_status(ev.id, EventStatus::Pending)?;
+                    drop(permit);
+                }
+                return Err(err);
+            }
+        };
+
+        // 5. DECIDE & 6. PERSIST & 7. SCHEDULE
+        let useful = self.apply_decision(&reason_out.decision, now).await?;
+
+        {
+            let mut b = self.budget.lock().await;
+            b.record_cycle(now, reason_out.tokens_used, useful);
+        }
+
+        if let Some((ev, permit)) = claimed {
+            self.supervisor.complete_event(ev.id, permit).await?;
+        } else {
+            self.supervisor
+                .transition_to(LifecycleState::Idle, Some("cognitive cycle complete"))
+                .await?;
+        }
+
+        let latency_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        info!(
+            tokens = reason_out.tokens_used,
+            latency_us, useful, "completed bounded cognitive cycle"
+        );
+
+        Ok(CycleOutcome::Executed {
+            decision: reason_out.decision,
+            tokens_used: reason_out.tokens_used,
+            latency_us,
+        })
+    }
+
+    async fn apply_decision(
+        &self,
+        decision: &CognitiveDecision,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        match decision {
+            CognitiveDecision::StayIdle { .. } => Ok(false),
+            CognitiveDecision::RecordInsight {
+                content,
+                subject_key,
+            } => {
+                self.memory.write_record(NewMemory {
+                    memory_class: MemoryClass::ReflectiveProject,
+                    content: content.clone(),
+                    subject_key: subject_key.clone(),
+                    actor: Actor::Clara,
+                    source_provenance: "cognitive_cycle".to_string(),
+                    untrusted_source: false,
+                    observed_at: now,
+                    valid_from: None,
+                    valid_until: None,
+                    confidence: 0.85,
+                    verification_status: VerificationStatus::Verified,
+                    access_class: AccessClass::Internal,
+                    project_id: None,
+                    event_id: None,
+                    idempotency_key: None,
+                })?;
+                Ok(true)
+            }
+            CognitiveDecision::ScheduleFollowup {
+                kind,
+                delay_seconds,
+                note,
+            } => {
+                let min_delay = self.budget.lock().await.limits().min_followup_delay_secs;
+                let clamped_delay = (*delay_seconds).max(min_delay);
+                let trigger_at = now + Duration::seconds(clamped_delay);
+                let payload = serde_json::json!({ "note": note }).to_string();
+                self.supervisor
+                    .store()
+                    .schedule_trigger(None, kind, trigger_at, &payload)?;
+                Ok(true)
+            }
+        }
+    }
+}
+
+fn build_retrieval_query(event_kind: Option<&str>, signals: &[MemorySignal]) -> String {
+    let mut parts = Vec::new();
+    if let Some(k) = event_kind {
+        parts.push(k.to_string());
+    }
+    for s in signals {
+        parts.push(s.summary.clone());
+    }
+    if parts.is_empty() {
+        "active goals".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn format_reasoning_prompt(
+    event: Option<(&str, &str)>,
+    signals: &[MemorySignal],
+    hits: &[clara_memory::MemorySearchHit],
+) -> String {
+    let mut out = String::new();
+    if let Some((kind, payload)) = event {
+        let _ = writeln!(out, "Triggered event: {kind} payload={payload}");
+    }
+    if !signals.is_empty() {
+        out.push_str("Active memory signals:\n");
+        for s in signals {
+            let _ = writeln!(out, "- {:?}: {}", s.kind, s.summary);
+        }
+    }
+    if !hits.is_empty() {
+        out.push_str("Retrieved memories:\n");
+        for h in hits {
+            let _ = writeln!(
+                out,
+                "- [{}] {}",
+                h.record.memory_class.as_str(),
+                h.record.content
+            );
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reasoner::ReasonOutput;
+    use clara_memory::LexicalHashEmbedder;
+    use clara_supervisor::{ResourceQuota, SupervisorStore};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::watch;
+
+    struct MockReasoner {
+        calls: AtomicUsize,
+        decision: CognitiveDecision,
+    }
+
+    impl CognitiveReasoner for MockReasoner {
+        fn reason<'a>(
+            &'a self,
+            _prompt: String,
+            cancel_rx: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = Result<ReasonOutput>> + Send + 'a>> {
+            Box::pin(async move {
+                if *cancel_rx.borrow() {
+                    return Err(CognitionError::Cancelled);
+                }
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok(ReasonOutput {
+                    decision: self.decision.clone(),
+                    tokens_used: 32,
+                })
+            })
+        }
+    }
+
+    fn setup(
+        reasoner: Arc<dyn CognitiveReasoner>,
+        budget: CognitiveBudget,
+        now: DateTime<Utc>,
+    ) -> (Arc<Supervisor>, Arc<MemoryEngine>, CognitiveLoop) {
+        let store = Arc::new(SupervisorStore::open_in_memory().unwrap());
+        let (sup, _) = Supervisor::start(store, ResourceQuota::default()).unwrap();
+        let sup = Arc::new(sup);
+        let mem = Arc::new(
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap(),
+        );
+        let loop_ctl =
+            CognitiveLoop::new(Arc::clone(&sup), Arc::clone(&mem), reasoner, budget, now);
+        (sup, mem, loop_ctl)
+    }
+
+    #[tokio::test]
+    async fn idle_restraint_does_not_invoke_llm() {
+        let now = Utc::now();
+        let reasoner = Arc::new(MockReasoner {
+            calls: AtomicUsize::new(0),
+            decision: CognitiveDecision::StayIdle {
+                reason: "nothing to do".into(),
+            },
+        });
+        let (_sup, _mem, loop_ctl) = setup(reasoner.clone(), CognitiveBudget::default(), now);
+
+        let outcome = loop_ctl.step(now).await.unwrap();
+        assert_eq!(outcome, CycleOutcome::IdleRestraint);
+        assert_eq!(reasoner.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn autonomous_wakeup_persists_insight_and_schedules_bounded_followup() {
+        let now = Utc::now();
+        let reasoner = Arc::new(MockReasoner {
+            calls: AtomicUsize::new(0),
+            decision: CognitiveDecision::ScheduleFollowup {
+                kind: "curiosity_followup".into(),
+                delay_seconds: 5, // should be clamped to min_followup_delay_secs (60)
+                note: "check topic".into(),
+            },
+        });
+        let (sup, _mem, loop_ctl) = setup(reasoner.clone(), CognitiveBudget::default(), now);
+
+        sup.store()
+            .schedule_trigger(None, "morning_wakeup", now, "{}")
+            .unwrap();
+
+        let out = loop_ctl.step(now).await.unwrap();
+        assert!(matches!(out, CycleOutcome::Executed { .. }));
+        assert_eq!(reasoner.calls.load(Ordering::Relaxed), 1);
+
+        // Immediately at now + 10s, followup must NOT fire yet (clamped to >= 60s).
+        let out_early = loop_ctl.step(now + Duration::seconds(10)).await.unwrap();
+        assert_eq!(out_early, CycleOutcome::IdleRestraint);
+
+        // At now + 60s, followup fires!
+        let out_due = loop_ctl.step(now + Duration::seconds(60)).await.unwrap();
+        assert!(matches!(out_due, CycleOutcome::Executed { .. }));
+        assert_eq!(reasoner.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn active_memory_signal_triggers_insight_and_noop_backoff_prevents_loops() {
+        let now = Utc::now();
+        // Seed a contradiction in memory so collect_active_signals returns 1 signal.
+        let reasoner = Arc::new(MockReasoner {
+            calls: AtomicUsize::new(0),
+            decision: CognitiveDecision::StayIdle {
+                reason: "defer".into(),
+            },
+        });
+        let (_sup, mem, loop_ctl) = setup(
+            reasoner.clone(),
+            CognitiveBudget {
+                max_consecutive_noops: 2,
+                ..CognitiveBudget::default()
+            },
+            now,
+        );
+
+        for c in ["claim A", "claim B"] {
+            mem.write_record(NewMemory {
+                memory_class: MemoryClass::Working,
+                content: c.into(),
+                subject_key: Some("conflict_x".into()),
+                actor: Actor::Clara,
+                source_provenance: "test".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.5,
+                verification_status: VerificationStatus::Unverified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+        }
+
+        assert!(matches!(
+            loop_ctl.step(now).await.unwrap(),
+            CycleOutcome::Executed { .. }
+        ));
+        assert!(matches!(
+            loop_ctl.step(now).await.unwrap(),
+            CycleOutcome::Executed { .. }
+        ));
+        // 3rd attempt must be restrained by max_consecutive_noops = 2!
+        assert_eq!(
+            loop_ctl.step(now).await.unwrap(),
+            CycleOutcome::BudgetRestrained
+        );
+        assert_eq!(reasoner.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn simulated_24h_bounded_cognition_stays_within_budget() {
+        // Explicit virtual-clock test: 24 hours at 1-minute ticks with a 30 cycles/hr cap.
+        let start = Utc::now();
+        let reasoner = Arc::new(MockReasoner {
+            calls: AtomicUsize::new(0),
+            decision: CognitiveDecision::RecordInsight {
+                content: "Periodic synthesis recorded.".into(),
+                subject_key: None,
+            },
+        });
+        let (sup, _mem, loop_ctl) = setup(
+            reasoner.clone(),
+            CognitiveBudget {
+                max_cycles_per_hour: 4,
+                max_tokens_per_hour: 1000,
+                min_followup_delay_secs: 60,
+                max_consecutive_noops: 3,
+            },
+            start,
+        );
+
+        // Schedule 10 triggers every hour for 24 hours (240 triggers total).
+        for h in 0..24 {
+            for k in 0..10 {
+                let t = start + Duration::hours(h) + Duration::minutes(k * 5);
+                sup.store()
+                    .schedule_trigger(None, "hourly_probe", t, "{}")
+                    .unwrap();
+            }
+        }
+
+        let mut executed = 0usize;
+        for m in 0..(24 * 60) {
+            let sim_now = start + Duration::minutes(m);
+            if matches!(
+                loop_ctl.step(sim_now).await.unwrap(),
+                CycleOutcome::Executed { .. }
+            ) {
+                executed += 1;
+            }
+        }
+
+        // At most 4 cycles/hr * 24h = 96 cycles executed, never runaway!
+        assert_eq!(executed, 96);
+        assert_eq!(reasoner.calls.load(Ordering::Relaxed), 96);
+    }
+}

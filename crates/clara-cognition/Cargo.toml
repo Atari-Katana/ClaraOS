@@ -1,0 +1,25 @@
+[package]
+name = "clara-cognition"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Continuous bounded Observe->Evaluate->Retrieve->Reason->Decide->Persist->Schedule cognitive loop (Stage 4)"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+clara-core = { workspace = true }
+clara-inference = { workspace = true }
+clara-memory = { workspace = true }
+clara-supervisor = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
