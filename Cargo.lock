@@ -860,12 +860,14 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clara-core",
+ "clara-inference",
  "clara-memory",
  "clara-observatory",
  "clara-supervisor",
  "clara-uto",
  "iced",
  "tempfile",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

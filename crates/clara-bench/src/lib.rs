@@ -1,1 +1,1 @@
-//! Placeholder lib for clara-bench workspace crate.
+//! Shared benchmark support library for `clara-bench`.

@@ -432,25 +432,6 @@ impl ClaraUiModel {
             .collect();
         Ok(())
     }
-
-    /// Submit a chat message in the UI.
-    pub fn send_chat(&mut self) {
-        let msg = self.chat_input.trim().to_string();
-        if msg.is_empty() {
-            return;
-        }
-        self.chat_log.push(("User".to_string(), msg.clone()));
-        self.chat_input.clear();
-        let reply = if self.emergency_stopped {
-            "System is in EMERGENCY STOP (Suspended). Clear emergency stop to resume autonomous operations.".to_string()
-        } else {
-            format!(
-                "Received '{msg}'. Current state: {} (engine: {}).",
-                self.lifecycle_state, self.config.inference.engine
-            )
-        };
-        self.chat_log.push(("Clara Pennington".to_string(), reply));
-    }
 }
 
 fn current_week_start(now: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
