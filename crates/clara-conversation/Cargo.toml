@@ -1,0 +1,28 @@
+[package]
+name = "clara-conversation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Task-aware live conversation, safe checkpoint interruption, and quiet-hours notifications (Stage 11)"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+clara-core = { workspace = true }
+clara-inference = { workspace = true }
+clara-memory = { workspace = true }
+clara-supervisor = { workspace = true }
+clara-uto = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

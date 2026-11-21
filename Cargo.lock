@@ -307,6 +307,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "clara-conversation"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clara-core",
+ "clara-inference",
+ "clara-memory",
+ "clara-supervisor",
+ "clara-uto",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "clara-core"
 version = "0.1.0"
 dependencies = [

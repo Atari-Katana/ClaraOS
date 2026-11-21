@@ -12,6 +12,7 @@ members = [
     "crates/clara-projects",
     "crates/clara-sandbox",
     "crates/clara-observatory",
+    "crates/clara-conversation",
     "crates/clara-daemon",
     "crates/clara-bench",
 ]
@@ -36,6 +37,7 @@ clara-curiosity = { path = "crates/clara-curiosity" }
 clara-projects = { path = "crates/clara-projects" }
 clara-sandbox = { path = "crates/clara-sandbox" }
 clara-observatory = { path = "crates/clara-observatory" }
+clara-conversation = { path = "crates/clara-conversation" }
 sha2 = "0.10"
 
 # HTTP / Streaming
