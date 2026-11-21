@@ -52,7 +52,7 @@ async fn main() -> ExitCode {
         let _ = shutdown_tx.send(true);
     });
 
-    if let Err(err) = run_loop(&config, &identity, shutdown_rx, once).await {
+    if let Err(err) = run_loop(&paths, &config, &identity, shutdown_rx, once).await {
         error!(error = %err, "daemon exited with error");
         return ExitCode::FAILURE;
     }

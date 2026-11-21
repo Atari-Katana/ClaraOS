@@ -14,7 +14,9 @@ name = "clara-os"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { workspace = true }
 clara-core = { workspace = true }
+clara-supervisor = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

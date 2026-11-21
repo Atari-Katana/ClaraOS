@@ -12,9 +12,16 @@ workspace = true
 [dependencies]
 chrono = { workspace = true }
 clara-core = { workspace = true }
+clara-supervisor = { workspace = true }
 criterion = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
 
 [[bench]]
 name = "stage0_baseline"
+harness = false
+
+[[bench]]
+name = "stage1_supervisor"
 harness = false

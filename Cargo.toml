@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/clara-core",
+    "crates/clara-supervisor",
     "crates/clara-daemon",
     "crates/clara-bench",
 ]
@@ -16,6 +17,10 @@ description = "Clara OS — Persistent autonomous cognitive system in pure Rust"
 
 [workspace.dependencies]
 clara-core = { path = "crates/clara-core" }
+clara-supervisor = { path = "crates/clara-supervisor" }
+
+# Durable storage
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 # Async runtime & concurrency
 tokio = { version = "1.41", features = ["full"] }

@@ -1,10 +1,13 @@
-//! Clara OS daemon runtime library (Stage 0 foundation).
+//! Clara OS daemon runtime library (Stage 1: Persistent Cognitive Supervisor).
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::Utc;
 use clara_core::{ClaraConfig, ClaraPaths, PersonaIdentity, Result};
+use clara_supervisor::{ResourceQuota, Supervisor, SupervisorStore};
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Initialize tracing subscriber with env-filter (`CLARA_LOG` or `RUST_LOG`).
 pub fn init_tracing() {
@@ -27,22 +30,37 @@ pub fn bootstrap() -> Result<(ClaraPaths, ClaraConfig, PersonaIdentity)> {
     Ok((paths, config, identity))
 }
 
-/// Run the Stage 0 idle event loop until `shutdown_rx` receives `true` or `once` is set.
+/// Run the Stage 1 Persistent Cognitive Supervisor loop until `shutdown_rx` receives `true`
+/// or `once` is set.
 pub async fn run_loop(
+    paths: &ClaraPaths,
     config: &ClaraConfig,
     identity: &PersonaIdentity,
     mut shutdown_rx: watch::Receiver<bool>,
     once: bool,
-) -> Result<()> {
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let db_path = paths.data_dir.join("supervisor.sqlite3");
+    let store = Arc::new(SupervisorStore::open(&db_path)?);
+    let quota = ResourceQuota {
+        max_queued_inference: config.inference.max_queued_requests,
+        ..ResourceQuota::default()
+    };
+    let (supervisor, recovery) = Supervisor::start(store, quota)?;
+
+    let initial_state = supervisor.state().await;
     info!(
         persona = %identity.name,
         engine = %config.inference.engine,
         idle_tick_ms = config.limits.idle_tick_ms,
-        "clara-os daemon initialized (no LLM loaded)"
+        requeued = recovery.requeued_in_flight,
+        checkpoints = recovery.checkpoints_restored,
+        state = %initial_state,
+        "clara-os supervisor initialized (no LLM loaded)"
     );
 
     if once {
-        info!("--once flag set; shutting down cleanly after initialization");
+        supervisor.shutdown().await?;
+        info!("--once flag set; supervisor shut down cleanly");
         return Ok(());
     }
 
@@ -53,17 +71,30 @@ pub async fn run_loop(
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                // Stage 0: minimal idle heartbeat without busy-waiting.
+                match supervisor.try_claim_next(Utc::now()).await {
+                    Ok(Some((ev, permit))) => {
+                        info!(event_id = %ev.id, kind = %ev.kind, "dispatched supervisor event");
+                        if let Err(err) = supervisor.complete_event(ev.id, permit).await {
+                            error!(error = %err, "failed to complete event");
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        error!(error = %err, "supervisor tick error");
+                    }
+                }
             }
             changed = shutdown_rx.changed() => {
                 match changed {
                     Ok(()) if *shutdown_rx.borrow() => {
-                        info!("shutdown signal received; exiting cleanly");
+                        info!("shutdown signal received; shutting down supervisor");
+                        supervisor.shutdown().await?;
                         break;
                     }
                     Ok(()) => {}
                     Err(_) => {
-                        warn!("shutdown channel closed; exiting cleanly");
+                        warn!("shutdown channel closed; shutting down supervisor");
+                        supervisor.shutdown().await?;
                         break;
                     }
                 }
@@ -103,11 +134,15 @@ mod tests {
 
         let paths = ClaraPaths::resolve_with_env(&env).unwrap();
         paths.ensure_dirs().unwrap();
-        let cfg = ClaraConfig::load_or_default(paths).unwrap();
+        let cfg = ClaraConfig::load_or_default(paths.clone()).unwrap();
         let id = PersonaIdentity::default();
 
         let (tx, rx) = watch::channel(false);
-        let handle = tokio::spawn(async move { run_loop(&cfg, &id, rx, false).await });
+        let handle = tokio::spawn(async move {
+            run_loop(&paths, &cfg, &id, rx, false)
+                .await
+                .map_err(|e| e.to_string())
+        });
         tokio::time::sleep(Duration::from_millis(25)).await;
         tx.send(true).unwrap();
         handle.await.unwrap().unwrap();
