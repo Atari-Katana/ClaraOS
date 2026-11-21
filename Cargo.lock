@@ -313,6 +313,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "clara-curiosity"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clara-core",
+ "clara-memory",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "clara-daemon"
 version = "0.1.0"
 dependencies = [
