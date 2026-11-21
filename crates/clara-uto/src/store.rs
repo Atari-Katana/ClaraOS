@@ -1,0 +1,1084 @@
+//! Authoritative `SQLite` WAL Temporal Store, Conflict Resolver, Reminder Engine,
+//! and Audit History for the Unified Temporal Orchestrator (Stage 6).
+
+use std::collections::{HashSet, VecDeque};
+use std::path::Path;
+use std::sync::Mutex;
+
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Timelike, Utc};
+use clara_core::temporal::{
+    Actor, AuditEvent, CalendarEvent, Dependency, ExecutionRecord, Ownership, Project, RecordId,
+    RecordMeta, RecordStatus, Reminder, Revision, RoutineDefinition, RoutineOccurrence, Task,
+};
+use clara_core::ClaraError;
+use rusqlite::{backup, params, Connection, OptionalExtension};
+use uuid::Uuid;
+
+use crate::error::{Result, UtoError};
+use crate::recurrence::{expand_occurrences, RecurrencePattern};
+
+/// Quiet-hours configuration for reminder/notification throttling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuietHours {
+    pub start_hour_utc: u32,
+    pub end_hour_utc: u32,
+}
+
+impl QuietHours {
+    /// Check if `at` falls inside quiet hours (supports cross-midnight windows like 22..07).
+    #[must_use]
+    pub fn is_quiet(&self, at: DateTime<Utc>) -> bool {
+        let h = at.hour();
+        if self.start_hour_utc <= self.end_hour_utc {
+            h >= self.start_hour_utc && h < self.end_hour_utc
+        } else {
+            h >= self.start_hour_utc || h < self.end_hour_utc
+        }
+    }
+}
+
+/// Authoritative transactional `SQLite` store for TODOs, Calendar Events, and Daily Routines.
+pub struct TemporalStore {
+    conn: Mutex<Connection>,
+}
+
+impl TemporalStore {
+    /// Open or create a durable `TemporalStore` at `db_path`.
+    pub fn open(db_path: &Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| ClaraError::Io {
+                path: parent.display().to_string(),
+                source,
+            })?;
+        }
+        let conn = Connection::open(db_path)?;
+        Self::init(conn)
+    }
+
+    /// Open an in-memory `TemporalStore` (for isolated tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS uto_projects (
+                id TEXT PRIMARY KEY,
+                meta_json TEXT NOT NULL,
+                title TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                termination_condition TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS uto_tasks (
+                id TEXT PRIMARY KEY,
+                meta_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                ownership TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT,
+                priority INTEGER NOT NULL,
+                due_at TEXT,
+                estimated_minutes INTEGER,
+                tags_json TEXT NOT NULL,
+                linked_event_id TEXT,
+                project_id TEXT REFERENCES uto_projects(id) ON DELETE SET NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_uto_tasks_status ON uto_tasks(status);
+
+            CREATE TABLE IF NOT EXISTS uto_calendar_events (
+                id TEXT PRIMARY KEY,
+                meta_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                ownership TEXT NOT NULL,
+                title TEXT NOT NULL,
+                starts_at TEXT NOT NULL,
+                ends_at TEXT NOT NULL,
+                all_day INTEGER NOT NULL,
+                timezone TEXT NOT NULL,
+                location TEXT,
+                recurrence_rule TEXT,
+                linked_task_id TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_uto_events_range ON uto_calendar_events(starts_at, ends_at);
+
+            CREATE TABLE IF NOT EXISTS uto_routines (
+                id TEXT PRIMARY KEY,
+                meta_json TEXT NOT NULL,
+                title TEXT NOT NULL,
+                pattern_json TEXT NOT NULL,
+                timezone TEXT NOT NULL,
+                flexible INTEGER NOT NULL,
+                min_duration_minutes INTEGER NOT NULL,
+                max_duration_minutes INTEGER NOT NULL,
+                linked_task_id TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS uto_routine_occurrences (
+                id TEXT PRIMARY KEY,
+                meta_json TEXT NOT NULL,
+                routine_id TEXT NOT NULL REFERENCES uto_routines(id) ON DELETE CASCADE,
+                scheduled_start TEXT NOT NULL,
+                scheduled_end TEXT NOT NULL,
+                skipped INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(routine_id, scheduled_start)
+            );
+
+            CREATE TABLE IF NOT EXISTS uto_dependencies (
+                id TEXT PRIMARY KEY,
+                predecessor_id TEXT NOT NULL REFERENCES uto_tasks(id) ON DELETE CASCADE,
+                successor_id TEXT NOT NULL REFERENCES uto_tasks(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                UNIQUE(predecessor_id, successor_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS uto_reminders (
+                id TEXT PRIMARY KEY,
+                target_id TEXT NOT NULL,
+                trigger_at TEXT NOT NULL,
+                delivered INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_uto_reminders_due ON uto_reminders(delivered, trigger_at);
+
+            CREATE TABLE IF NOT EXISTS uto_execution_records (
+                id TEXT PRIMARY KEY,
+                target_id TEXT NOT NULL,
+                actor_json TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                checkpoint_note TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS uto_audit_events (
+                id TEXT PRIMARY KEY,
+                target_record_id TEXT NOT NULL,
+                actor_json TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                action TEXT NOT NULL,
+                before_json TEXT,
+                after_json TEXT,
+                reason TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_uto_audit_target ON uto_audit_events(target_record_id);",
+        )?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Create a durable project.
+    pub fn create_project(&self, project: &Project) -> Result<()> {
+        if project.title.trim().is_empty() {
+            return Err(UtoError::Validation("project title cannot be empty".into()));
+        }
+        let mut conn = self.conn.lock().expect("uto store poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO uto_projects (id, meta_json, title, goal, termination_condition)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                project.meta.id.to_string(),
+                serde_json::to_string(&project.meta)?,
+                project.title,
+                project.goal,
+                project.termination_condition,
+            ],
+        )?;
+        record_audit(
+            &tx,
+            project.meta.id,
+            &project.meta.created_by,
+            project.meta.created_at,
+            "create_project",
+            None,
+            Some(&serde_json::to_string(project)?),
+            None,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Create a TODO / Task.
+    pub fn create_task(&self, task: &Task) -> Result<()> {
+        task.validate()?;
+        let mut conn = self.conn.lock().expect("uto store poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO uto_tasks (
+                id, meta_json, status, revision, ownership, title, description,
+                priority, due_at, estimated_minutes, tags_json, linked_event_id, project_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                task.meta.id.to_string(),
+                serde_json::to_string(&task.meta)?,
+                status_str(task.meta.status),
+                task.meta.revision.0,
+                task.meta.ownership.to_string(),
+                task.title,
+                task.description,
+                task.priority,
+                task.due_at.map(|d| d.to_rfc3339()),
+                task.estimated_minutes,
+                serde_json::to_string(&task.tags)?,
+                task.linked_event_id.map(|id| id.to_string()),
+                task.meta.project_id.map(|id| id.to_string()),
+            ],
+        )?;
+        record_audit(
+            &tx,
+            task.meta.id,
+            &task.meta.created_by,
+            task.meta.created_at,
+            "create_task",
+            None,
+            Some(&serde_json::to_string(task)?),
+            None,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Fetch a task by ID.
+    pub fn get_task(&self, id: RecordId) -> Result<Option<Task>> {
+        type TaskRow = (
+            String,
+            String,
+            Option<String>,
+            u8,
+            Option<String>,
+            Option<u32>,
+            String,
+            Option<String>,
+        );
+        let conn = self.conn.lock().expect("uto store poisoned");
+        let row: Option<TaskRow> = conn
+            .query_row(
+                "SELECT meta_json, title, description, priority, due_at, estimated_minutes, tags_json, linked_event_id
+                 FROM uto_tasks WHERE id = ?1",
+                params![id.to_string()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((meta_json, title, description, priority, due_s, est, tags_json, linked_s)) = row
+        else {
+            return Ok(None);
+        };
+        let meta: RecordMeta = serde_json::from_str(&meta_json)?;
+        let tags: Vec<String> = serde_json::from_str(&tags_json)?;
+        let due_at = due_s.as_deref().and_then(|s| {
+            DateTime::parse_from_rfc3339(s)
+                .ok()
+                .map(|d| d.with_timezone(&Utc))
+        });
+        let linked_event_id = linked_s
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s).ok().map(RecordId));
+
+        Ok(Some(Task {
+            meta,
+            title,
+            description,
+            priority,
+            due_at,
+            estimated_minutes: est,
+            tags,
+            linked_event_id,
+        }))
+    }
+
+    /// Update a task enforcing optimistic concurrency (`expected_rev`) and `Ownership` policy.
+    pub fn update_task(
+        &self,
+        id: RecordId,
+        expected_rev: Revision,
+        actor: &Actor,
+        new_title: Option<String>,
+        new_status: Option<RecordStatus>,
+        reason: Option<&str>,
+    ) -> Result<Task> {
+        let mut task = self
+            .get_task(id)?
+            .ok_or_else(|| UtoError::NotFound(id.to_string()))?;
+        task.meta.check_mutation(actor, expected_rev)?;
+
+        let before_json = serde_json::to_string(&task)?;
+        if let Some(t) = new_title {
+            task.title = t;
+        }
+        if let Some(s) = new_status {
+            task.meta.status = s;
+        }
+        task.validate()?;
+        task.meta.revision = task.meta.revision.next();
+        task.meta.updated_at = Utc::now();
+        task.meta.last_edited_by = actor.clone();
+        let after_json = serde_json::to_string(&task)?;
+
+        let mut conn = self.conn.lock().expect("uto store poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE uto_tasks
+             SET meta_json = ?1, status = ?2, revision = ?3, title = ?4
+             WHERE id = ?5",
+            params![
+                serde_json::to_string(&task.meta)?,
+                status_str(task.meta.status),
+                task.meta.revision.0,
+                task.title,
+                id.to_string(),
+            ],
+        )?;
+        record_audit(
+            &tx,
+            id,
+            actor,
+            task.meta.updated_at,
+            "update_task",
+            Some(&before_json),
+            Some(&after_json),
+            reason,
+        )?;
+        tx.commit()?;
+        Ok(task)
+    }
+
+    /// Soft-delete a task (recoverable).
+    pub fn soft_delete_task(
+        &self,
+        id: RecordId,
+        expected_rev: Revision,
+        actor: &Actor,
+    ) -> Result<Task> {
+        self.update_task(
+            id,
+            expected_rev,
+            actor,
+            None,
+            Some(RecordStatus::Deleted),
+            Some("soft_delete"),
+        )
+    }
+
+    /// Restore a soft-deleted task back to `Pending`.
+    pub fn restore_task(
+        &self,
+        id: RecordId,
+        expected_rev: Revision,
+        actor: &Actor,
+    ) -> Result<Task> {
+        self.update_task(
+            id,
+            expected_rev,
+            actor,
+            None,
+            Some(RecordStatus::Pending),
+            Some("restore"),
+        )
+    }
+
+    /// Add a task dependency `predecessor -> successor`, rejecting cycles via BFS/DFS.
+    pub fn add_dependency(&self, dep: &Dependency) -> Result<()> {
+        if dep.predecessor_id == dep.successor_id {
+            return Err(UtoError::DependencyCycle {
+                predecessor: dep.predecessor_id.to_string(),
+                successor: dep.successor_id.to_string(),
+            });
+        }
+        let mut conn = self.conn.lock().expect("uto store poisoned");
+        // Check if `predecessor_id` is reachable from `successor_id`.
+        if has_path(&conn, dep.successor_id, dep.predecessor_id)? {
+            return Err(UtoError::DependencyCycle {
+                predecessor: dep.predecessor_id.to_string(),
+                successor: dep.successor_id.to_string(),
+            });
+        }
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO uto_dependencies (id, predecessor_id, successor_id, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                dep.id.to_string(),
+                dep.predecessor_id.to_string(),
+                dep.successor_id.to_string(),
+                dep.created_at.to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Create a calendar event.
+    pub fn create_event(&self, event: &CalendarEvent) -> Result<()> {
+        event.validate()?;
+        let mut conn = self.conn.lock().expect("uto store poisoned");
+        let tx = conn.transaction()?;
+        insert_event_tx(&tx, event)?;
+        record_audit(
+            &tx,
+            event.meta.id,
+            &event.meta.created_by,
+            event.meta.created_at,
+            "create_event",
+            None,
+            Some(&serde_json::to_string(event)?),
+            None,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Link, do not duplicate: reserve a calendar slot for an existing `Task` atomically.
+    pub fn reserve_task_on_calendar(
+        &self,
+        task_id: RecordId,
+        expected_task_rev: Revision,
+        actor: &Actor,
+        starts_at: DateTime<Utc>,
+        ends_at: DateTime<Utc>,
+        timezone: &str,
+    ) -> Result<CalendarEvent> {
+        let mut task = self
+            .get_task(task_id)?
+            .ok_or_else(|| UtoError::NotFound(task_id.to_string()))?;
+        task.meta.check_mutation(actor, expected_task_rev)?;
+
+        let mut ev_meta = RecordMeta::new(task.meta.ownership, actor.clone(), Utc::now());
+        ev_meta.project_id = task.meta.project_id;
+        let event = CalendarEvent {
+            meta: ev_meta,
+            title: task.title.clone(),
+            starts_at,
+            ends_at,
+            all_day: false,
+            timezone: timezone.to_string(),
+            location: None,
+            recurrence_rule: None,
+            linked_task_id: Some(task_id),
+        };
+        event.validate()?;
+
+        task.linked_event_id = Some(event.meta.id);
+        task.meta.revision = task.meta.revision.next();
+        task.meta.updated_at = Utc::now();
+        task.meta.last_edited_by = actor.clone();
+
+        let mut conn = self.conn.lock().expect("uto store poisoned");
+        let tx = conn.transaction()?;
+        insert_event_tx(&tx, &event)?;
+        tx.execute(
+            "UPDATE uto_tasks SET linked_event_id = ?1, meta_json = ?2, revision = ?3 WHERE id = ?4",
+            params![
+                event.meta.id.to_string(),
+                serde_json::to_string(&task.meta)?,
+                task.meta.revision.0,
+                task_id.to_string(),
+            ],
+        )?;
+        record_audit(
+            &tx,
+            task_id,
+            actor,
+            task.meta.updated_at,
+            "link_calendar_reservation",
+            None,
+            Some(&event.meta.id.to_string()),
+            Some("link, do not duplicate"),
+        )?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    /// Query active calendar events overlapping `[from, to]`.
+    pub fn query_events_in_range(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<CalendarEvent>> {
+        let conn = self.conn.lock().expect("uto store poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT meta_json, title, starts_at, ends_at, all_day, timezone, location, recurrence_rule, linked_task_id
+             FROM uto_calendar_events
+             WHERE status != 'deleted' AND status != 'cancelled'
+               AND ends_at > ?1 AND starts_at < ?2
+             ORDER BY starts_at ASC",
+        )?;
+        let rows = stmt.query_map(params![from.to_rfc3339(), to.to_rfc3339()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i32>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (meta_j, title, s_str, e_str, all_day_i, tz, loc, rrule, linked_s) = row?;
+            let meta: RecordMeta = serde_json::from_str(&meta_j)?;
+            let starts_at =
+                DateTime::parse_from_rfc3339(&s_str).map_or(from, |d| d.with_timezone(&Utc));
+            let ends_at =
+                DateTime::parse_from_rfc3339(&e_str).map_or(to, |d| d.with_timezone(&Utc));
+            let linked_task_id = linked_s
+                .as_deref()
+                .and_then(|s| Uuid::parse_str(s).ok().map(RecordId));
+            out.push(CalendarEvent {
+                meta,
+                title,
+                starts_at,
+                ends_at,
+                all_day: all_day_i != 0,
+                timezone: tz,
+                location: loc,
+                recurrence_rule: rrule,
+                linked_task_id,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Resolve scheduling conflicts for a Clara-owned flexible event without ever moving
+    /// `ProtectedUser` appointments: shifts `[starts_at, ends_at]` to the next open slot.
+    pub fn schedule_clara_event_avoiding_protected(
+        &self,
+        mut event: CalendarEvent,
+    ) -> Result<CalendarEvent> {
+        if event.meta.ownership == Ownership::ProtectedUser {
+            return Err(UtoError::ProtectedConflict(event.meta.id.to_string()));
+        }
+        let dur = event.ends_at - event.starts_at;
+        let search_end = event.starts_at + Duration::days(2);
+        let existing = self.query_events_in_range(event.starts_at, search_end)?;
+
+        for blocker in existing {
+            if blocker.meta.ownership == Ownership::ProtectedUser
+                && event.starts_at < blocker.ends_at
+                && event.ends_at > blocker.starts_at
+            {
+                event.starts_at = blocker.ends_at;
+                event.ends_at = event.starts_at + dur;
+            }
+        }
+        self.create_event(&event)?;
+        Ok(event)
+    }
+
+    /// Create a Daily Routine definition.
+    pub fn create_routine(
+        &self,
+        routine: &RoutineDefinition,
+        pattern: &RecurrencePattern,
+    ) -> Result<()> {
+        if routine.title.trim().is_empty() {
+            return Err(UtoError::Validation("routine title cannot be empty".into()));
+        }
+        let mut conn = self.conn.lock().expect("uto store poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO uto_routines (
+                id, meta_json, title, pattern_json, timezone, flexible,
+                min_duration_minutes, max_duration_minutes, linked_task_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                routine.meta.id.to_string(),
+                serde_json::to_string(&routine.meta)?,
+                routine.title,
+                serde_json::to_string(pattern)?,
+                routine.timezone,
+                i32::from(routine.flexible),
+                routine.min_duration_minutes,
+                routine.max_duration_minutes,
+                routine.linked_task_id.map(|id| id.to_string()),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Idempotently materialize occurrences for a routine in `[from_utc, to_utc]`.
+    pub fn materialize_routine_occurrences(
+        &self,
+        routine_id: RecordId,
+        local_time: NaiveTime,
+        from_utc: DateTime<Utc>,
+        to_utc: DateTime<Utc>,
+        exceptions: &HashSet<NaiveDate>,
+    ) -> Result<Vec<RoutineOccurrence>> {
+        let (meta_j, pat_j, tz, dur_min): (String, String, String, u32) = {
+            let conn = self.conn.lock().expect("uto store poisoned");
+            conn.query_row(
+                "SELECT meta_json, pattern_json, timezone, min_duration_minutes
+                 FROM uto_routines WHERE id = ?1",
+                params![routine_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+            .ok_or_else(|| UtoError::NotFound(routine_id.to_string()))?
+        };
+        let routine_meta: RecordMeta = serde_json::from_str(&meta_j)?;
+        let pattern: RecurrencePattern = serde_json::from_str(&pat_j)?;
+        let windows = expand_occurrences(
+            &pattern, &tz, local_time, dur_min, from_utc, to_utc, exceptions,
+        )?;
+
+        let mut conn = self.conn.lock().expect("uto store poisoned");
+        let tx = conn.transaction()?;
+        let mut created = Vec::new();
+        for (start, end) in windows {
+            let occ_meta = RecordMeta::new(routine_meta.ownership, Actor::System, Utc::now());
+            let occ = RoutineOccurrence {
+                meta: occ_meta,
+                routine_id,
+                scheduled_start: start,
+                scheduled_end: end,
+                skipped: false,
+            };
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO uto_routine_occurrences
+                 (id, meta_json, routine_id, scheduled_start, scheduled_end, skipped)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                params![
+                    occ.meta.id.to_string(),
+                    serde_json::to_string(&occ.meta)?,
+                    routine_id.to_string(),
+                    start.to_rfc3339(),
+                    end.to_rfc3339(),
+                ],
+            )?;
+            if inserted > 0 {
+                created.push(occ);
+            }
+        }
+        tx.commit()?;
+        Ok(created)
+    }
+
+    /// Create a reminder.
+    pub fn create_reminder(&self, rem: &Reminder) -> Result<()> {
+        let conn = self.conn.lock().expect("uto store poisoned");
+        conn.execute(
+            "INSERT INTO uto_reminders (id, target_id, trigger_at, delivered) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                rem.id.to_string(),
+                rem.target_id.to_string(),
+                rem.trigger_at.to_rfc3339(),
+                i32::from(rem.delivered),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Deliver due reminders at `now`, respecting `quiet_hours` (returns empty during quiet hours).
+    pub fn poll_due_reminders(
+        &self,
+        now: DateTime<Utc>,
+        quiet_hours: QuietHours,
+    ) -> Result<Vec<Reminder>> {
+        if quiet_hours.is_quiet(now) {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.conn.lock().expect("uto store poisoned");
+        let tx = conn.transaction()?;
+        let mut stmt = tx.prepare(
+            "SELECT id, target_id, trigger_at FROM uto_reminders
+             WHERE delivered = 0 AND trigger_at <= ?1
+             ORDER BY trigger_at ASC",
+        )?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map(params![now.to_rfc3339()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut out = Vec::new();
+        for (id_s, target_s, trig_s) in rows {
+            tx.execute(
+                "UPDATE uto_reminders SET delivered = 1 WHERE id = ?1",
+                params![id_s],
+            )?;
+            out.push(Reminder {
+                id: RecordId(Uuid::parse_str(&id_s).unwrap_or_default()),
+                target_id: RecordId(Uuid::parse_str(&target_s).unwrap_or_default()),
+                trigger_at: DateTime::parse_from_rfc3339(&trig_s)
+                    .map_or(now, |d| d.with_timezone(&Utc)),
+                delivered: true,
+            });
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Record execution start/checkpoint for interrupted task resumption.
+    pub fn upsert_execution(&self, rec: &ExecutionRecord) -> Result<()> {
+        let conn = self.conn.lock().expect("uto store poisoned");
+        conn.execute(
+            "INSERT INTO uto_execution_records (id, target_id, actor_json, started_at, finished_at, checkpoint_note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                finished_at = excluded.finished_at,
+                checkpoint_note = excluded.checkpoint_note",
+            params![
+                rec.id.to_string(),
+                rec.target_id.to_string(),
+                serde_json::to_string(&rec.actor)?,
+                rec.started_at.to_rfc3339(),
+                rec.finished_at.map(|d| d.to_rfc3339()),
+                rec.checkpoint_note,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Hot `SQLite` backup to `dest_path`.
+    pub fn backup_to(&self, dest_path: &Path) -> Result<()> {
+        let mut dst = Connection::open(dest_path)?;
+        let src = self.conn.lock().expect("uto store poisoned");
+        let bk = backup::Backup::new(&src, &mut dst)?;
+        bk.run_to_completion(100, std::time::Duration::from_millis(5), None)?;
+        Ok(())
+    }
+
+    /// Run `PRAGMA quick_check`.
+    pub fn integrity_check(&self) -> Result<bool> {
+        let conn = self.conn.lock().expect("uto store poisoned");
+        let res: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        Ok(res == "ok")
+    }
+
+    /// Fetch append-only audit history for `target_record_id`.
+    pub fn audit_history(&self, target_record_id: RecordId) -> Result<Vec<AuditEvent>> {
+        let conn = self.conn.lock().expect("uto store poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, target_record_id, actor_json, timestamp, action, before_json, after_json, reason
+             FROM uto_audit_events WHERE target_record_id = ?1 ORDER BY timestamp ASC",
+        )?;
+        let rows = stmt.query_map(params![target_record_id.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id_s, tgt_s, act_j, ts_s, action, before_json, after_json, reason) = row?;
+            out.push(AuditEvent {
+                id: RecordId(Uuid::parse_str(&id_s).unwrap_or_default()),
+                target_record_id: RecordId(Uuid::parse_str(&tgt_s).unwrap_or_default()),
+                actor: serde_json::from_str(&act_j).unwrap_or(Actor::System),
+                timestamp: DateTime::parse_from_rfc3339(&ts_s)
+                    .map_or_else(|_| Utc::now(), |d| d.with_timezone(&Utc)),
+                action,
+                before_json,
+                after_json,
+                reason,
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn insert_event_tx(tx: &rusqlite::Transaction<'_>, event: &CalendarEvent) -> Result<()> {
+    tx.execute(
+        "INSERT INTO uto_calendar_events (
+            id, meta_json, status, revision, ownership, title, starts_at, ends_at,
+            all_day, timezone, location, recurrence_rule, linked_task_id
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            event.meta.id.to_string(),
+            serde_json::to_string(&event.meta)?,
+            status_str(event.meta.status),
+            event.meta.revision.0,
+            event.meta.ownership.to_string(),
+            event.title,
+            event.starts_at.to_rfc3339(),
+            event.ends_at.to_rfc3339(),
+            i32::from(event.all_day),
+            event.timezone,
+            event.location,
+            event.recurrence_rule,
+            event.linked_task_id.map(|id| id.to_string()),
+        ],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_audit(
+    tx: &rusqlite::Transaction<'_>,
+    target_record_id: RecordId,
+    actor: &Actor,
+    timestamp: DateTime<Utc>,
+    action: &str,
+    before_json: Option<&str>,
+    after_json: Option<&str>,
+    reason: Option<&str>,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO uto_audit_events (id, target_record_id, actor_json, timestamp, action, before_json, after_json, reason)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            RecordId::new().to_string(),
+            target_record_id.to_string(),
+            serde_json::to_string(actor)?,
+            timestamp.to_rfc3339(),
+            action,
+            before_json,
+            after_json,
+            reason,
+        ],
+    )?;
+    Ok(())
+}
+
+fn has_path(conn: &Connection, start: RecordId, target: RecordId) -> Result<bool> {
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(start);
+    while let Some(cur) = queue.pop_front() {
+        if cur == target {
+            return Ok(true);
+        }
+        if !visited.insert(cur) {
+            continue;
+        }
+        let mut stmt =
+            conn.prepare("SELECT successor_id FROM uto_dependencies WHERE predecessor_id = ?1")?;
+        let nexts: Vec<String> = stmt
+            .query_map(params![cur.to_string()], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for s in nexts {
+            if let Ok(u) = Uuid::parse_str(&s) {
+                queue.push_back(RecordId(u));
+            }
+        }
+    }
+    Ok(false)
+}
+
+const fn status_str(status: RecordStatus) -> &'static str {
+    match status {
+        RecordStatus::Pending => "pending",
+        RecordStatus::InProgress => "in_progress",
+        RecordStatus::Suspended => "suspended",
+        RecordStatus::Completed => "completed",
+        RecordStatus::Cancelled => "cancelled",
+        RecordStatus::Deleted => "deleted",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use tempfile::TempDir;
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn shared_api_links_task_calendar_routine_and_enforces_protected_appointments() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("uto.sqlite3");
+        let store = TemporalStore::open(&db).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 11, 20, 14, 0, 0).unwrap();
+
+        // 1. User creates a protected calendar appointment (15:00 - 16:00)
+        let user_appt = CalendarEvent {
+            meta: RecordMeta::new(Ownership::ProtectedUser, Actor::User, now),
+            title: "Doctor Appointment".into(),
+            starts_at: now + Duration::hours(1),
+            ends_at: now + Duration::hours(2),
+            all_day: false,
+            timezone: "America/Chicago".into(),
+            location: None,
+            recurrence_rule: None,
+            linked_task_id: None,
+        };
+        store.create_event(&user_appt).unwrap();
+
+        // 2. Clara creates a task and reserves a calendar slot (Link, do not duplicate)
+        let clara_task = Task {
+            meta: RecordMeta::new(Ownership::ClaraOwned, Actor::Clara, now),
+            title: "Read Rust memory paper".into(),
+            description: None,
+            priority: 1,
+            due_at: None,
+            estimated_minutes: Some(45),
+            tags: vec!["research".into()],
+            linked_event_id: None,
+        };
+        store.create_task(&clara_task).unwrap();
+        let reserved = store
+            .reserve_task_on_calendar(
+                clara_task.meta.id,
+                Revision::INITIAL,
+                &Actor::Clara,
+                now + Duration::hours(3),
+                now + Duration::hours(4),
+                "America/Chicago",
+            )
+            .unwrap();
+        assert_eq!(reserved.linked_task_id, Some(clara_task.meta.id));
+        let reloaded_task = store.get_task(clara_task.meta.id).unwrap().unwrap();
+        assert_eq!(reloaded_task.linked_event_id, Some(reserved.meta.id));
+
+        // 3. Clara schedules a flexible event overlapping user's protected appointment -> auto-shifted!
+        let conflicting = CalendarEvent {
+            meta: RecordMeta::new(Ownership::ClaraOwned, Actor::Clara, now),
+            title: "Clara Study Block".into(),
+            starts_at: now + Duration::minutes(90),
+            ends_at: now + Duration::minutes(150),
+            all_day: false,
+            timezone: "America/Chicago".into(),
+            location: None,
+            recurrence_rule: None,
+            linked_task_id: None,
+        };
+        let shifted = store
+            .schedule_clara_event_avoiding_protected(conflicting)
+            .unwrap();
+        assert_eq!(shifted.starts_at, user_appt.ends_at);
+
+        // 4. Optimistic concurrency + soft delete/restore + audit history
+        assert!(store
+            .update_task(
+                clara_task.meta.id,
+                Revision::INITIAL, // stale!
+                &Actor::Clara,
+                Some("Stale".into()),
+                None,
+                None
+            )
+            .is_err());
+        let deleted = store
+            .soft_delete_task(clara_task.meta.id, Revision(2), &Actor::Clara)
+            .unwrap();
+        assert_eq!(deleted.meta.status, RecordStatus::Deleted);
+        let restored = store
+            .restore_task(clara_task.meta.id, deleted.meta.revision, &Actor::User)
+            .unwrap();
+        assert_eq!(restored.meta.status, RecordStatus::Pending);
+        assert!(store.audit_history(clara_task.meta.id).unwrap().len() >= 4);
+
+        // 5. Dependency cycle rejection
+        let t2 = Task {
+            meta: RecordMeta::new(Ownership::ClaraOwned, Actor::Clara, now),
+            title: "Step 2".into(),
+            description: None,
+            priority: 1,
+            due_at: None,
+            estimated_minutes: None,
+            tags: vec![],
+            linked_event_id: None,
+        };
+        store.create_task(&t2).unwrap();
+        store
+            .add_dependency(&Dependency {
+                id: RecordId::new(),
+                predecessor_id: clara_task.meta.id,
+                successor_id: t2.meta.id,
+                created_at: now,
+            })
+            .unwrap();
+        let cycle = store.add_dependency(&Dependency {
+            id: RecordId::new(),
+            predecessor_id: t2.meta.id,
+            successor_id: clara_task.meta.id,
+            created_at: now,
+        });
+        assert!(matches!(cycle, Err(UtoError::DependencyCycle { .. })));
+
+        // 6. Daily routine idempotent materialization + quiet hours reminders + backup
+        let routine = RoutineDefinition {
+            meta: RecordMeta::new(Ownership::ClaraOwned, Actor::Clara, now),
+            title: "Morning Synthesis".into(),
+            pattern: "daily".into(),
+            timezone: "America/Chicago".into(),
+            flexible: true,
+            min_duration_minutes: 30,
+            max_duration_minutes: 60,
+            linked_task_id: Some(clara_task.meta.id),
+        };
+        store
+            .create_routine(&routine, &RecurrencePattern::Daily)
+            .unwrap();
+        let occs1 = store
+            .materialize_routine_occurrences(
+                routine.meta.id,
+                NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+                now,
+                now + Duration::days(3),
+                &HashSet::new(),
+            )
+            .unwrap();
+        let occs2 = store
+            .materialize_routine_occurrences(
+                routine.meta.id,
+                NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+                now,
+                now + Duration::days(3),
+                &HashSet::new(),
+            )
+            .unwrap();
+        assert_eq!(occs1.len(), 3);
+        assert_eq!(occs2.len(), 0); // idempotent!
+
+        // Quiet hours check
+        let qh = QuietHours {
+            start_hour_utc: 22,
+            end_hour_utc: 7,
+        };
+        store
+            .create_reminder(&Reminder {
+                id: RecordId::new(),
+                target_id: clara_task.meta.id,
+                trigger_at: now,
+                delivered: false,
+            })
+            .unwrap();
+        let quiet_now = Utc.with_ymd_and_hms(2026, 11, 20, 23, 0, 0).unwrap();
+        assert!(store.poll_due_reminders(quiet_now, qh).unwrap().is_empty());
+        let awake_now = Utc.with_ymd_and_hms(2026, 11, 21, 14, 0, 0).unwrap();
+        assert_eq!(store.poll_due_reminders(awake_now, qh).unwrap().len(), 1);
+
+        let bk = tmp.path().join("uto_backup.sqlite3");
+        store.backup_to(&bk).unwrap();
+        let restored_store = TemporalStore::open(&bk).unwrap();
+        assert!(restored_store.integrity_check().unwrap());
+    }
+}

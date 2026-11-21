@@ -7,6 +7,7 @@ members = [
     "crates/clara-memory",
     "crates/clara-cognition",
     "crates/clara-bureau",
+    "crates/clara-uto",
     "crates/clara-daemon",
     "crates/clara-bench",
 ]
@@ -26,6 +27,7 @@ clara-inference = { path = "crates/clara-inference" }
 clara-memory = { path = "crates/clara-memory" }
 clara-cognition = { path = "crates/clara-cognition" }
 clara-bureau = { path = "crates/clara-bureau" }
+clara-uto = { path = "crates/clara-uto" }
 
 # HTTP / Streaming
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
@@ -46,6 +48,7 @@ toml = "0.8"
 
 # Time, IDs, paths
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "0.10", features = ["serde"] }
 uuid = { version = "1.11", features = ["v7", "serde"] }
 directories = "5.0"
 
