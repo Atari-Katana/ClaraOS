@@ -3,13 +3,15 @@
 
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
-use clara_core::temporal::{Actor, CalendarEvent, Ownership, RecordMeta, Task};
+use chrono::{Datelike, Duration, NaiveTime, TimeZone, Utc, Weekday};
+use clara_core::temporal::{
+    Actor, CalendarEvent, Ownership, Project, RecordId, RecordMeta, RoutineDefinition, Task,
+};
 use clara_core::{ClaraConfig, ClaraPaths};
 use clara_memory::{AccessClass, LexicalHashEmbedder, MemoryEngine};
 use clara_observatory::{LongitudinalSummary, ObservatoryStore};
 use clara_supervisor::{LifecycleState, SupervisorStore};
-use clara_uto::TemporalStore;
+use clara_uto::{RecurrencePattern, TemporalStore};
 
 /// Navigation tabs in the Clara OS desktop interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,7 +153,17 @@ pub struct ClaraUiModel {
 
     pub new_task_title: String,
     pub tasks_snapshot: Vec<String>,
+
+    pub new_event_title: String,
     pub events_snapshot: Vec<CalendarEvent>,
+    pub week_start: chrono::DateTime<Utc>,
+
+    pub new_routine_title: String,
+    pub routines_snapshot: Vec<RoutineDefinition>,
+
+    pub new_project_title: String,
+    pub new_project_goal: String,
+    pub projects_snapshot: Vec<Project>,
 
     pub memory_query: String,
     pub memory_results: Vec<String>,
@@ -191,7 +203,14 @@ impl ClaraUiModel {
             )],
             new_task_title: String::new(),
             tasks_snapshot: Vec::new(),
+            new_event_title: String::new(),
             events_snapshot: Vec::new(),
+            week_start: current_week_start(Utc::now()),
+            new_routine_title: String::new(),
+            routines_snapshot: Vec::new(),
+            new_project_title: String::new(),
+            new_project_goal: String::new(),
+            projects_snapshot: Vec::new(),
             memory_query: String::new(),
             memory_results: Vec::new(),
             observatory_summary: LongitudinalSummary::default(),
@@ -211,9 +230,12 @@ impl ClaraUiModel {
         self.emergency_stopped = self.supervisor_store.is_emergency_stopped()?;
 
         let now = Utc::now();
+        self.week_start = current_week_start(now);
         self.events_snapshot = self
             .temporal_store
-            .query_events_in_range(now - Duration::days(1), now + Duration::days(14))?;
+            .query_events_in_range(self.week_start, self.week_start + Duration::days(7))?;
+        self.routines_snapshot = self.temporal_store.list_routines()?;
+        self.projects_snapshot = self.temporal_store.list_projects()?;
         self.observatory_summary = self.observatory_store.longitudinal_summary()?;
         self.resources = ResourceTelemetry::sample();
         Ok(())
@@ -240,6 +262,122 @@ impl ClaraUiModel {
         self.tasks_snapshot.push(title);
         self.new_task_title.clear();
         self.status_banner = format!("Created task {}", task.meta.id);
+        Ok(())
+    }
+
+    /// Create a user calendar event in the shared `TemporalStore`.
+    pub fn add_user_event(&mut self) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let title = self.new_event_title.trim().to_string();
+        if title.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let event = CalendarEvent {
+            meta: RecordMeta::new(Ownership::ProtectedUser, Actor::User, now),
+            title,
+            starts_at: now + Duration::hours(1),
+            ends_at: now + Duration::hours(2),
+            all_day: false,
+            timezone: "UTC".to_string(),
+            location: None,
+            recurrence_rule: None,
+            linked_task_id: None,
+        };
+        self.temporal_store.create_event(&event)?;
+        self.new_event_title.clear();
+        self.refresh()?;
+        self.status_banner = format!("Added calendar event {}", event.meta.id);
+        Ok(())
+    }
+
+    /// Delete a calendar event by ID.
+    pub fn delete_event(
+        &mut self,
+        id: RecordId,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.temporal_store.delete_event(id, &Actor::User)?;
+        self.refresh()?;
+        self.status_banner = format!("Deleted calendar event {id}");
+        Ok(())
+    }
+
+    /// Create a daily routine and materialize its occurrences for the current week.
+    pub fn add_user_routine(&mut self) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let title = self.new_routine_title.trim().to_string();
+        if title.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let routine = RoutineDefinition {
+            meta: RecordMeta::new(Ownership::Shared, Actor::User, now),
+            title,
+            pattern: "daily".to_string(),
+            timezone: "UTC".to_string(),
+            flexible: true,
+            min_duration_minutes: 30,
+            max_duration_minutes: 60,
+            linked_task_id: None,
+        };
+        self.temporal_store
+            .create_routine(&routine, &RecurrencePattern::Daily)?;
+        let _ = self.temporal_store.materialize_routine_occurrences(
+            routine.meta.id,
+            NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default(),
+            self.week_start,
+            self.week_start + Duration::days(7),
+            &std::collections::HashSet::new(),
+        )?;
+        self.new_routine_title.clear();
+        self.refresh()?;
+        self.status_banner = format!("Added daily routine {}", routine.meta.id);
+        Ok(())
+    }
+
+    /// Delete a daily routine by ID.
+    pub fn delete_routine(
+        &mut self,
+        id: RecordId,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.temporal_store.delete_routine(id, &Actor::User)?;
+        self.refresh()?;
+        self.status_banner = format!("Deleted daily routine {id}");
+        Ok(())
+    }
+
+    /// Create a project in the shared `TemporalStore`.
+    pub fn add_user_project(&mut self) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let title = self.new_project_title.trim().to_string();
+        if title.is_empty() {
+            return Ok(());
+        }
+        let goal = if self.new_project_goal.trim().is_empty() {
+            title.clone()
+        } else {
+            self.new_project_goal.trim().to_string()
+        };
+        let now = Utc::now();
+        let project = Project {
+            meta: RecordMeta::new(Ownership::Shared, Actor::User, now),
+            title,
+            goal,
+            termination_condition: None,
+        };
+        self.temporal_store.create_project(&project)?;
+        self.new_project_title.clear();
+        self.new_project_goal.clear();
+        self.refresh()?;
+        self.status_banner = format!("Added project {}", project.meta.id);
+        Ok(())
+    }
+
+    /// Delete a project by ID.
+    pub fn delete_project(
+        &mut self,
+        id: RecordId,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.temporal_store.delete_project(id, &Actor::User)?;
+        self.refresh()?;
+        self.status_banner = format!("Deleted project {id}");
         Ok(())
     }
 
@@ -315,6 +453,20 @@ impl ClaraUiModel {
     }
 }
 
+fn current_week_start(now: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
+    let days_from_mon = match now.weekday() {
+        Weekday::Mon => 0,
+        Weekday::Tue => 1,
+        Weekday::Wed => 2,
+        Weekday::Thu => 3,
+        Weekday::Fri => 4,
+        Weekday::Sat => 5,
+        Weekday::Sun => 6,
+    };
+    let mon_date = now.date_naive() - Duration::days(days_from_mon);
+    Utc.from_utc_datetime(&mon_date.and_hms_opt(0, 0, 0).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +503,31 @@ mod tests {
         model.new_task_title = "Review Stage 12 UI".into();
         model.add_user_task().unwrap();
         assert_eq!(model.tasks_snapshot.len(), 1);
+
+        // Calendar add + delete across current week
+        model.new_event_title = "Team Sync".into();
+        model.add_user_event().unwrap();
+        assert_eq!(model.events_snapshot.len(), 1);
+        let ev_id = model.events_snapshot[0].meta.id;
+        model.delete_event(ev_id).unwrap();
+        assert!(model.events_snapshot.is_empty());
+
+        // Daily Routine add + delete
+        model.new_routine_title = "Morning Review".into();
+        model.add_user_routine().unwrap();
+        assert_eq!(model.routines_snapshot.len(), 1);
+        let r_id = model.routines_snapshot[0].meta.id;
+        model.delete_routine(r_id).unwrap();
+        assert!(model.routines_snapshot.is_empty());
+
+        // Project add + delete
+        model.new_project_title = "Clara UI Polish".into();
+        model.new_project_goal = "Complete CRUD views".into();
+        model.add_user_project().unwrap();
+        assert_eq!(model.projects_snapshot.len(), 1);
+        let p_id = model.projects_snapshot[0].meta.id;
+        model.delete_project(p_id).unwrap();
+        assert!(model.projects_snapshot.is_empty());
 
         model.toggle_emergency_stop().unwrap();
         assert!(model.emergency_stopped);

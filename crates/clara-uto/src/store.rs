@@ -592,6 +592,181 @@ impl TemporalStore {
         Ok(event)
     }
 
+    /// Soft-delete a calendar event (enforcing ownership policy and audit trail).
+    pub fn delete_event(&self, event_id: RecordId, actor: &Actor) -> Result<()> {
+        let mut conn = self.conn.lock().expect("uto store poisoned");
+        let tx = conn.transaction()?;
+        let meta_json: Option<String> = tx
+            .query_row(
+                "SELECT meta_json FROM uto_calendar_events WHERE id = ?1",
+                params![event_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(mj) = meta_json else {
+            return Err(UtoError::NotFound(event_id.to_string()));
+        };
+        let mut meta: RecordMeta = serde_json::from_str(&mj)?;
+        meta.check_mutation(actor, meta.revision)?;
+        meta.status = RecordStatus::Deleted;
+        meta.revision = meta.revision.next();
+        meta.updated_at = Utc::now();
+        meta.last_edited_by = actor.clone();
+
+        tx.execute(
+            "UPDATE uto_calendar_events SET status = 'deleted', meta_json = ?1, revision = ?2 WHERE id = ?3",
+            params![serde_json::to_string(&meta)?, meta.revision.0, event_id.to_string()],
+        )?;
+        record_audit(
+            &tx,
+            event_id,
+            actor,
+            meta.updated_at,
+            "delete_event",
+            None,
+            None,
+            Some("user/clara delete"),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// List all non-deleted routines.
+    pub fn list_routines(&self) -> Result<Vec<RoutineDefinition>> {
+        let conn = self.conn.lock().expect("uto store poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT meta_json, title, timezone, flexible, min_duration_minutes, max_duration_minutes, linked_task_id
+             FROM uto_routines",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i32>(3)?,
+                r.get::<_, u32>(4)?,
+                r.get::<_, u32>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (meta_j, title, tz, flex_i, min_m, max_m, linked_s) = row?;
+            let meta: RecordMeta = serde_json::from_str(&meta_j)?;
+            if meta.status == RecordStatus::Deleted {
+                continue;
+            }
+            out.push(RoutineDefinition {
+                meta,
+                title,
+                pattern: "daily".to_string(),
+                timezone: tz,
+                flexible: flex_i != 0,
+                min_duration_minutes: min_m,
+                max_duration_minutes: max_m,
+                linked_task_id: linked_s
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok().map(RecordId)),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Delete a routine definition (cascades its occurrences).
+    pub fn delete_routine(&self, routine_id: RecordId, actor: &Actor) -> Result<()> {
+        let mut conn = self.conn.lock().expect("uto store poisoned");
+        let tx = conn.transaction()?;
+        let meta_j: Option<String> = tx
+            .query_row(
+                "SELECT meta_json FROM uto_routines WHERE id = ?1",
+                params![routine_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(mj) = meta_j else {
+            return Err(UtoError::NotFound(routine_id.to_string()));
+        };
+        let meta: RecordMeta = serde_json::from_str(&mj)?;
+        meta.check_mutation(actor, meta.revision)?;
+        tx.execute(
+            "DELETE FROM uto_routines WHERE id = ?1",
+            params![routine_id.to_string()],
+        )?;
+        record_audit(
+            &tx,
+            routine_id,
+            actor,
+            Utc::now(),
+            "delete_routine",
+            None,
+            None,
+            Some("routine deleted"),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// List all projects in `uto_projects`.
+    pub fn list_projects(&self) -> Result<Vec<Project>> {
+        let conn = self.conn.lock().expect("uto store poisoned");
+        let mut stmt =
+            conn.prepare("SELECT meta_json, title, goal, termination_condition FROM uto_projects")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (meta_j, title, goal, term) = row?;
+            let meta: RecordMeta = serde_json::from_str(&meta_j)?;
+            out.push(Project {
+                meta,
+                title,
+                goal,
+                termination_condition: term,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Delete a project from `uto_projects`.
+    pub fn delete_project(&self, project_id: RecordId, actor: &Actor) -> Result<()> {
+        let mut conn = self.conn.lock().expect("uto store poisoned");
+        let tx = conn.transaction()?;
+        let meta_j: Option<String> = tx
+            .query_row(
+                "SELECT meta_json FROM uto_projects WHERE id = ?1",
+                params![project_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(mj) = meta_j else {
+            return Err(UtoError::NotFound(project_id.to_string()));
+        };
+        let meta: RecordMeta = serde_json::from_str(&mj)?;
+        meta.check_mutation(actor, meta.revision)?;
+        tx.execute(
+            "DELETE FROM uto_projects WHERE id = ?1",
+            params![project_id.to_string()],
+        )?;
+        record_audit(
+            &tx,
+            project_id,
+            actor,
+            Utc::now(),
+            "delete_project",
+            None,
+            None,
+            Some("project deleted"),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Create a Daily Routine definition.
     pub fn create_routine(
         &self,
