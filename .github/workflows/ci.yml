@@ -1,0 +1,42 @@
+name: Clara OS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-no-python:
+    name: Enforce Pure-Rust / No-Python Policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for Python files or build scripts
+        run: |
+          if find crates docs -type f \( -name "*.py" -o -name "requirements*.txt" -o -name "pyproject.toml" -o -name "setup.py" \) | grep -q .; then
+            echo "ERROR: Python files found in repository!"
+            exit 1
+          fi
+
+  rust-ci:
+    name: Format, Clippy, Test, Offline Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Fetch dependencies
+        run: cargo fetch --locked || cargo fetch
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run tests (offline)
+        run: cargo test --workspace --offline
+      - name: Release build (offline)
+        run: cargo build --workspace --release --offline

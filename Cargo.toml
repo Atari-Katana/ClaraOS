@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/clara-core",
+    "crates/clara-daemon",
+    "crates/clara-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT OR Apache-2.0"
+authors = ["Clara OS Contributors"]
+description = "Clara OS — Persistent autonomous cognitive system in pure Rust"
+
+[workspace.dependencies]
+clara-core = { path = "crates/clara-core" }
+
+# Async runtime & concurrency
+tokio = { version = "1.41", features = ["full"] }
+
+# Serialization & config
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+
+# Time, IDs, paths
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v7", "serde"] }
+directories = "5.0"
+
+# Error handling & observability
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+# Testing & benchmarking
+criterion = { version = "0.5", features = ["html_reports"] }
+proptest = "1.5"
+tempfile = "3.14"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.bench]
+inherits = "release"
+debug = true
+strip = false

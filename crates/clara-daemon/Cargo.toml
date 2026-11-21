@@ -1,0 +1,24 @@
+[package]
+name = "clara-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Clara OS continuous event-driven daemon (Stage 0 foundation)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "clara-os"
+path = "src/main.rs"
+
+[dependencies]
+clara-core = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
