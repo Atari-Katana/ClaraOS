@@ -14,6 +14,7 @@ members = [
     "crates/clara-observatory",
     "crates/clara-conversation",
     "crates/clara-ui",
+    "crates/clara-gpui",
     "crates/clara-voice",
     "crates/clara-daemon",
     "crates/clara-bench",
@@ -43,6 +44,9 @@ clara-conversation = { path = "crates/clara-conversation" }
 clara-ui = { path = "crates/clara-ui" }
 clara-voice = { path = "crates/clara-voice" }
 iced = "0.13"
+gpui = { package = "gpui-pre", version = "=0.3.12" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["wayland"] }
+gpui-component = { version = "=0.10.0", default-features = false }
 sha2 = "0.10"
 
 # HTTP / Streaming

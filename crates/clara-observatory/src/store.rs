@@ -142,9 +142,8 @@ impl ObservatoryStore {
     pub fn verify_chain(&self) -> Result<usize> {
         let records = self.list_all()?;
         let mut expected_prev = GENESIS_HASH.to_string();
-        let mut expected_seq = 1i64;
 
-        for rec in &records {
+        for (expected_seq, rec) in (1i64..).zip(records.iter()) {
             if rec.seq != expected_seq {
                 return Err(ObservatoryError::TamperDetected {
                     seq: rec.seq,
@@ -176,7 +175,6 @@ impl ObservatoryStore {
                 });
             }
             expected_prev.clone_from(&rec.entry_hash);
-            expected_seq += 1;
         }
         Ok(records.len())
     }

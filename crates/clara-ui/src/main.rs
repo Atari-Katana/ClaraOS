@@ -10,10 +10,42 @@ use clara_core::temporal::{Actor, RecordId};
 use clara_core::ClaraPaths;
 use clara_inference::{ChatMessage, DreadnoughtBackend, DreadnoughtConfig, GenerateRequest};
 use clara_memory::{AccessClass, MemoryClass, NewMemory, VerificationStatus};
-use clara_ui::{ClaraUiModel, UiTab};
-use iced::widget::{button, column, container, row, scrollable, text, text_input};
-use iced::{Element, Length, Task, Theme};
+use clara_ui::{ClaraUiModel, PermissionsSubTab, UiTab};
+use iced::widget::{
+    button, column, container, horizontal_space, row, scrollable, text, text_input,
+};
+use iced::{Background, Border, Color, Element, Font, Length, Task, Theme};
 use tokio::sync::watch;
+
+/// 1894–1895 Gilded Age editorial serif (Century / URW C059) for body & UI copy.
+const GILDED_SERIF_FONT: Font = Font::with_name("C059");
+/// Victorian display titling font (Girassol) for headings and masthead titles.
+const VICTORIAN_TITLE_FONT: Font = Font::with_name("Girassol");
+
+/// Light sand parchment background (`#F2EAD9`).
+const LIGHT_SAND: Color = Color::from_rgb(0.949, 0.918, 0.851);
+/// Iron gall black ink (`#1C1714`).
+const IRON_GALL_INK: Color = Color::from_rgb(0.110, 0.090, 0.078);
+
+fn sand_and_iron_gall_theme() -> Theme {
+    Theme::custom(
+        "Gilded Sand".to_string(),
+        iced::theme::Palette {
+            background: LIGHT_SAND,
+            text: IRON_GALL_INK,
+            primary: Color::from_rgb(0.24, 0.19, 0.14),
+            success: Color::from_rgb(0.22, 0.42, 0.25),
+            danger: Color::from_rgb(0.62, 0.16, 0.14),
+        },
+    )
+}
+
+fn victorian_title<'a>(
+    label: impl iced::widget::text::IntoFragment<'a>,
+    size: f32,
+) -> iced::widget::Text<'a> {
+    text(label).font(VICTORIAN_TITLE_FONT).size(size)
+}
 
 #[derive(Debug, Clone)]
 enum Message {
@@ -37,6 +69,13 @@ enum Message {
     SearchMemory,
     ToggleEmergencyStop,
     Refresh,
+    SelectPermissionsSubTab(PermissionsSubTab),
+    PersonaNameChanged(String),
+    PersonaBioChanged(String),
+    ChatPromptChanged(String),
+    CognitivePromptChanged(String),
+    SavePersona,
+    ResetPersonaDefaults,
 }
 
 struct ClaraApp {
@@ -122,6 +161,17 @@ impl ClaraApp {
                     self.model.status_banner = format!("Refresh error: {err}");
                 }
             }
+            Message::SelectPermissionsSubTab(sub) => self.model.permissions_subtab = sub,
+            Message::PersonaNameChanged(s) => self.model.persona_name_input = s,
+            Message::PersonaBioChanged(s) => self.model.persona_bio_input = s,
+            Message::ChatPromptChanged(s) => self.model.chat_prompt_input = s,
+            Message::CognitivePromptChanged(s) => self.model.cognitive_prompt_input = s,
+            Message::SavePersona => {
+                if let Err(err) = self.model.save_persona() {
+                    self.model.status_banner = format!("Persona save error: {err}");
+                }
+            }
+            Message::ResetPersonaDefaults => self.model.reset_persona_defaults(),
         }
         Task::none()
     }
@@ -151,9 +201,11 @@ impl ClaraApp {
             .memory_engine
             .search_semantic(&msg, 4, AccessClass::Internal, false, None)
             .unwrap_or_default();
-        let mut sys_prompt = String::from(
-            "You are Clara Pennington, a persistent autonomous cognitive system running locally on Clara OS. Be concise, honest, and helpful.",
-        );
+        let mut sys_prompt = self
+            .model
+            .config
+            .persona
+            .assemble_chat_system_prompt(&self.model.config.persona_name);
         if !mem_hits.is_empty() {
             sys_prompt.push_str("\nRelevant memories:\n");
             for h in mem_hits {
@@ -225,9 +277,9 @@ impl ClaraApp {
 
         // Single-persona portrait header + live state + Emergency Stop
         let header = row![
-            container(text("CP").size(22)).padding(10),
+            container(victorian_title("CP", 24.0)).padding(10),
             column![
-                text(&self.model.config.persona_name).size(20),
+                victorian_title(&self.model.config.persona_name, 24.0),
                 text(format!(
                     "State: {} | Engine: {} | {}",
                     self.model.lifecycle_state,
@@ -270,12 +322,49 @@ impl ClaraApp {
     }
 
     fn view_chat(&self) -> Element<'_, Message> {
-        let mut msgs = column![].spacing(6);
+        let mut msgs = column![].spacing(10).width(Length::Fill);
         for (speaker, body) in &self.model.chat_log {
-            msgs = msgs.push(text(format!("{speaker}: {body}")).size(14));
+            let is_user = speaker == "User";
+            let bubble = container(column![text(speaker).size(12), text(body).size(15)].spacing(4))
+                .padding([10, 18])
+                .max_width(720)
+                .style(move |_theme: &Theme| {
+                    let (bg, border_color) = if is_user {
+                        (
+                            Color::from_rgb(0.898, 0.847, 0.745),
+                            Color::from_rgb(0.55, 0.47, 0.36),
+                        )
+                    } else {
+                        (
+                            Color::from_rgb(0.980, 0.961, 0.914),
+                            Color::from_rgb(0.71, 0.63, 0.51),
+                        )
+                    };
+                    container::Style {
+                        background: Some(Background::Color(bg)),
+                        text_color: Some(IRON_GALL_INK),
+                        border: Border {
+                            color: border_color,
+                            width: 1.2,
+                            radius: 20.0.into(),
+                        },
+                        ..Default::default()
+                    }
+                });
+
+            let line = if is_user {
+                row![
+                    horizontal_space().width(Length::FillPortion(1)),
+                    container(bubble).width(Length::FillPortion(1)),
+                ]
+                .width(Length::Fill)
+            } else {
+                row![bubble, horizontal_space()].width(Length::Fill)
+            };
+            msgs = msgs.push(line);
         }
         column![
-            scrollable(msgs).height(Length::Fill),
+            scrollable(msgs).width(Length::Fill).height(Length::Fill),
             row![
                 text_input("Message Clara Pennington...", &self.model.chat_input)
                     .on_input(Message::ChatInputChanged)
@@ -295,7 +384,7 @@ impl ClaraApp {
             list = list.push(text(format!("- {t}")).size(14));
         }
         column![
-            text("TODO / Task List (Shared UTO Store)").size(18),
+            victorian_title("TODO / Task List (Shared UTO Store)", 22.0),
             row![
                 text_input("New task title...", &self.model.new_task_title)
                     .on_input(Message::TaskTitleChanged)
@@ -347,7 +436,7 @@ impl ClaraApp {
         }
 
         column![
-            text("Calendar — Full Week View (Monday–Sunday)").size(18),
+            victorian_title("Calendar — Full Week View (Monday–Sunday)", 22.0),
             row![
                 text_input("New calendar event title...", &self.model.new_event_title)
                     .on_input(Message::EventTitleChanged)
@@ -384,7 +473,7 @@ impl ClaraApp {
             );
         }
         column![
-            text("Daily Routines (Shared UTO Store)").size(18),
+            victorian_title("Daily Routines (Shared UTO Store)", 22.0),
             row![
                 text_input("New daily routine title...", &self.model.new_routine_title)
                     .on_input(Message::RoutineTitleChanged)
@@ -414,7 +503,7 @@ impl ClaraApp {
             );
         }
         column![
-            text("Projects (Shared UTO Store)").size(18),
+            victorian_title("Projects (Shared UTO Store)", 22.0),
             row![
                 text_input("New project title...", &self.model.new_project_title)
                     .on_input(Message::ProjectTitleChanged)
@@ -438,7 +527,7 @@ impl ClaraApp {
             list = list.push(text(hit).size(14));
         }
         column![
-            text("Memory Inspection (SQLite + USearch + petgraph)").size(18),
+            victorian_title("Memory Inspection (SQLite + USearch + petgraph)", 22.0),
             row![
                 text_input("Search semantic memory...", &self.model.memory_query)
                     .on_input(Message::MemoryQueryChanged)
@@ -456,7 +545,7 @@ impl ClaraApp {
     fn view_observatory(&self) -> Element<'_, Message> {
         let s = &self.model.observatory_summary;
         column![
-            text("Emergence Observatory (Append-Only Hash Chain)").size(18),
+            victorian_title("Emergence Observatory (Append-Only Hash Chain)", 22.0),
             text(format!("Total records: {}", s.total_records)),
             text(format!("Chain verified: {}", s.chain_verified)),
             text(format!("Autonomous choices: {}", s.autonomous_choices)),
@@ -473,11 +562,29 @@ impl ClaraApp {
     }
 
     fn view_permissions(&self) -> Element<'_, Message> {
+        let sub_nav = row![
+            button(text("Resources & Safety")).on_press(Message::SelectPermissionsSubTab(
+                PermissionsSubTab::Resources
+            )),
+            button(text("Persona & System Prompts"))
+                .on_press(Message::SelectPermissionsSubTab(PermissionsSubTab::Persona)),
+        ]
+        .spacing(8);
+
+        let content: Element<'_, Message> = match self.model.permissions_subtab {
+            PermissionsSubTab::Resources => self.view_permissions_resources(),
+            PermissionsSubTab::Persona => self.view_persona_page(),
+        };
+
+        column![sub_nav, content].spacing(12).into()
+    }
+
+    fn view_permissions_resources(&self) -> Element<'_, Message> {
         let r = &self.model.resources;
         let fmt_mib = |v: Option<u64>| v.map_or_else(|| "N/A".to_string(), |m| format!("{m} MiB"));
 
         column![
-            text("Resources & Safety Permissions").size(18),
+            victorian_title("Resources & Safety Permissions", 22.0),
             text(format!(
                 "Mandatory Inference Engine: {}",
                 self.model.config.inference.engine
@@ -509,6 +616,94 @@ impl ClaraApp {
         ]
         .spacing(6)
         .into()
+    }
+
+    fn view_persona_page(&self) -> Element<'_, Message> {
+        let id = &self.model.persona_identity;
+        let inf = &self.model.config.inference;
+
+        let mut principles = column![].spacing(4);
+        for p in &id.immutable_principles {
+            principles = principles.push(text(format!("• {p}")).size(14));
+        }
+
+        let details = container(
+            column![
+                victorian_title("Clara Persona Details", 19.0),
+                text(format!(
+                    "Executive Name: {}",
+                    self.model.config.persona_name
+                ))
+                .size(14),
+                text(format!("Identity UUID: {}", id.id)).size(14),
+                text(format!(
+                    "Initialized: {}",
+                    id.created_at.format("%Y-%m-%d %H:%M UTC")
+                ))
+                .size(14),
+                text(format!(
+                    "Main Model: {}",
+                    inf.default_model.as_deref().unwrap_or("(none)")
+                ))
+                .size(14),
+                text(format!(
+                    "Draft Model: {} (spec_enabled={}, depth={})",
+                    inf.draft_model.as_deref().unwrap_or("(none)"),
+                    inf.spec_enabled,
+                    inf.spec_depth
+                ))
+                .size(14),
+                text("Immutable Principles:").size(14),
+                principles,
+            ]
+            .spacing(4),
+        )
+        .padding(12)
+        .style(container::rounded_box);
+
+        let editor = column![
+            victorian_title("Persona & System Prompts", 19.0),
+            text("Persona Name:").size(14),
+            text_input("Persona Name", &self.model.persona_name_input)
+                .on_input(Message::PersonaNameChanged)
+                .width(Length::Fill),
+            text("Biography / Description:").size(14),
+            text_input("Clara biography...", &self.model.persona_bio_input)
+                .on_input(Message::PersonaBioChanged)
+                .width(Length::Fill),
+            text(format!(
+                "Chat System Prompt ({} chars):",
+                self.model.chat_prompt_input.len()
+            ))
+            .size(14),
+            text_input(
+                "Primary chat system prompt...",
+                &self.model.chat_prompt_input
+            )
+            .on_input(Message::ChatPromptChanged)
+            .width(Length::Fill),
+            text(format!(
+                "Autonomous / Cognitive System Prompt ({} chars):",
+                self.model.cognitive_prompt_input.len()
+            ))
+            .size(14),
+            text_input(
+                "Autonomous reflection system prompt...",
+                &self.model.cognitive_prompt_input
+            )
+            .on_input(Message::CognitivePromptChanged)
+            .width(Length::Fill),
+            row![
+                button(text("Save Persona & Prompts")).on_press(Message::SavePersona),
+                button(text("Reset Defaults")).on_press(Message::ResetPersonaDefaults),
+            ]
+            .spacing(8),
+        ]
+        .spacing(8);
+
+        scrollable(column![details, editor].spacing(14))
+            .height(Length::Fill)
+            .into()
     }
 }
 
@@ -631,7 +826,8 @@ fn main() -> ExitCode {
     }
 
     match iced::application("Clara OS", ClaraApp::update, ClaraApp::view)
-        .theme(|_| Theme::Dark)
+        .default_font(GILDED_SERIF_FONT)
+        .theme(|_| sand_and_iron_gall_theme())
         .run_with(ClaraApp::new)
     {
         Ok(()) => ExitCode::SUCCESS,

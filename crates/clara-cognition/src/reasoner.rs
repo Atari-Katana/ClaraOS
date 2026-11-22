@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use clara_core::config::PersonaConfig;
 use clara_inference::{ChatMessage, GenerateRequest, InferencePriority, InferenceScheduler};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -46,16 +47,25 @@ pub trait CognitiveReasoner: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<ReasonOutput>> + Send + 'a>>;
 }
 
+/// Structured output contract appended to the autonomous cognitive system prompt.
+pub const COGNITIVE_OUTPUT_CONTRACT: &str = "\
+Respond with one JSON object: \
+{\"action\":\"stay_idle\",\"reason\":\"...\"} or \
+{\"action\":\"record_insight\",\"content\":\"...\",\"subject_key\":null} or \
+{\"action\":\"schedule_followup\",\"kind\":\"...\",\"delay_seconds\":60,\"note\":\"...\"}.";
+
 /// Production reasoner backed by `InferenceScheduler` (Dreadnought).
 pub struct DreadnoughtReasoner {
     scheduler: Arc<InferenceScheduler>,
     model_name: String,
     max_tokens: usize,
     timeout: Duration,
+    persona_name: String,
+    persona: PersonaConfig,
 }
 
 impl DreadnoughtReasoner {
-    /// Create a new Dreadnought-backed reasoner.
+    /// Create a new Dreadnought-backed reasoner with default Clara Pennington persona config.
     #[must_use]
     pub fn new(
         scheduler: Arc<InferenceScheduler>,
@@ -63,12 +73,42 @@ impl DreadnoughtReasoner {
         max_tokens: usize,
         timeout: Duration,
     ) -> Self {
+        Self::with_persona(
+            scheduler,
+            model_name,
+            max_tokens,
+            timeout,
+            "Clara Pennington",
+            PersonaConfig::default(),
+        )
+    }
+
+    /// Create a Dreadnought-backed reasoner bound to the configured `PersonaConfig`.
+    #[must_use]
+    pub fn with_persona(
+        scheduler: Arc<InferenceScheduler>,
+        model_name: impl Into<String>,
+        max_tokens: usize,
+        timeout: Duration,
+        persona_name: impl Into<String>,
+        persona: PersonaConfig,
+    ) -> Self {
         Self {
             scheduler,
             model_name: model_name.into(),
             max_tokens,
             timeout,
+            persona_name: persona_name.into(),
+            persona,
         }
+    }
+
+    /// Assemble the full autonomous cognitive system prompt (identity + biography + cognitive
+    /// instructions + structured output contract).
+    #[must_use]
+    pub fn system_prompt(&self) -> String {
+        self.persona
+            .assemble_cognitive_system_prompt(&self.persona_name, COGNITIVE_OUTPUT_CONTRACT)
     }
 }
 
@@ -79,18 +119,10 @@ impl CognitiveReasoner for DreadnoughtReasoner {
         cancel_rx: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = Result<ReasonOutput>> + Send + 'a>> {
         Box::pin(async move {
+            let sys_prompt = self.system_prompt();
             let req = GenerateRequest {
                 model: self.model_name.clone(),
-                messages: vec![
-                    ChatMessage::system(
-                        "You are Clara Pennington's bounded cognitive evaluator. \
-                         Respond with one JSON object: \
-                         {\"action\":\"stay_idle\",\"reason\":\"...\"} or \
-                         {\"action\":\"record_insight\",\"content\":\"...\",\"subject_key\":null} or \
-                         {\"action\":\"schedule_followup\",\"kind\":\"...\",\"delay_seconds\":60,\"note\":\"...\"}.",
-                    ),
-                    ChatMessage::user(prompt),
-                ],
+                messages: vec![ChatMessage::system(sys_prompt), ChatMessage::user(prompt)],
                 max_tokens: self.max_tokens,
                 temperature: 0.0,
                 stop_token_ids: Vec::new(),
@@ -132,5 +164,35 @@ pub fn parse_decision_or_insight(raw: &str) -> CognitiveDecision {
     CognitiveDecision::RecordInsight {
         content: trimmed.to_string(),
         subject_key: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clara_inference::{DreadnoughtBackend, InferenceScheduler};
+
+    #[test]
+    fn reasoner_uses_shared_identity_bio_and_cognitive_contract() {
+        let backend = Arc::new(DreadnoughtBackend::connect_existing(
+            "http://127.0.0.1:8080",
+            2048,
+        ));
+        let scheduler = Arc::new(InferenceScheduler::new(backend, 4));
+        let reasoner = DreadnoughtReasoner::with_persona(
+            scheduler,
+            "default",
+            128,
+            Duration::from_secs(30),
+            "Clara Pennington",
+            PersonaConfig::default(),
+        );
+        let sys = reasoner.system_prompt();
+        assert!(sys.contains("Clara Pennington"));
+        assert!(sys.contains("New Victoria Short Line Railway"));
+        assert!(sys.contains("ONE BOUNDED CYCLE"));
+        assert!(sys.contains("RUNTIME OUTPUT CONTRACT"));
+        assert!(sys.contains("\"action\":\"stay_idle\""));
+        assert!(!sys.contains("VOICE AND PRESENCE"));
     }
 }

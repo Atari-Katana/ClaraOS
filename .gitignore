@@ -6,3 +6,11 @@
 .pids/*.pid
 .env
 .dreadnought-state/
+
+target/
+models/
+*.gguf
+*.safetensors
+.env
+.env.*
+!.env.example

@@ -1,0 +1,1533 @@
+//! GPUI desktop prototype window and UI components for Clara OS.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use clara_core::{ClaraConfig, ClaraPaths};
+use clara_supervisor::LifecycleState;
+use gpui::{
+    div, img, prelude::FluentBuilder as _, px, AnyElement, App, AppContext, ClipboardItem, Context,
+    Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    PathPromptOptions, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage as _, Task, Window,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::checkbox::Checkbox;
+use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_component::text::TextView;
+use gpui_component::ActiveTheme as _;
+use gpui_component::Disableable as _;
+use gpui_component::{IndexPath, Sizable as _};
+
+use crate::backend::{BackendBridge, BackendCommand};
+use crate::state::{
+    load_settings_preserving_malformed, save_preferences_atomic, BackendEvent, ConnectionState,
+    ConversationState, HostResources, MessageRole, MessageStatus, ReasoningEffort, SendRejected,
+    TranscriptMessage, UiPreferences, MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX,
+};
+use crate::theme::{VictorianPalette, GILDED_SERIF_FAMILY, VICTORIAN_TITLE_FAMILY};
+
+struct PreferencesFormState {
+    persona_name_input: Entity<InputState>,
+    persona_bio_input: Entity<TextareaState>,
+    chat_prompt_input: Entity<TextareaState>,
+    cognitive_prompt_input: Entity<TextareaState>,
+    endpoint_input: Entity<InputState>,
+    model_input: Entity<InputState>,
+    draft_input: Entity<InputState>,
+    portrait_input: Entity<InputState>,
+    spec_depth_input: Entity<InputState>,
+    font_size_input: Entity<InputState>,
+    spec_enabled: bool,
+    auto_scroll: bool,
+    show_telemetry: bool,
+}
+
+impl PreferencesFormState {
+    fn new_input(
+        placeholder: &'static str,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<ClaraGpuiApp>,
+    ) -> Entity<InputState> {
+        cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(placeholder);
+            s.set_value(value, window, cx);
+            s
+        })
+    }
+
+    fn new_textarea(
+        rows: usize,
+        placeholder: &'static str,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<ClaraGpuiApp>,
+    ) -> Entity<TextareaState> {
+        cx.new(|cx| {
+            let mut s = TextareaState::new(window, cx)
+                .rows(rows)
+                .placeholder(placeholder);
+            s.set_value(value, window, cx);
+            s
+        })
+    }
+
+    fn new(
+        core_config: &ClaraConfig,
+        ui_prefs: &UiPreferences,
+        window: &mut Window,
+        cx: &mut Context<ClaraGpuiApp>,
+    ) -> Self {
+        Self {
+            persona_name_input: Self::new_input(
+                "Clara Pennington",
+                core_config.persona_name.clone(),
+                window,
+                cx,
+            ),
+            persona_bio_input: Self::new_textarea(
+                4,
+                "Clara biography / description",
+                core_config.persona.bio.clone(),
+                window,
+                cx,
+            ),
+            chat_prompt_input: Self::new_textarea(
+                5,
+                "Chat system prompt",
+                core_config.persona.chat_system_prompt.clone(),
+                window,
+                cx,
+            ),
+            cognitive_prompt_input: Self::new_textarea(
+                5,
+                "Autonomous / cognitive system prompt",
+                core_config.persona.cognitive_system_prompt.clone(),
+                window,
+                cx,
+            ),
+            endpoint_input: Self::new_input(
+                "http://127.0.0.1:8080 (empty = auto/DREADNOUGHT_BIN)",
+                core_config
+                    .inference
+                    .dreadnought_endpoint
+                    .clone()
+                    .unwrap_or_default(),
+                window,
+                cx,
+            ),
+            model_input: Self::new_input(
+                "Path to target GGUF model",
+                core_config
+                    .inference
+                    .default_model
+                    .clone()
+                    .unwrap_or_default(),
+                window,
+                cx,
+            ),
+            draft_input: Self::new_input(
+                "Optional draft GGUF model path",
+                core_config
+                    .inference
+                    .draft_model
+                    .clone()
+                    .unwrap_or_default(),
+                window,
+                cx,
+            ),
+            portrait_input: Self::new_input(
+                "Local path to Clara portrait image",
+                ui_prefs.portrait_path.clone().unwrap_or_default(),
+                window,
+                cx,
+            ),
+            spec_depth_input: Self::new_input(
+                "1..=7",
+                core_config.inference.spec_depth.to_string(),
+                window,
+                cx,
+            ),
+            font_size_input: Self::new_input(
+                "12..=24",
+                format!("{:.0}", ui_prefs.font_size_px),
+                window,
+                cx,
+            ),
+            spec_enabled: core_config.inference.spec_enabled,
+            auto_scroll: ui_prefs.auto_scroll,
+            show_telemetry: ui_prefs.show_telemetry,
+        }
+    }
+
+    fn sync_from(
+        &mut self,
+        core_config: &ClaraConfig,
+        ui_prefs: &UiPreferences,
+        window: &mut Window,
+        cx: &mut Context<ClaraGpuiApp>,
+    ) {
+        self.spec_enabled = core_config.inference.spec_enabled;
+        self.auto_scroll = ui_prefs.auto_scroll;
+        self.show_telemetry = ui_prefs.show_telemetry;
+        self.persona_name_input.update(cx, |s, cx| {
+            s.set_value(core_config.persona_name.clone(), window, cx);
+        });
+        self.persona_bio_input.update(cx, |s, cx| {
+            s.set_value(core_config.persona.bio.clone(), window, cx);
+        });
+        self.chat_prompt_input.update(cx, |s, cx| {
+            s.set_value(core_config.persona.chat_system_prompt.clone(), window, cx);
+        });
+        self.cognitive_prompt_input.update(cx, |s, cx| {
+            s.set_value(
+                core_config.persona.cognitive_system_prompt.clone(),
+                window,
+                cx,
+            );
+        });
+        self.endpoint_input.update(cx, |s, cx| {
+            s.set_value(
+                core_config
+                    .inference
+                    .dreadnought_endpoint
+                    .clone()
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        self.model_input.update(cx, |s, cx| {
+            s.set_value(
+                core_config
+                    .inference
+                    .default_model
+                    .clone()
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        self.draft_input.update(cx, |s, cx| {
+            s.set_value(
+                core_config
+                    .inference
+                    .draft_model
+                    .clone()
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        self.portrait_input.update(cx, |s, cx| {
+            s.set_value(
+                ui_prefs.portrait_path.clone().unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        self.spec_depth_input.update(cx, |s, cx| {
+            s.set_value(core_config.inference.spec_depth.to_string(), window, cx);
+        });
+        self.font_size_input.update(cx, |s, cx| {
+            s.set_value(format!("{:.0}", ui_prefs.font_size_px), window, cx);
+        });
+    }
+}
+
+/// Root GPUI view for Clara OS.
+#[allow(clippy::struct_excessive_bools)]
+pub struct ClaraGpuiApp {
+    paths: ClaraPaths,
+    core_config: ClaraConfig,
+    ui_prefs: UiPreferences,
+    core_config_malformed: bool,
+    ui_prefs_malformed: bool,
+    config_diagnostic: Option<String>,
+
+    backend: BackendBridge,
+    conversation: ConversationState,
+    connection: ConnectionState,
+    active_model_id: Option<String>,
+    speculative_active: bool,
+    spec_depth_active: usize,
+    radix_hit_rate: Option<f64>,
+    kv_free_pages: Option<usize>,
+    kv_utilization_ratio: Option<f64>,
+    emergency_stopped: bool,
+    lifecycle_state: LifecycleState,
+    resources: HostResources,
+
+    composer_state: Entity<TextareaState>,
+    reasoning_select: Entity<SelectState<SearchableVec<&'static str>>>,
+    transcript_scroll: ScrollHandle,
+    pinned_to_bottom: bool,
+    show_preferences: bool,
+    status_notice: Option<String>,
+    last_copy_id: Option<u64>,
+
+    prefs_form: PreferencesFormState,
+
+    focus_handle: FocusHandle,
+    _poll_task: Task<()>,
+    _subscriptions: Vec<gpui::Subscription>,
+}
+
+impl Focusable for ClaraGpuiApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl ClaraGpuiApp {
+    /// Construct the root GPUI view, load XDG config safely, and start the off-thread runtime.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let paths = ClaraPaths::resolve().expect("failed to resolve ClaraPaths");
+        let loaded = load_settings_preserving_malformed(paths.clone()).unwrap_or_else(|err| {
+            let fallback = ClaraConfig {
+                paths: Some(paths.clone()),
+                ..Default::default()
+            };
+            crate::state::LoadedSettings {
+                paths: paths.clone(),
+                core_config: fallback,
+                ui_prefs: UiPreferences::default(),
+                core_config_malformed: true,
+                ui_prefs_malformed: false,
+                diagnostic: Some(err),
+            }
+        });
+
+        let backend = BackendBridge::spawn(loaded.paths.clone(), loaded.core_config.clone())
+            .expect("failed to spawn Dreadnought backend thread");
+
+        let composer_state = cx.new(|cx| {
+            let mut s = TextareaState::new(window, cx).rows(3).placeholder(
+                "Write to Clara Pennington... (Enter to send, Shift+Enter for newline)",
+            );
+            s.set_submit_on_enter(true, cx);
+            s
+        });
+
+        let prefs_form =
+            PreferencesFormState::new(&loaded.core_config, &loaded.ui_prefs, window, cx);
+
+        let (reasoning_select, sub_reasoning) =
+            Self::init_reasoning_select(loaded.ui_prefs.reasoning_effort, window, cx);
+
+        let sub_composer = cx.subscribe_in(
+            &composer_state,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } = event
+                {
+                    this.submit_chat(window, cx);
+                }
+            },
+        );
+
+        let poll_task = cx.spawn(async move |this, cx| {
+            let mut tick_count: u64 = 0;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+                tick_count = tick_count.saturating_add(1);
+                let alive = this
+                    .update(cx, |app, cx| {
+                        app.poll_backend_events(cx);
+                        // Refresh health & host RAM/VRAM every ~4s when idle.
+                        if tick_count % 160 == 0 {
+                            app.backend.send(BackendCommand::RefreshHealth);
+                            app.backend.send(BackendCommand::RefreshResources);
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        });
+
+        let focus_handle = cx.focus_handle();
+        let composer_focus = composer_state.read(cx).focus_handle(cx);
+        window.focus(&composer_focus, cx);
+
+        Self {
+            paths: loaded.paths,
+            active_model_id: loaded.core_config.inference.default_model.clone(),
+            speculative_active: loaded.core_config.inference.spec_enabled,
+            spec_depth_active: loaded.core_config.inference.spec_depth,
+            core_config: loaded.core_config,
+            ui_prefs: loaded.ui_prefs,
+            core_config_malformed: loaded.core_config_malformed,
+            ui_prefs_malformed: loaded.ui_prefs_malformed,
+            config_diagnostic: loaded.diagnostic,
+            backend,
+            conversation: ConversationState::new(),
+            connection: ConnectionState::Connecting,
+            radix_hit_rate: None,
+            kv_free_pages: None,
+            kv_utilization_ratio: None,
+            emergency_stopped: false,
+            lifecycle_state: LifecycleState::Idle,
+            resources: HostResources::default(),
+            composer_state,
+            reasoning_select,
+            transcript_scroll: ScrollHandle::new(),
+            pinned_to_bottom: true,
+            show_preferences: false,
+            status_notice: None,
+            last_copy_id: None,
+            prefs_form,
+            focus_handle,
+            _poll_task: poll_task,
+            _subscriptions: vec![sub_composer, sub_reasoning],
+        }
+    }
+
+    fn init_reasoning_select(
+        initial: ReasoningEffort,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        Entity<SelectState<SearchableVec<&'static str>>>,
+        gpui::Subscription,
+    ) {
+        let reasoning_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(ReasoningEffort::ALL_LABELS.to_vec()),
+                Some(IndexPath::default().row(initial.index())),
+                window,
+                cx,
+            )
+        });
+        let sub_reasoning = cx.subscribe_in(
+            &reasoning_select,
+            window,
+            |this, _state, event: &SelectEvent<SearchableVec<&'static str>>, _window, cx| {
+                if let SelectEvent::Confirm(Some(label)) = event {
+                    let effort = ReasoningEffort::from_label(label);
+                    if this.ui_prefs.reasoning_effort != effort {
+                        this.ui_prefs.reasoning_effort = effort;
+                        if !this.core_config_malformed && !this.ui_prefs_malformed {
+                            let _ = save_preferences_atomic(
+                                &this.paths,
+                                &this.core_config,
+                                &this.ui_prefs,
+                                false,
+                                false,
+                                false,
+                            );
+                        }
+                        this.status_notice = Some(format!("Reasoning effort: {}", effort.label()));
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        (reasoning_select, sub_reasoning)
+    }
+
+    fn poll_backend_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.backend.drain_events();
+        if events.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        let mut should_scroll = false;
+
+        for ev in events {
+            match &ev {
+                BackendEvent::HealthUpdated {
+                    connected,
+                    model_id,
+                    speculative_enabled,
+                    spec_depth,
+                    radix_hit_rate,
+                    kv_free_pages,
+                    kv_utilization_ratio,
+                    emergency_stopped,
+                    lifecycle_state,
+                    error,
+                } => {
+                    self.active_model_id.clone_from(model_id);
+                    self.speculative_active = *speculative_enabled;
+                    self.spec_depth_active = *spec_depth;
+                    self.radix_hit_rate = *radix_hit_rate;
+                    self.kv_free_pages = *kv_free_pages;
+                    self.kv_utilization_ratio = *kv_utilization_ratio;
+                    self.emergency_stopped = *emergency_stopped;
+                    self.lifecycle_state = *lifecycle_state;
+                    if self.conversation.active_request_id.is_none() {
+                        self.connection = if *connected {
+                            ConnectionState::Ready
+                        } else if let Some(err) = error {
+                            ConnectionState::Error(err.clone())
+                        } else {
+                            ConnectionState::Disconnected
+                        };
+                    }
+                    changed = true;
+                }
+                BackendEvent::ResourcesUpdated(res) => {
+                    self.resources = *res;
+                    changed = true;
+                }
+                BackendEvent::EmergencyStopUpdated {
+                    active,
+                    lifecycle_state,
+                    error,
+                } => {
+                    self.emergency_stopped = *active;
+                    self.lifecycle_state = *lifecycle_state;
+                    if let Some(err) = error {
+                        self.status_notice = Some(format!("Supervisor error: {err}"));
+                    } else if *active {
+                        self.status_notice =
+                            Some("Supervisor Emergency Stop activated.".to_string());
+                    } else {
+                        self.status_notice = Some("Supervisor Emergency Stop cleared.".to_string());
+                    }
+                    changed = true;
+                }
+                BackendEvent::StreamDelta { .. } => {
+                    if self.conversation.apply_event(&ev) {
+                        should_scroll = true;
+                        changed = true;
+                    }
+                }
+                BackendEvent::StreamCompleted { .. } => {
+                    if self.conversation.apply_event(&ev) {
+                        self.connection = ConnectionState::Ready;
+                        should_scroll = true;
+                        changed = true;
+                    }
+                }
+                BackendEvent::StreamCancelled { .. } => {
+                    if self.conversation.apply_event(&ev) {
+                        self.connection = ConnectionState::Ready;
+                        self.status_notice =
+                            Some("Generation cancelled via Dreadnought stream abort.".to_string());
+                        changed = true;
+                    }
+                }
+                BackendEvent::StreamFailed { error, .. } => {
+                    if self.conversation.apply_event(&ev) {
+                        self.connection = ConnectionState::Error(error.clone());
+                        self.status_notice = Some(format!("Inference error: {error}"));
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if should_scroll && self.ui_prefs.auto_scroll && self.pinned_to_bottom {
+            self.transcript_scroll.scroll_to_bottom();
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn update_pin_state(&mut self) {
+        let max_y = self.transcript_scroll.max_offset().y;
+        if max_y <= px(1.0) {
+            self.pinned_to_bottom = true;
+            return;
+        }
+        let cur_y = self.transcript_scroll.offset().y;
+        self.pinned_to_bottom = (cur_y + max_y).abs() <= px(28.0);
+    }
+
+    fn submit_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Restore any pending draft first if composer was empty? No, user just hit Send.
+        let draft = self.composer_state.read(cx).value().to_string();
+        if matches!(
+            self.connection,
+            ConnectionState::Disconnected | ConnectionState::Error(_)
+        ) {
+            // Preserve unsent draft on recoverable connection failure!
+            self.status_notice =
+                Some("Dreadnought is disconnected; unsent draft preserved.".to_string());
+            self.backend.send(BackendCommand::RefreshHealth);
+            cx.notify();
+            return;
+        }
+
+        let mut assembled_chat_prompt = self
+            .core_config
+            .persona
+            .assemble_chat_system_prompt(&self.core_config.persona_name);
+        if let Some(directive) = self.ui_prefs.reasoning_effort.prompt_directive() {
+            assembled_chat_prompt.push_str("\n\n");
+            assembled_chat_prompt.push_str(directive);
+        }
+        match self
+            .conversation
+            .begin_send(&draft, &assembled_chat_prompt, self.emergency_stopped)
+        {
+            Ok((request_id, messages)) => {
+                self.composer_state
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.connection = ConnectionState::Generating;
+                self.status_notice = None;
+                self.pinned_to_bottom = true;
+                self.transcript_scroll.scroll_to_bottom();
+
+                let model = self
+                    .active_model_id
+                    .clone()
+                    .or_else(|| self.core_config.inference.default_model.clone())
+                    .unwrap_or_else(|| "default".to_string());
+
+                if !self.backend.send(BackendCommand::SendChat {
+                    request_id,
+                    model,
+                    messages,
+                    max_tokens: self.ui_prefs.reasoning_effort.max_tokens(),
+                    temperature: 0.4,
+                }) {
+                    let _ = self.conversation.apply_event(&BackendEvent::StreamFailed {
+                        request_id,
+                        error: "Backend command queue full".to_string(),
+                        had_partial_output: false,
+                    });
+                    self.connection = ConnectionState::Error("Queue saturated".to_string());
+                }
+                cx.notify();
+            }
+            Err(SendRejected::EmptyDraft) => {}
+            Err(SendRejected::RequestAlreadyInFlight) => {
+                self.status_notice =
+                    Some("Wait for the active response or press Stop.".to_string());
+                cx.notify();
+            }
+            Err(SendRejected::EmergencyStopped) => {
+                self.status_notice =
+                    Some("Blocked: Supervisor Emergency Stop is active.".to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn stop_response(&mut self, cx: &mut Context<Self>) {
+        if let Some(request_id) = self.conversation.active_request_id {
+            self.connection = ConnectionState::Cancelling;
+            self.backend.send(BackendCommand::CancelChat { request_id });
+            cx.notify();
+        }
+    }
+
+    fn browse_portrait(window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Clara Portrait Image".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(first) = paths.into_iter().next() {
+                    let path_str = first.to_string_lossy().into_owned();
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        app.prefs_form
+                            .portrait_input
+                            .update(cx, |s, cx| s.set_value(path_str.clone(), window, cx));
+                        app.ui_prefs.portrait_path = Some(path_str);
+                        app.status_notice =
+                            Some("Portrait selected (save preferences to persist).".to_string());
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn collect_persona_inputs(
+        &self,
+        cx: &Context<Self>,
+    ) -> Result<(String, String, String, String), &'static str> {
+        let name = self
+            .prefs_form
+            .persona_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            return Err("Persona Name cannot be empty.");
+        }
+        let bio = self
+            .prefs_form
+            .persona_bio_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let chat = self
+            .prefs_form
+            .chat_prompt_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if chat.is_empty() {
+            return Err("Chat System Prompt cannot be empty.");
+        }
+        let cognitive = self
+            .prefs_form
+            .cognitive_prompt_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if cognitive.is_empty() {
+            return Err("Autonomous / Cognitive System Prompt cannot be empty.");
+        }
+        Ok((name, bio, chat, cognitive))
+    }
+
+    fn build_saved_configs(
+        &self,
+        cx: &Context<Self>,
+    ) -> Result<(ClaraConfig, UiPreferences), String> {
+        let (persona_name, bio, chat_system_prompt, cognitive_system_prompt) =
+            self.collect_persona_inputs(cx).map_err(str::to_string)?;
+
+        let read_trimmed =
+            |entity: &Entity<InputState>| -> String { entity.read(cx).value().trim().to_string() };
+        let opt_non_empty = |entity: &Entity<InputState>| -> Option<String> {
+            let s = read_trimmed(entity);
+            (!s.is_empty()).then_some(s)
+        };
+
+        let spec_depth: usize = read_trimmed(&self.prefs_form.spec_depth_input)
+            .parse()
+            .map_err(|_| "Speculative depth must be an integer (1..=7).".to_string())?;
+        if !(1..=7).contains(&spec_depth) {
+            return Err("Speculative depth must be between 1 and 7.".to_string());
+        }
+        let font_size_px: f32 = read_trimmed(&self.prefs_form.font_size_input)
+            .parse()
+            .map_err(|_| {
+                format!("Text size must be a number ({MIN_FONT_SIZE_PX}..={MAX_FONT_SIZE_PX}).")
+            })?;
+
+        let mut next_core = self.core_config.clone();
+        next_core.persona_name = persona_name;
+        next_core.persona.bio = bio;
+        next_core.persona.chat_system_prompt = chat_system_prompt;
+        next_core.persona.cognitive_system_prompt = cognitive_system_prompt;
+        next_core.inference.dreadnought_endpoint = opt_non_empty(&self.prefs_form.endpoint_input);
+        next_core.inference.default_model = opt_non_empty(&self.prefs_form.model_input);
+        next_core.inference.draft_model = opt_non_empty(&self.prefs_form.draft_input);
+        next_core.inference.spec_enabled = self.prefs_form.spec_enabled;
+        next_core.inference.spec_depth = spec_depth;
+
+        let next_ui = UiPreferences {
+            portrait_path: opt_non_empty(&self.prefs_form.portrait_input),
+            font_size_px,
+            auto_scroll: self.prefs_form.auto_scroll,
+            show_telemetry: self.prefs_form.show_telemetry,
+            reasoning_effort: self.ui_prefs.reasoning_effort,
+        };
+        Ok((next_core, next_ui))
+    }
+
+    fn save_preferences(&mut self, allow_overwrite_malformed: bool, cx: &mut Context<Self>) {
+        let (next_core, next_ui) = match self.build_saved_configs(cx) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.status_notice = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+
+        match save_preferences_atomic(
+            &self.paths,
+            &next_core,
+            &next_ui,
+            allow_overwrite_malformed,
+            self.core_config_malformed,
+            self.ui_prefs_malformed,
+        ) {
+            Ok(()) => {
+                self.core_config = next_core.clone();
+                self.ui_prefs = next_ui;
+                self.core_config_malformed = false;
+                self.ui_prefs_malformed = false;
+                self.config_diagnostic = None;
+                self.status_notice =
+                    Some("Preferences saved atomically to XDG config.".to_string());
+                self.backend.send(BackendCommand::Configure {
+                    core_config: Box::new(next_core),
+                });
+            }
+            Err(err) => {
+                self.status_notice = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn reload_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match load_settings_preserving_malformed(self.paths.clone()) {
+            Ok(loaded) => {
+                self.core_config = loaded.core_config.clone();
+                self.ui_prefs = loaded.ui_prefs.clone();
+                self.core_config_malformed = loaded.core_config_malformed;
+                self.ui_prefs_malformed = loaded.ui_prefs_malformed;
+                self.config_diagnostic = loaded.diagnostic;
+                self.prefs_form
+                    .sync_from(&self.core_config, &self.ui_prefs, window, cx);
+                self.reasoning_select.update(cx, |s, cx| {
+                    s.set_selected_index(
+                        Some(IndexPath::default().row(self.ui_prefs.reasoning_effort.index())),
+                        window,
+                        cx,
+                    );
+                });
+                self.status_notice = Some("Reloaded configuration from disk.".to_string());
+                self.backend.send(BackendCommand::Configure {
+                    core_config: Box::new(loaded.core_config),
+                });
+            }
+            Err(err) => {
+                self.status_notice = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_portrait_box(&self, p: VictorianPalette, cx: &mut Context<Self>) -> AnyElement {
+        let portrait_path = self.ui_prefs.portrait_path.as_deref();
+        if let Some(path) = portrait_path.filter(|path| Path::new(path).is_file()) {
+            return div()
+                .w_full()
+                .h(px(210.0))
+                .rounded_md()
+                .border_1()
+                .border_color(p.muted_green)
+                .bg(p.cream)
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(PathBuf::from(path))
+                        .w_full()
+                        .h_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element();
+        }
+        let reason = match portrait_path {
+            Some(missing) => format!("Portrait not found:\n{missing}"),
+            None => "No Clara portrait selected.".to_string(),
+        };
+        div()
+            .w_full()
+            .h(px(180.0))
+            .rounded_md()
+            .border_1()
+            .border_color(p.muted_green)
+            .bg(p.cream)
+            .p_3()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(div().text_sm().text_color(p.muted_green).child(reason))
+            .child(
+                Button::new("choose-portrait-empty")
+                    .label("Choose Portrait…")
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        Self::browse_portrait(window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_sidebar_telemetry(&self, p: VictorianPalette) -> gpui::Div {
+        let fmt_mib =
+            |v: Option<u64>| v.map_or_else(|| "Unavailable".to_string(), |m| format!("{m} MiB"));
+        let model_display = self
+            .active_model_id
+            .as_deref()
+            .and_then(|s| Path::new(s).file_name().and_then(|f| f.to_str()))
+            .or(self.active_model_id.as_deref())
+            .unwrap_or("Unavailable");
+
+        let status_color = match &self.connection {
+            ConnectionState::Ready => p.deep_green,
+            ConnectionState::Generating => p.muted_green,
+            ConnectionState::Connecting | ConnectionState::Cancelling => p.warn_amber,
+            ConnectionState::Disconnected | ConnectionState::Error(_) => p.error_crimson,
+        };
+
+        let mut status_col = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_xs()
+            .text_color(p.deep_green)
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(status_color)
+                    .child(format!("Status: {}", self.connection.label())),
+            )
+            .child(format!("Model: {model_display}"))
+            .child(format!(
+                "Speculative: {}",
+                if self.speculative_active {
+                    format!("enabled (depth {})", self.spec_depth_active)
+                } else {
+                    "disabled".to_string()
+                }
+            ))
+            .child(format!("Supervisor: {:?}", self.lifecycle_state));
+
+        if self.ui_prefs.show_telemetry {
+            status_col = status_col
+                .child(format!(
+                    "Host RAM: {} used / {} avail",
+                    fmt_mib(self.resources.ram_used_mib),
+                    fmt_mib(self.resources.ram_available_mib)
+                ))
+                .child(format!(
+                    "GPU VRAM: {} used / {} free",
+                    fmt_mib(self.resources.vram_used_mib),
+                    fmt_mib(self.resources.vram_free_mib)
+                ));
+            if let (Some(free), Some(util)) = (self.kv_free_pages, self.kv_utilization_ratio) {
+                status_col =
+                    status_col.child(format!("KV Pages: {free} free ({:.1}% used)", util * 100.0));
+            }
+            if let Some(hit) = self.radix_hit_rate {
+                status_col = status_col.child(format!("Radix Hit: {:.1}%", hit * 100.0));
+            }
+        }
+        status_col
+    }
+
+    fn render_sidebar(&self, p: VictorianPalette, cx: &mut Context<Self>) -> AnyElement {
+        let portrait_box = self.render_portrait_box(p, cx);
+        let status_col = self.render_sidebar_telemetry(p);
+
+        let stop_label = if self.emergency_stopped {
+            "Clear Emergency Stop"
+        } else {
+            "Emergency Stop"
+        };
+
+        div()
+            .w(px(280.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(p.parchment)
+            .border_r_1()
+            .border_color(p.muted_green)
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_xl()
+                    .font_family(VICTORIAN_TITLE_FAMILY)
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(p.deep_green)
+                    .child(self.core_config.persona_name.clone()),
+            )
+            .child(portrait_box)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted_green)
+                    .child("Direct Dreadnought adapter (session-only history)"),
+            )
+            .child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(p.muted_green)
+                    .bg(p.cream)
+                    .child(status_col),
+            )
+            .child(
+                Button::new("emergency-stop-btn")
+                    .label(stop_label)
+                    .danger()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.backend.send(BackendCommand::ToggleEmergencyStop);
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_message_bubble(
+        &self,
+        msg: &TranscriptMessage,
+        p: VictorianPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_user = msg.role == MessageRole::User;
+        let bg = if is_user { p.parchment } else { p.cream };
+        let border_col = if matches!(msg.status, MessageStatus::Error(_)) {
+            p.error_crimson
+        } else if matches!(msg.status, MessageStatus::Interrupted) {
+            p.warn_amber
+        } else {
+            p.muted_green
+        };
+
+        let mut meta = match &msg.status {
+            MessageStatus::Streaming => "Streaming…".to_string(),
+            MessageStatus::Complete => msg.timestamp.format("%H:%M:%S").to_string(),
+            MessageStatus::Interrupted => "Interrupted".to_string(),
+            MessageStatus::Error(err) => format!("Error: {err}"),
+        };
+        if let Some(ttft) = msg.ttft_ms {
+            let _ = write!(meta, " · TTFT {ttft:.0} ms");
+        }
+        if let Some(toks) = msg.tokens_generated {
+            if toks > 0 {
+                let _ = write!(meta, " · {toks} tok");
+            }
+        }
+        if let Some(total) = msg.total_ms {
+            if let Some(toks) = msg.tokens_generated {
+                if total > 0.0 && toks > 0 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let tps = (toks as f64) / (total / 1000.0);
+                    let _ = write!(meta, " ({tps:.1} tok/s)");
+                }
+            }
+        }
+
+        let copy_id = msg.id;
+        let copy_text = msg.content.clone();
+        let copy_label = if self.last_copy_id == Some(copy_id) {
+            "Copied"
+        } else {
+            "Copy"
+        };
+
+        let header_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(p.deep_green)
+                    .child(format!("{}  ·  {meta}", msg.role.label())),
+            )
+            .child(
+                Button::new(("copy-msg", copy_id))
+                    .label(copy_label)
+                    .ghost()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        this.last_copy_id = Some(copy_id);
+                        cx.notify();
+                    })),
+            );
+
+        let body_text = if msg.content.is_empty() && msg.status == MessageStatus::Streaming {
+            "…".to_string()
+        } else {
+            msg.content.clone()
+        };
+
+        let body = div()
+            .text_size(px(self.ui_prefs.font_size_px))
+            .text_color(p.deep_green)
+            .line_height(px(self.ui_prefs.font_size_px * 1.45))
+            .child(TextView::markdown(("msg-md", copy_id), body_text).selectable(true));
+
+        let card = div()
+            .max_w(px(760.0))
+            .w_full()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(border_col)
+            .bg(bg)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(header_row)
+            .child(body);
+
+        if is_user {
+            div()
+                .w_full()
+                .flex()
+                .justify_end()
+                .child(card)
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .justify_start()
+                .child(card)
+                .into_any_element()
+        }
+    }
+
+    fn pref_label(text: impl Into<SharedString>, p: VictorianPalette) -> impl IntoElement {
+        div().text_xs().text_color(p.deep_green).child(text.into())
+    }
+
+    fn render_persona_prefs(&self, p: VictorianPalette) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(Self::pref_label("Persona Name", p))
+            .child(Input::new(&self.prefs_form.persona_name_input))
+            .child(Self::pref_label("Biography / Description", p))
+            .child(Textarea::new(&self.prefs_form.persona_bio_input).h(px(96.0)))
+            .child(Self::pref_label("Chat System Prompt", p))
+            .child(Textarea::new(&self.prefs_form.chat_prompt_input).h(px(110.0)))
+            .child(Self::pref_label("Autonomous / Cognitive System Prompt", p))
+            .child(Textarea::new(&self.prefs_form.cognitive_prompt_input).h(px(110.0)))
+    }
+
+    fn render_inference_prefs(&self, p: VictorianPalette, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(Self::pref_label("Dreadnought URL", p))
+            .child(Input::new(&self.prefs_form.endpoint_input))
+            .child(Self::pref_label("Target GGUF Model", p))
+            .child(Input::new(&self.prefs_form.model_input))
+            .child(Self::pref_label("Draft GGUF Model", p))
+            .child(Input::new(&self.prefs_form.draft_input))
+            .child(
+                Checkbox::new("pref-spec-enabled")
+                    .label("Enable speculative decoding")
+                    .checked(self.prefs_form.spec_enabled)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.prefs_form.spec_enabled = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(Self::pref_label("Speculative Depth (1..=7)", p))
+            .child(Input::new(&self.prefs_form.spec_depth_input))
+    }
+
+    fn render_appearance_prefs(&self, p: VictorianPalette, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(Self::pref_label("Clara Portrait Path", p))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.prefs_form.portrait_input)),
+                    )
+                    .child(
+                        Button::new("browse-portrait-btn")
+                            .label("Browse…")
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                Self::browse_portrait(window, cx);
+                            })),
+                    ),
+            )
+            .child(Self::pref_label(
+                format!("Text Size ({MIN_FONT_SIZE_PX:.0}–{MAX_FONT_SIZE_PX:.0} px)"),
+                p,
+            ))
+            .child(Input::new(&self.prefs_form.font_size_input))
+            .child(
+                Checkbox::new("pref-auto-scroll")
+                    .label("Auto-scroll transcript when at bottom")
+                    .checked(self.prefs_form.auto_scroll)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.prefs_form.auto_scroll = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Checkbox::new("pref-show-telemetry")
+                    .label("Show RAM / VRAM & KV telemetry")
+                    .checked(self.prefs_form.show_telemetry)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.prefs_form.show_telemetry = *checked;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn render_preferences_panel(&self, p: VictorianPalette, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .w(px(360.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(p.parchment)
+            .border_l_1()
+            .border_color(p.muted_green)
+            .p_4()
+            .overflow_y_scrollbar()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_family(VICTORIAN_TITLE_FAMILY)
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(p.deep_green)
+                            .child("Preferences"),
+                    )
+                    .child(Button::new("close-prefs").label("Close").ghost().on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.show_preferences = false;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(self.render_persona_prefs(p))
+            .child(self.render_inference_prefs(p, cx))
+            .child(self.render_appearance_prefs(p, cx))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .pt_2()
+                    .child(
+                        Button::new("save-prefs-btn")
+                            .label("Save")
+                            .primary()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_preferences(false, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("reload-prefs-btn")
+                            .label("Reload")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reload_preferences(window, cx);
+                            })),
+                    ),
+            )
+            .when(
+                self.core_config_malformed || self.ui_prefs_malformed,
+                |el| {
+                    el.child(
+                        Button::new("overwrite-malformed-btn")
+                            .label("Replace Malformed Config")
+                            .danger()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_preferences(true, cx);
+                            })),
+                    )
+                },
+            )
+            .into_any_element()
+    }
+
+    fn render_transcript_column(&self, p: VictorianPalette, cx: &mut Context<Self>) -> gpui::Div {
+        let hidden_count = self.conversation.hidden_message_count();
+        let visible = self.conversation.visible_messages().to_vec();
+
+        let mut transcript_col = div().flex().flex_col().gap_3().p_4().w_full();
+        if hidden_count > 0 {
+            transcript_col = transcript_col.child(
+                div().w_full().flex().justify_center().child(
+                    Button::new("show-earlier-btn")
+                        .label(format!("Show earlier messages ({hidden_count} hidden)"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.conversation.reveal_earlier_messages();
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+
+        if visible.is_empty() {
+            transcript_col = transcript_col.child(
+                div()
+                    .p_4()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(p.sage)
+                    .bg(p.parchment)
+                    .text_color(p.deep_green)
+                    .text_size(px(self.ui_prefs.font_size_px))
+                    .child(
+                        "Session ready. Enter a message below to converse with Clara via Dreadnought.",
+                    ),
+            );
+        } else {
+            for msg in &visible {
+                transcript_col = transcript_col.child(self.render_message_bubble(msg, p, cx));
+            }
+        }
+        transcript_col
+    }
+
+    fn render_header(
+        &self,
+        is_generating: bool,
+        p: VictorianPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .w_full()
+            .px_4()
+            .py_2()
+            .bg(p.deep_green)
+            .text_color(p.cream)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .text_lg()
+                    .font_family(VICTORIAN_TITLE_FAMILY)
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Clara OS — GPUI Prototype"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("refresh-health-btn")
+                            .label("Reconnect / Refresh")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.backend.send(BackendCommand::RefreshHealth);
+                                this.backend.send(BackendCommand::RefreshResources);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("clear-chat-btn")
+                            .label("Clear Session")
+                            .disabled(is_generating)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.conversation.clear_session();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("toggle-prefs-btn")
+                            .label(if self.show_preferences {
+                                "Hide Preferences"
+                            } else {
+                                "Preferences"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_preferences = !this.show_preferences;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn render_composer(
+        &self,
+        is_generating: bool,
+        p: VictorianPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .w_full()
+            .p_3()
+            .bg(p.parchment)
+            .border_t_1()
+            .border_color(p.muted_green)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div().w_full().child(
+                    Textarea::new(&self.composer_state)
+                        .h(px(88.0))
+                        .aria_label("Message Clara Pennington"),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                Select::new(&self.reasoning_select)
+                                    .small()
+                                    .title_prefix("Reasoning: ")
+                                    .accessibility_label("Reasoning effort")
+                                    .w(px(172.0))
+                                    .menu_width(px(140.0)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted_green)
+                                    .child("Enter sends · Shift+Enter inserts newline"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(!self.pinned_to_bottom, |el| {
+                                el.child(
+                                    Button::new("jump-latest-btn")
+                                        .label("Jump to Latest")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pinned_to_bottom = true;
+                                            this.transcript_scroll.scroll_to_bottom();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("stop-response-btn")
+                                    .label(
+                                        if matches!(self.connection, ConnectionState::Cancelling) {
+                                            "Cancelling…"
+                                        } else {
+                                            "Stop Response"
+                                        },
+                                    )
+                                    .danger()
+                                    .disabled(!is_generating)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.stop_response(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("send-btn")
+                                    .label("Send")
+                                    .primary()
+                                    .disabled(is_generating || self.emergency_stopped)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_chat(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+}
+
+impl Render for ClaraGpuiApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = VictorianPalette::light();
+        self.update_pin_state();
+
+        // Restore draft into composer if a pre-stream failure returned it.
+        if let Some(restored) = self.conversation.pending_restored_draft.take() {
+            if self.composer_state.read(cx).value().trim().is_empty() {
+                self.composer_state
+                    .update(cx, |s, cx| s.set_value(restored, window, cx));
+            }
+        }
+
+        let is_generating = self.conversation.active_request_id.is_some();
+        let transcript_col = self.render_transcript_column(p, cx);
+        let header = self.render_header(is_generating, p, cx);
+        let composer = self.render_composer(is_generating, p, cx);
+
+        let banner: Option<SharedString> = self
+            .config_diagnostic
+            .as_ref()
+            .or(self.status_notice.as_ref())
+            .map(|s| SharedString::from(s.clone()));
+
+        let main_col = div()
+            .flex_1()
+            .h_full()
+            .min_w(px(360.0))
+            .bg(p.cream)
+            .flex()
+            .flex_col()
+            .when_some(banner, |el, msg| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px_4()
+                        .py_2()
+                        .bg(p.parchment)
+                        .border_b_1()
+                        .border_color(p.warn_amber)
+                        .text_xs()
+                        .text_color(p.deep_green)
+                        .child(msg),
+                )
+            })
+            .child(
+                div()
+                    .id("transcript-scroller")
+                    .flex_1()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.transcript_scroll)
+                    .child(transcript_col),
+            )
+            .child(composer);
+
+        div()
+            .size_full()
+            .font_family(GILDED_SERIF_FAMILY)
+            .track_focus(&self.focus_handle)
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .child(self.render_sidebar(p, cx))
+                    .child(main_col)
+                    .when(self.show_preferences, |el| {
+                        el.child(self.render_preferences_panel(p, cx))
+                    }),
+            )
+    }
+}

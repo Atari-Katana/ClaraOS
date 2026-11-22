@@ -2,4 +2,4 @@
 
 pub mod state;
 
-pub use state::{ClaraUiModel, ResourceTelemetry, UiTab};
+pub use state::{ClaraUiModel, PermissionsSubTab, ResourceTelemetry, UiTab};

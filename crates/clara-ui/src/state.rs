@@ -4,10 +4,11 @@
 use std::sync::Arc;
 
 use chrono::{Datelike, Duration, NaiveTime, TimeZone, Utc, Weekday};
+use clara_core::config::PersonaConfig;
 use clara_core::temporal::{
     Actor, CalendarEvent, Ownership, Project, RecordId, RecordMeta, RoutineDefinition, Task,
 };
-use clara_core::{ClaraConfig, ClaraPaths};
+use clara_core::{ClaraConfig, ClaraPaths, PersonaIdentity};
 use clara_memory::{AccessClass, LexicalHashEmbedder, MemoryEngine};
 use clara_observatory::{LongitudinalSummary, ObservatoryStore};
 use clara_supervisor::{LifecycleState, SupervisorStore};
@@ -53,6 +54,13 @@ impl UiTab {
             Self::Permissions => "Permissions",
         }
     }
+}
+
+/// Sub-pages inside the Permissions tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionsSubTab {
+    Resources,
+    Persona,
 }
 
 /// Live host RAM and GPU VRAM telemetry (in MiB).
@@ -145,8 +153,15 @@ pub struct ClaraUiModel {
     pub observatory_store: ObservatoryStore,
 
     pub active_tab: UiTab,
+    pub permissions_subtab: PermissionsSubTab,
     pub lifecycle_state: LifecycleState,
     pub emergency_stopped: bool,
+
+    pub persona_identity: PersonaIdentity,
+    pub persona_name_input: String,
+    pub persona_bio_input: String,
+    pub chat_prompt_input: String,
+    pub cognitive_prompt_input: String,
 
     pub chat_input: String,
     pub chat_log: Vec<(String, String)>,
@@ -187,6 +202,12 @@ impl ClaraUiModel {
         let observatory_store =
             ObservatoryStore::open(&paths.data_dir.join("observatory.sqlite3"))?;
 
+        let persona_identity = PersonaIdentity::default();
+        let persona_name_input = config.persona_name.clone();
+        let persona_bio_input = config.persona.bio.clone();
+        let chat_prompt_input = config.persona.chat_system_prompt.clone();
+        let cognitive_prompt_input = config.persona.cognitive_system_prompt.clone();
+
         let mut model = Self {
             config,
             supervisor_store,
@@ -194,8 +215,14 @@ impl ClaraUiModel {
             memory_engine,
             observatory_store,
             active_tab: UiTab::Chat,
+            permissions_subtab: PermissionsSubTab::Resources,
             lifecycle_state: LifecycleState::Idle,
             emergency_stopped: false,
+            persona_identity,
+            persona_name_input,
+            persona_bio_input,
+            chat_prompt_input,
+            cognitive_prompt_input,
             chat_input: String::new(),
             chat_log: vec![(
                 "Clara Pennington".to_string(),
@@ -431,6 +458,41 @@ impl ClaraUiModel {
             })
             .collect();
         Ok(())
+    }
+
+    /// Persist Clara's editable persona name, biography, and system prompts to `clara.toml`.
+    pub fn save_persona(&mut self) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let name = self.persona_name_input.trim().to_string();
+        if name.is_empty() {
+            return Err("Persona name cannot be empty".into());
+        }
+        let chat_prompt = self.chat_prompt_input.trim().to_string();
+        if chat_prompt.is_empty() {
+            return Err("Chat system prompt cannot be empty".into());
+        }
+        let cognitive_prompt = self.cognitive_prompt_input.trim().to_string();
+        if cognitive_prompt.is_empty() {
+            return Err("Autonomous system prompt cannot be empty".into());
+        }
+        self.config.persona_name = name;
+        self.config.persona.bio = self.persona_bio_input.trim().to_string();
+        self.config.persona.chat_system_prompt = chat_prompt;
+        self.config.persona.cognitive_system_prompt = cognitive_prompt;
+        self.config.validate()?;
+        if let Some(ref paths) = self.config.paths {
+            self.config.save_to(&paths.config_file)?;
+        }
+        self.status_banner = "Saved Clara persona & system prompts".to_string();
+        Ok(())
+    }
+
+    /// Reset Clara's biography and system prompts to their built-in defaults in the editor.
+    pub fn reset_persona_defaults(&mut self) {
+        let defaults = PersonaConfig::default();
+        self.persona_bio_input = defaults.bio;
+        self.chat_prompt_input = defaults.chat_system_prompt;
+        self.cognitive_prompt_input = defaults.cognitive_system_prompt;
+        self.status_banner = "Loaded default persona prompts (click Save to persist)".to_string();
     }
 }
 

@@ -140,6 +140,7 @@ pub struct DreadnoughtBackend {
     child: Mutex<Option<Child>>,
     http: reqwest::Client,
     base_url: Mutex<String>,
+    external: bool,
 }
 
 impl DreadnoughtBackend {
@@ -152,6 +153,7 @@ impl DreadnoughtBackend {
             child: Mutex::new(None),
             http: reqwest::Client::new(),
             base_url: Mutex::new(base_url),
+            external: false,
         }
     }
 
@@ -179,6 +181,7 @@ impl DreadnoughtBackend {
             child: Mutex::new(None),
             http: reqwest::Client::new(),
             base_url: Mutex::new(url),
+            external: true,
         }
     }
 
@@ -264,7 +267,7 @@ impl DreadnoughtBackend {
 
     /// Query `/health` from the running Dreadnought instance.
     pub async fn health(&self) -> Result<EngineHealth> {
-        if self.child.lock().await.is_none() {
+        if !self.external && self.child.lock().await.is_none() {
             return Err(InferenceError::NotLoaded);
         }
         let base = self.base_url.lock().await.clone();
@@ -281,7 +284,7 @@ impl DreadnoughtBackend {
 
     /// Query `/v1/dreadnought/telemetry`.
     pub async fn telemetry(&self) -> Result<EngineTelemetry> {
-        if self.child.lock().await.is_none() {
+        if !self.external && self.child.lock().await.is_none() {
             return Err(InferenceError::NotLoaded);
         }
         let base = self.base_url.lock().await.clone();
