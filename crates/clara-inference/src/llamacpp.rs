@@ -81,6 +81,7 @@ pub fn resolve_llama_server_bin() -> PathBuf {
     }
     if let Ok(home) = std::env::var("HOME") {
         let candidates = [
+            PathBuf::from(&home).join(".local/share/clara-os/llama-cuda-sm120/bin/llama-server"),
             PathBuf::from(&home).join(".unsloth/llama.cpp/llama-server"),
             PathBuf::from(&home).join("Applications/llama.cpp/build/bin/llama-server"),
             PathBuf::from(&home).join("Applications/llama.cpp/llama-server"),
@@ -286,7 +287,8 @@ impl LlamaCppBackend {
 
         let (host, port) = split_host_port(&cfg.bind_addr);
         let mut cmd = Command::new(&cfg.binary_path);
-        cmd.arg("--host")
+        cmd.env("GGML_CUDA_GRAPH_OPT", "1")
+            .arg("--host")
             .arg(host)
             .arg("--port")
             .arg(port)
@@ -298,10 +300,21 @@ impl LlamaCppBackend {
             .arg(cfg.parallel.max(1).to_string())
             .arg("--reasoning")
             .arg("off")
+            .arg("-fa")
+            .arg("on")
+            .arg("--backend-sampling")
+            .arg("-ctk")
+            .arg("q8_0")
+            .arg("-ctv")
+            .arg("q8_0")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+
+        if cfg.parallel > 1 {
+            cmd.arg("--kv-unified");
+        }
 
         if let Some(ref model) = cfg.model {
             let resolved = resolve_model_path(model);

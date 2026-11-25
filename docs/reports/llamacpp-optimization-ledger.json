@@ -1,0 +1,242 @@
+[
+  {
+    "id": "O01",
+    "name": "Update llama.cpp to current revision",
+    "profile": "interactive",
+    "status": "KEPT",
+    "baseline_tps": 1.63,
+    "candidate_tps": 8.299,
+    "ratio": 5.091,
+    "notes": "Updated to upstream 5e4fda8ed0 (b12750) required for Qwen3.8-27B nextn_predict_layers=1 and SM 120a."
+  },
+  {
+    "id": "O02",
+    "name": "Native CUDA build (Clang 22.1.8, CUDA 12.9, SM 120a, Release, GGML_NATIVE=ON)",
+    "profile": "interactive",
+    "status": "KEPT",
+    "baseline_tps": 1.63,
+    "candidate_tps": 8.299,
+    "ratio": 5.091,
+    "notes": "Fixed ORIGINAL silent CPU fallback caused by unsloth binary linking missing libcudart.so.13."
+  },
+  {
+    "id": "O03",
+    "name": "Full GPU offload (--n-gpu-layers 99 / all)",
+    "profile": "interactive",
+    "status": "ALREADY_ENABLED",
+    "baseline_tps": 8.299,
+    "candidate_tps": 8.304,
+    "ratio": 1.0006,
+    "notes": "--n-gpu-layers 99 already offloaded 100% of layers."
+  },
+  {
+    "id": "O04",
+    "name": "FlashAttention (-fa on)",
+    "profile": "interactive",
+    "status": "KEPT",
+    "baseline_tps": 8.304,
+    "candidate_tps": 8.346,
+    "ratio": 1.0057,
+    "notes": "95% paired bootstrap CI [1.0009, 1.0125]."
+  },
+  {
+    "id": "O05",
+    "name": "CUDA Graphs",
+    "profile": "interactive",
+    "status": "ALREADY_ENABLED",
+    "baseline_tps": 8.299,
+    "candidate_tps": 8.299,
+    "ratio": 1.0,
+    "notes": "USE_GRAPHS=1 active in logs (664 graphs reused, 0 reallocs)."
+  },
+  {
+    "id": "O06",
+    "name": "CUDA Graph optimization (GGML_CUDA_GRAPH_OPT=1)",
+    "profile": "interactive",
+    "status": "KEPT",
+    "baseline_tps": 8.346,
+    "candidate_tps": 8.578,
+    "ratio": 1.0277,
+    "notes": "95% paired bootstrap CI [1.0210, 1.0326]."
+  },
+  {
+    "id": "O07",
+    "name": "Backend sampling (--backend-sampling)",
+    "profile": "interactive",
+    "status": "KEPT",
+    "baseline_tps": 8.578,
+    "candidate_tps": 8.586,
+    "ratio": 1.0009,
+    "notes": "95% paired bootstrap CI [1.0007, 1.0011]."
+  },
+  {
+    "id": "O08",
+    "name": "CPU thread count (-t 1,2,4,6,8,12)",
+    "profile": "interactive",
+    "status": "REVERTED_NO_GAIN",
+    "baseline_tps": 8.586,
+    "candidate_tps": 8.585,
+    "ratio": 0.9999,
+    "notes": "Screening -t 1..12 ranged 8.576-8.585 tok/s; no gain over default."
+  },
+  {
+    "id": "O09",
+    "name": "Alternative quant (Qwen3.8-27B-UD-IQ3_XXS.gguf)",
+    "profile": "interactive",
+    "status": "REVERTED_NO_GAIN",
+    "baseline_tps": 8.638,
+    "candidate_tps": 7.171,
+    "ratio": 0.8302,
+    "notes": "UD-IQ3_XXS was slower (7.171 vs 8.638 tok/s)."
+  },
+  {
+    "id": "O10",
+    "name": "KV cache quantization (-ctk q8_0 -ctv q8_0 vs q4_0)",
+    "profile": "interactive",
+    "status": "KEPT",
+    "baseline_tps": 8.586,
+    "candidate_tps": 8.638,
+    "ratio": 1.0061,
+    "notes": "q8_0 beat q4_0 (8.619) and baseline; 10-rep 95% CI [1.0059, 1.0063]."
+  },
+  {
+    "id": "O11",
+    "name": "FlashAttention quantized KV kernels (GGML_CUDA_FA_QUANTS)",
+    "profile": "interactive",
+    "status": "ALREADY_ENABLED",
+    "baseline_tps": 8.638,
+    "candidate_tps": 8.638,
+    "ratio": 1.0,
+    "notes": "q8_0-q8_0 and q4_0-q4_0 compiled in; NO_FA_FALLBACK verified in logs."
+  },
+  {
+    "id": "O12",
+    "name": "MXFP4 / NVFP4 quantization",
+    "profile": "interactive",
+    "status": "NOT_APPLICABLE",
+    "baseline_tps": 8.638,
+    "candidate_tps": null,
+    "ratio": null,
+    "notes": "No supported MXFP4/NVFP4 GGUF of Qwen3.8-27B available locally."
+  },
+  {
+    "id": "O13",
+    "name": "Batch/ubatch sizing (-b 2048 -ub 128,256,512,1024)",
+    "profile": "interactive",
+    "status": "REVERTED_NO_GAIN",
+    "baseline_tps": 8.638,
+    "candidate_tps": 8.639,
+    "ratio": 1.0001,
+    "notes": "ub128=8.639, ub256=8.635, ub512=8.534, ub1024=8.450; no gain over default."
+  },
+  {
+    "id": "O14",
+    "name": "Active context budgeting (fit_chat_context)",
+    "profile": "interactive",
+    "status": "ALREADY_ENABLED",
+    "baseline_tps": 8.638,
+    "candidate_tps": 8.638,
+    "ratio": 1.0,
+    "notes": "clara-gpui backend.rs already budgets prompt tokens via count_chat_tokens and preserves system prompt."
+  },
+  {
+    "id": "O15",
+    "name": "Stable prompt prefix & KV prefix caching (--cache-prompt)",
+    "profile": "interactive",
+    "status": "ALREADY_ENABLED",
+    "baseline_tps": 8.638,
+    "candidate_tps": 8.638,
+    "ratio": 1.0,
+    "notes": "Default enabled; 3 cache_hit_requests per rep verified."
+  },
+  {
+    "id": "O16",
+    "name": "RAM prompt cache sizing (--cache-ram) & --cache-reuse",
+    "profile": "interactive",
+    "status": "ALREADY_ENABLED",
+    "baseline_tps": 7.167,
+    "candidate_tps": 8.638,
+    "ratio": 1.2052,
+    "notes": "Default --cache-ram 8192 gives +20.5% over --cache-ram 0 (7.167 tok/s); --cache-reuse 256 gave 8.629 (no gain)."
+  },
+  {
+    "id": "O17",
+    "name": "Draft-model speculative decoding (Qwen3.5-0.8B-Q8_0)",
+    "profile": "interactive",
+    "status": "ALREADY_ENABLED",
+    "baseline_tps": 8.461,
+    "candidate_tps": 8.638,
+    "ratio": 1.0209,
+    "notes": "Draft n_max=2 beats no-draft (8.461 tok/s)."
+  },
+  {
+    "id": "O18",
+    "name": "Speculative draft depth tuning (--spec-draft-n-max 4,6,8)",
+    "profile": "interactive",
+    "status": "REVERTED_NO_GAIN",
+    "baseline_tps": 8.638,
+    "candidate_tps": 8.411,
+    "ratio": 0.9737,
+    "notes": "n_max=4 (8.411), n_max=6 (8.349), n_max=8 (8.345) all slower than n_max=2 (8.638)."
+  },
+  {
+    "id": "O19",
+    "name": "N-gram / suffix speculation (--spec-type ngram-mod)",
+    "profile": "interactive",
+    "status": "REVERTED_NO_GAIN",
+    "baseline_tps": 8.61,
+    "candidate_tps": 8.6,
+    "ratio": 0.9988,
+    "notes": "Repeated-prompt screening hit 26.27 tok/s by memorizing repeats, but 10-unique-prompt verification showed 8.60 vs 8.61 tok/s."
+  },
+  {
+    "id": "O20",
+    "name": "Target-trained speculation (EAGLE-3 / DFlash / MTP)",
+    "profile": "interactive",
+    "status": "NOT_APPLICABLE",
+    "baseline_tps": 8.638,
+    "candidate_tps": null,
+    "ratio": null,
+    "notes": "qwen35 in llama.cpp ignores blk.64.nextn.* MTP weights and has no local Qwen3.8-27B EAGLE-3/DFlash GGUF drafter."
+  },
+  {
+    "id": "O21",
+    "name": "Multi-slot concurrency (--parallel 4 --ctx-size 16384)",
+    "profile": "concurrent",
+    "status": "KEPT_CONCURRENT",
+    "baseline_tps": 8.638,
+    "candidate_tps": 16.342,
+    "ratio": 1.8918,
+    "notes": "95% CI [1.8839, 1.8988] at concurrency=4; opt-in concurrent profile."
+  },
+  {
+    "id": "O22",
+    "name": "Unified KV cache (--kv-unified with --parallel 4)",
+    "profile": "concurrent",
+    "status": "KEPT_CONCURRENT",
+    "baseline_tps": 16.342,
+    "candidate_tps": 24.022,
+    "ratio": 1.47,
+    "notes": "95% CI [1.4639, 1.4770] at concurrency=4; FINAL_concurrent=24.818 agg tok/s."
+  },
+  {
+    "id": "O23",
+    "name": "CUDA Graph chunk size (GGML_CUDA_GRAPH_CHUNK_SIZE=0,256,512,1024)",
+    "profile": "interactive",
+    "status": "REVERTED_NO_GAIN",
+    "baseline_tps": 8.638,
+    "candidate_tps": 8.568,
+    "ratio": 0.9919,
+    "notes": "chunk0=8.324, chunk256=8.359, chunk512=8.356, chunk1024=8.568; all slower than default."
+  },
+  {
+    "id": "O24",
+    "name": "Force MMQ / cuBLAS (GGML_CUDA_FORCE_MMQ / FORCE_CUBLAS)",
+    "profile": "interactive",
+    "status": "REVERTED_NO_GAIN",
+    "baseline_tps": 8.638,
+    "candidate_tps": 8.631,
+    "ratio": 0.9992,
+    "notes": "FORCE_MMQ=8.631 (95% CI [0.9990, 0.9994]), FORCE_CUBLAS=8.060 (95% CI [0.9330, 0.9333]); default kernel dispatch wins."
+  }
+]

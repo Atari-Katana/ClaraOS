@@ -1,0 +1,25 @@
+id,name,profile,status,baseline_tps,candidate_tps,ratio,notes
+O01,Update llama.cpp to current revision,interactive,KEPT,1.63,8.299,5.091,Updated to upstream 5e4fda8ed0 (b12750) required for Qwen3.8-27B nextn_predict_layers=1 and SM 120a.
+O02,"Native CUDA build (Clang 22.1.8, CUDA 12.9, SM 120a, Release, GGML_NATIVE=ON)",interactive,KEPT,1.63,8.299,5.091,Fixed ORIGINAL silent CPU fallback caused by unsloth binary linking missing libcudart.so.13.
+O03,Full GPU offload (--n-gpu-layers 99 / all),interactive,ALREADY_ENABLED,8.299,8.304,1.0006,--n-gpu-layers 99 already offloaded 100% of layers.
+O04,FlashAttention (-fa on),interactive,KEPT,8.304,8.346,1.0057,"95% paired bootstrap CI [1.0009, 1.0125]."
+O05,CUDA Graphs,interactive,ALREADY_ENABLED,8.299,8.299,1.0,"USE_GRAPHS=1 active in logs (664 graphs reused, 0 reallocs)."
+O06,CUDA Graph optimization (GGML_CUDA_GRAPH_OPT=1),interactive,KEPT,8.346,8.578,1.0277,"95% paired bootstrap CI [1.0210, 1.0326]."
+O07,Backend sampling (--backend-sampling),interactive,KEPT,8.578,8.586,1.0009,"95% paired bootstrap CI [1.0007, 1.0011]."
+O08,"CPU thread count (-t 1,2,4,6,8,12)",interactive,REVERTED_NO_GAIN,8.586,8.585,0.9999,Screening -t 1..12 ranged 8.576-8.585 tok/s; no gain over default.
+O09,Alternative quant (Qwen3.8-27B-UD-IQ3_XXS.gguf),interactive,REVERTED_NO_GAIN,8.638,7.171,0.8302,UD-IQ3_XXS was slower (7.171 vs 8.638 tok/s).
+O10,KV cache quantization (-ctk q8_0 -ctv q8_0 vs q4_0),interactive,KEPT,8.586,8.638,1.0061,"q8_0 beat q4_0 (8.619) and baseline; 10-rep 95% CI [1.0059, 1.0063]."
+O11,FlashAttention quantized KV kernels (GGML_CUDA_FA_QUANTS),interactive,ALREADY_ENABLED,8.638,8.638,1.0,q8_0-q8_0 and q4_0-q4_0 compiled in; NO_FA_FALLBACK verified in logs.
+O12,MXFP4 / NVFP4 quantization,interactive,NOT_APPLICABLE,8.638,,,No supported MXFP4/NVFP4 GGUF of Qwen3.8-27B available locally.
+O13,"Batch/ubatch sizing (-b 2048 -ub 128,256,512,1024)",interactive,REVERTED_NO_GAIN,8.638,8.639,1.0001,"ub128=8.639, ub256=8.635, ub512=8.534, ub1024=8.450; no gain over default."
+O14,Active context budgeting (fit_chat_context),interactive,ALREADY_ENABLED,8.638,8.638,1.0,clara-gpui backend.rs already budgets prompt tokens via count_chat_tokens and preserves system prompt.
+O15,Stable prompt prefix & KV prefix caching (--cache-prompt),interactive,ALREADY_ENABLED,8.638,8.638,1.0,Default enabled; 3 cache_hit_requests per rep verified.
+O16,RAM prompt cache sizing (--cache-ram) & --cache-reuse,interactive,ALREADY_ENABLED,7.167,8.638,1.2052,Default --cache-ram 8192 gives +20.5% over --cache-ram 0 (7.167 tok/s); --cache-reuse 256 gave 8.629 (no gain).
+O17,Draft-model speculative decoding (Qwen3.5-0.8B-Q8_0),interactive,ALREADY_ENABLED,8.461,8.638,1.0209,Draft n_max=2 beats no-draft (8.461 tok/s).
+O18,"Speculative draft depth tuning (--spec-draft-n-max 4,6,8)",interactive,REVERTED_NO_GAIN,8.638,8.411,0.9737,"n_max=4 (8.411), n_max=6 (8.349), n_max=8 (8.345) all slower than n_max=2 (8.638)."
+O19,N-gram / suffix speculation (--spec-type ngram-mod),interactive,REVERTED_NO_GAIN,8.61,8.6,0.9988,"Repeated-prompt screening hit 26.27 tok/s by memorizing repeats, but 10-unique-prompt verification showed 8.60 vs 8.61 tok/s."
+O20,Target-trained speculation (EAGLE-3 / DFlash / MTP),interactive,NOT_APPLICABLE,8.638,,,qwen35 in llama.cpp ignores blk.64.nextn.* MTP weights and has no local Qwen3.8-27B EAGLE-3/DFlash GGUF drafter.
+O21,Multi-slot concurrency (--parallel 4 --ctx-size 16384),concurrent,KEPT_CONCURRENT,8.638,16.342,1.8918,"95% CI [1.8839, 1.8988] at concurrency=4; opt-in concurrent profile."
+O22,Unified KV cache (--kv-unified with --parallel 4),concurrent,KEPT_CONCURRENT,16.342,24.022,1.47,"95% CI [1.4639, 1.4770] at concurrency=4; FINAL_concurrent=24.818 agg tok/s."
+O23,"CUDA Graph chunk size (GGML_CUDA_GRAPH_CHUNK_SIZE=0,256,512,1024)",interactive,REVERTED_NO_GAIN,8.638,8.568,0.9919,"chunk0=8.324, chunk256=8.359, chunk512=8.356, chunk1024=8.568; all slower than default."
+O24,Force MMQ / cuBLAS (GGML_CUDA_FORCE_MMQ / FORCE_CUBLAS),interactive,REVERTED_NO_GAIN,8.638,8.631,0.9992,"FORCE_MMQ=8.631 (95% CI [0.9990, 0.9994]), FORCE_CUBLAS=8.060 (95% CI [0.9330, 0.9333]); default kernel dispatch wins."

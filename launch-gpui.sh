@@ -13,7 +13,11 @@ source "${ROOT_DIR}/scripts/resolve-model-path.sh"
 STATE_DIR="${CLARA_STATE_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/clara-os}"
 DATA_DIR="${CLARA_DATA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/clara-os}"
 CONFIG_FILE="${CLARA_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/clara-os}/clara.toml"
-LLAMA_SERVER_BIN="${LLAMA_SERVER_BIN:-$HOME/.unsloth/llama.cpp/llama-server}"
+DEFAULT_LLAMA_BIN="$HOME/.local/share/clara-os/llama-cuda-sm120/bin/llama-server"
+if [[ ! -x "$DEFAULT_LLAMA_BIN" ]]; then
+    DEFAULT_LLAMA_BIN="$HOME/.unsloth/llama.cpp/llama-server"
+fi
+LLAMA_SERVER_BIN="${LLAMA_SERVER_BIN:-$DEFAULT_LLAMA_BIN}"
 LLAMA_LOG="${LLAMA_LOG:-${STATE_DIR}/llama-server-gpui.log}"
 LLAMA_BIND_ADDR="${LLAMA_BIND:-127.0.0.1:8080}"
 
@@ -88,12 +92,20 @@ if [[ -z "${LLAMA_SERVER_URL:-}" ]]; then
             MAX_CTX="${MAX_CTX:-4096}"
             LLAMA_HOST="${LLAMA_BIND_ADDR%:*}"
             LLAMA_PORT="${LLAMA_BIND_ADDR##*:}"
-            ARGS=(--host "${LLAMA_HOST:-127.0.0.1}" --port "${LLAMA_PORT:-8080}" --ctx-size "$MAX_CTX" --n-gpu-layers 99 --parallel 1 --reasoning off)
+            PARALLEL="${LLAMA_PARALLEL:-1}"
+            if [[ "${CLARA_LLAMA_CONCURRENT:-0}" == "1" ]]; then
+                PARALLEL="${LLAMA_PARALLEL:-4}"
+                MAX_CTX="${CLARA_CONCURRENT_CTX:-16384}"
+            fi
+            ARGS=(--host "${LLAMA_HOST:-127.0.0.1}" --port "${LLAMA_PORT:-8080}" --ctx-size "$MAX_CTX" --n-gpu-layers 99 --parallel "$PARALLEL" --reasoning off -fa on --backend-sampling -ctk q8_0 -ctv q8_0)
+            if [[ "$PARALLEL" -gt 1 ]]; then
+                ARGS+=(--kv-unified)
+            fi
             [[ -n "$TARGET_MODEL" ]] && ARGS+=(--model "$TARGET_MODEL")
             if [[ "$SPEC_ENABLED" == "true" && -n "$DRAFT_MODEL" && -f "$DRAFT_MODEL" ]]; then
                 ARGS+=(--spec-draft-model "$DRAFT_MODEL" --spec-draft-n-max "${SPEC_DEPTH:-2}")
             fi
-            "$LLAMA_SERVER_BIN" "${ARGS[@]}" >"$LLAMA_LOG" 2>&1 &
+            GGML_CUDA_GRAPH_OPT=1 "$LLAMA_SERVER_BIN" "${ARGS[@]}" >"$LLAMA_LOG" 2>&1 &
             LLAMA_PID=$!
             MAX_WAIT=180
             BAR_WIDTH=24
