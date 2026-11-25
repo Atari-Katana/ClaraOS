@@ -4,13 +4,15 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use chrono::Duration as ChronoDuration;
 use clara_core::{ClaraConfig, ClaraPaths};
 use clara_supervisor::LifecycleState;
+use clara_ui::{ClaraUiModel, PermissionsSubTab, UiTab};
 use gpui::{
-    div, img, prelude::FluentBuilder as _, px, AnyElement, App, AppContext, ClipboardItem, Context,
-    Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    PathPromptOptions, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage as _, Task, Window,
+    div, img, prelude::FluentBuilder as _, px, svg, AnyElement, App, AppContext, ClipboardItem,
+    Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, PathPromptOptions, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage as _, Task, Window,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
@@ -24,9 +26,10 @@ use gpui_component::{IndexPath, Sizable as _};
 
 use crate::backend::{BackendBridge, BackendCommand};
 use crate::state::{
-    load_settings_preserving_malformed, save_preferences_atomic, BackendEvent, ConnectionState,
-    ConversationState, HostResources, MessageRole, MessageStatus, ReasoningEffort, SendRejected,
-    TranscriptMessage, UiPreferences, MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX,
+    default_portrait_candidate, load_settings_preserving_malformed, save_preferences_atomic,
+    BackendEvent, ConnectionState, ConversationState, HostResources, MessageRole, MessageStatus,
+    ReasoningEffort, SendRejected, TranscriptMessage, UiPreferences, MAX_FONT_SIZE_PX,
+    MIN_FONT_SIZE_PX,
 };
 use crate::theme::{VictorianPalette, GILDED_SERIF_FAMILY, VICTORIAN_TITLE_FAMILY};
 
@@ -111,17 +114,13 @@ impl PreferencesFormState {
                 cx,
             ),
             endpoint_input: Self::new_input(
-                "http://127.0.0.1:8080 (empty = auto/DREADNOUGHT_BIN)",
-                core_config
-                    .inference
-                    .dreadnought_endpoint
-                    .clone()
-                    .unwrap_or_default(),
+                "http://127.0.0.1:8080 (empty = auto/llama-server)",
+                core_config.inference.endpoint.clone().unwrap_or_default(),
                 window,
                 cx,
             ),
             model_input: Self::new_input(
-                "Path to target GGUF model",
+                "Path to target GGUF model (e.g. Qwen3.8-27B-IQ3_XXS.gguf)",
                 core_config
                     .inference
                     .default_model
@@ -192,11 +191,7 @@ impl PreferencesFormState {
         });
         self.endpoint_input.update(cx, |s, cx| {
             s.set_value(
-                core_config
-                    .inference
-                    .dreadnought_endpoint
-                    .clone()
-                    .unwrap_or_default(),
+                core_config.inference.endpoint.clone().unwrap_or_default(),
                 window,
                 cx,
             );
@@ -272,6 +267,16 @@ pub struct ClaraGpuiApp {
 
     prefs_form: PreferencesFormState,
 
+    ui_model: Option<ClaraUiModel>,
+    active_tab: UiTab,
+    permissions_subtab: PermissionsSubTab,
+    todo_input: Entity<InputState>,
+    event_input: Entity<InputState>,
+    routine_input: Entity<InputState>,
+    project_title_input: Entity<InputState>,
+    project_goal_input: Entity<InputState>,
+    memory_query_input: Entity<InputState>,
+
     focus_handle: FocusHandle,
     _poll_task: Task<()>,
     _subscriptions: Vec<gpui::Subscription>,
@@ -285,6 +290,7 @@ impl Focusable for ClaraGpuiApp {
 
 impl ClaraGpuiApp {
     /// Construct the root GPUI view, load XDG config safely, and start the off-thread runtime.
+    #[allow(clippy::too_many_lines)]
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let paths = ClaraPaths::resolve().expect("failed to resolve ClaraPaths");
         let loaded = load_settings_preserving_malformed(paths.clone()).unwrap_or_else(|err| {
@@ -356,6 +362,28 @@ impl ClaraGpuiApp {
             }
         });
 
+        let ui_model = ClaraUiModel::open(&loaded.paths).ok();
+        let todo_input =
+            PreferencesFormState::new_input("New task title...", String::new(), window, cx);
+        let event_input = PreferencesFormState::new_input(
+            "New calendar event title...",
+            String::new(),
+            window,
+            cx,
+        );
+        let routine_input = PreferencesFormState::new_input(
+            "New daily routine title...",
+            String::new(),
+            window,
+            cx,
+        );
+        let project_title_input =
+            PreferencesFormState::new_input("New project title...", String::new(), window, cx);
+        let project_goal_input =
+            PreferencesFormState::new_input("Goal...", String::new(), window, cx);
+        let memory_query_input =
+            PreferencesFormState::new_input("Search semantic memory...", String::new(), window, cx);
+
         let focus_handle = cx.focus_handle();
         let composer_focus = composer_state.read(cx).focus_handle(cx);
         window.focus(&composer_focus, cx);
@@ -387,6 +415,15 @@ impl ClaraGpuiApp {
             status_notice: None,
             last_copy_id: None,
             prefs_form,
+            ui_model,
+            active_tab: UiTab::Chat,
+            permissions_subtab: PermissionsSubTab::Resources,
+            todo_input,
+            event_input,
+            routine_input,
+            project_title_input,
+            project_goal_input,
+            memory_query_input,
             focus_handle,
             _poll_task: poll_task,
             _subscriptions: vec![sub_composer, sub_reasoning],
@@ -727,7 +764,7 @@ impl ClaraGpuiApp {
         next_core.persona.bio = bio;
         next_core.persona.chat_system_prompt = chat_system_prompt;
         next_core.persona.cognitive_system_prompt = cognitive_system_prompt;
-        next_core.inference.dreadnought_endpoint = opt_non_empty(&self.prefs_form.endpoint_input);
+        next_core.inference.endpoint = opt_non_empty(&self.prefs_form.endpoint_input);
         next_core.inference.default_model = opt_non_empty(&self.prefs_form.model_input);
         next_core.inference.draft_model = opt_non_empty(&self.prefs_form.draft_input);
         next_core.inference.spec_enabled = self.prefs_form.spec_enabled;
@@ -809,56 +846,6 @@ impl ClaraGpuiApp {
         cx.notify();
     }
 
-    fn render_portrait_box(&self, p: VictorianPalette, cx: &mut Context<Self>) -> AnyElement {
-        let portrait_path = self.ui_prefs.portrait_path.as_deref();
-        if let Some(path) = portrait_path.filter(|path| Path::new(path).is_file()) {
-            return div()
-                .w_full()
-                .h(px(210.0))
-                .rounded_md()
-                .border_1()
-                .border_color(p.muted_green)
-                .bg(p.cream)
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    img(PathBuf::from(path))
-                        .w_full()
-                        .h_full()
-                        .object_fit(ObjectFit::Contain),
-                )
-                .into_any_element();
-        }
-        let reason = match portrait_path {
-            Some(missing) => format!("Portrait not found:\n{missing}"),
-            None => "No Clara portrait selected.".to_string(),
-        };
-        div()
-            .w_full()
-            .h(px(180.0))
-            .rounded_md()
-            .border_1()
-            .border_color(p.muted_green)
-            .bg(p.cream)
-            .p_3()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .child(div().text_sm().text_color(p.muted_green).child(reason))
-            .child(
-                Button::new("choose-portrait-empty")
-                    .label("Choose Portrait…")
-                    .on_click(cx.listener(|_, _, window, cx| {
-                        Self::browse_portrait(window, cx);
-                    })),
-            )
-            .into_any_element()
-    }
-
     fn render_sidebar_telemetry(&self, p: VictorianPalette) -> gpui::Div {
         let fmt_mib =
             |v: Option<u64>| v.map_or_else(|| "Unavailable".to_string(), |m| format!("{m} MiB"));
@@ -923,7 +910,6 @@ impl ClaraGpuiApp {
     }
 
     fn render_sidebar(&self, p: VictorianPalette, cx: &mut Context<Self>) -> AnyElement {
-        let portrait_box = self.render_portrait_box(p, cx);
         let status_col = self.render_sidebar_telemetry(p);
 
         let stop_label = if self.emergency_stopped {
@@ -951,7 +937,6 @@ impl ClaraGpuiApp {
                     .text_color(p.deep_green)
                     .child(self.core_config.persona_name.clone()),
             )
-            .child(portrait_box)
             .child(
                 div()
                     .text_xs()
@@ -1275,6 +1260,33 @@ impl ClaraGpuiApp {
             );
         }
 
+        if let Some(logo_path) = self
+            .ui_prefs
+            .portrait_path
+            .clone()
+            .or_else(default_portrait_candidate)
+            .filter(|path| Path::new(path).is_file())
+        {
+            let is_svg = Path::new(&logo_path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+            let logo_el = if is_svg {
+                svg()
+                    .path(SharedString::from(logo_path))
+                    .h(px(140.0))
+                    .w(px(360.0))
+                    .into_any_element()
+            } else {
+                img(PathBuf::from(logo_path))
+                    .h(px(140.0))
+                    .max_w(px(360.0))
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            };
+            transcript_col =
+                transcript_col.child(div().w_full().flex().justify_center().py_2().child(logo_el));
+        }
+
         if visible.is_empty() {
             transcript_col = transcript_col.child(
                 div()
@@ -1325,15 +1337,20 @@ impl ClaraGpuiApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        Button::new("refresh-health-btn")
-                            .label("Reconnect / Refresh")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.backend.send(BackendCommand::RefreshHealth);
-                                this.backend.send(BackendCommand::RefreshResources);
-                                cx.notify();
-                            })),
-                    )
+                    .child(Button::new("refresh-health-btn").label("Refresh").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.backend.send(BackendCommand::RefreshHealth);
+                            this.backend.send(BackendCommand::RefreshResources);
+                            if let Some(ref mut model) = this.ui_model {
+                                if let Err(err) = model.refresh() {
+                                    this.status_notice = Some(format!("Refresh failed: {err}"));
+                                } else {
+                                    this.status_notice = Some(model.status_banner.clone());
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    ))
                     .child(
                         Button::new("clear-chat-btn")
                             .label("Clear Session")
@@ -1352,6 +1369,733 @@ impl ClaraGpuiApp {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_preferences = !this.show_preferences;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn render_tab_bar(&self, p: VictorianPalette, cx: &mut Context<Self>) -> gpui::Div {
+        let mut bar = div()
+            .w_full()
+            .px_4()
+            .py_2()
+            .bg(p.parchment)
+            .border_b_1()
+            .border_color(p.muted_green)
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2();
+        for (idx, tab) in UiTab::ALL.into_iter().enumerate() {
+            let active = self.active_tab == tab;
+            let btn = Button::new(("nav-tab", idx)).small().label(tab.label());
+            let btn = if active { btn.primary() } else { btn.ghost() };
+            bar = bar.child(btn.on_click(cx.listener(move |this, _, _, cx| {
+                this.active_tab = tab;
+                if let Some(ref mut model) = this.ui_model {
+                    let _ = model.refresh();
+                }
+                cx.notify();
+            })));
+        }
+        bar
+    }
+
+    fn render_todo_tab(&self, p: VictorianPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let tasks = self
+            .ui_model
+            .as_ref()
+            .map(|m| m.tasks_snapshot.clone())
+            .unwrap_or_default();
+        div()
+            .flex_1()
+            .w_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .text_lg()
+                    .font_family(VICTORIAN_TITLE_FAMILY)
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("TODO / Task List (Shared UTO Store)"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.todo_input)))
+                    .child(
+                        Button::new("add-task-btn")
+                            .label("Add Task")
+                            .primary()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let title = this.todo_input.read(cx).value().to_string();
+                                if let Some(ref mut model) = this.ui_model {
+                                    model.new_task_title = title;
+                                    match model.add_user_task() {
+                                        Ok(()) => {
+                                            this.status_notice = Some(model.status_banner.clone());
+                                            this.todo_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                        }
+                                        Err(err) => {
+                                            this.status_notice =
+                                                Some(format!("Add task failed: {err}"));
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(tasks.into_iter().map(|t| {
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(p.parchment)
+                    .border_1()
+                    .border_color(p.muted_green)
+                    .text_sm()
+                    .child(format!("• {t}"))
+            }))
+    }
+
+    fn render_calendar_tab(&self, p: VictorianPalette, cx: &mut Context<Self>) -> AnyElement {
+        let Some(ref model) = self.ui_model else {
+            return div()
+                .p_5()
+                .child("Temporal store unavailable.")
+                .into_any_element();
+        };
+        let mut container = div()
+            .flex_1()
+            .w_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .text_lg()
+                    .font_family(VICTORIAN_TITLE_FAMILY)
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Calendar — Full Week View (Monday–Sunday)"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.event_input)))
+                    .child(
+                        Button::new("add-event-btn")
+                            .label("Add Event")
+                            .primary()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let title = this.event_input.read(cx).value().to_string();
+                                if let Some(ref mut model) = this.ui_model {
+                                    model.new_event_title = title;
+                                    match model.add_user_event() {
+                                        Ok(()) => {
+                                            this.status_notice = Some(model.status_banner.clone());
+                                            this.event_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                        }
+                                        Err(err) => {
+                                            this.status_notice =
+                                                Some(format!("Add event failed: {err}"));
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        for day_idx in 0..7usize {
+            let day_offset = i64::try_from(day_idx).unwrap_or(0);
+            let day_start = model.week_start + ChronoDuration::days(day_offset);
+            container = container.child(Self::render_calendar_day(
+                day_idx,
+                day_start,
+                &model.events_snapshot,
+                p,
+                cx,
+            ));
+        }
+        container.into_any_element()
+    }
+
+    fn render_calendar_day(
+        day_idx: usize,
+        day_start: chrono::DateTime<chrono::Utc>,
+        events: &[clara_core::temporal::CalendarEvent],
+        p: VictorianPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let day_end = day_start + ChronoDuration::days(1);
+        let day_label = day_start.format("%A %Y-%m-%d").to_string();
+        let mut day_box = div()
+            .p_3()
+            .rounded_md()
+            .bg(p.parchment)
+            .border_1()
+            .border_color(p.muted_green)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(day_label),
+            );
+
+        let mut any = false;
+        for (idx, ev) in events.iter().enumerate() {
+            if ev.ends_at > day_start && ev.starts_at < day_end {
+                any = true;
+                let ev_id = ev.meta.id;
+                let summary = format!(
+                    "[{}] {} ({} .. {})",
+                    ev.meta.ownership,
+                    ev.title,
+                    ev.starts_at.format("%H:%M"),
+                    ev.ends_at.format("%H:%M")
+                );
+                day_box = day_box.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_xs().child(summary))
+                        .child(
+                            Button::new(("delete-event-btn", day_idx * 100 + idx))
+                                .xsmall()
+                                .danger()
+                                .label("Delete")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ref mut model) = this.ui_model {
+                                        match model.delete_event(ev_id) {
+                                            Ok(()) => {
+                                                this.status_notice =
+                                                    Some(model.status_banner.clone());
+                                            }
+                                            Err(err) => {
+                                                this.status_notice =
+                                                    Some(format!("Delete failed: {err}"));
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+        }
+        if !any {
+            day_box = day_box.child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted_green)
+                    .child("(No events)"),
+            );
+        }
+        day_box
+    }
+
+    fn render_routines_tab(&self, p: VictorianPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let routines = self
+            .ui_model
+            .as_ref()
+            .map(|m| m.routines_snapshot.clone())
+            .unwrap_or_default();
+        div()
+            .flex_1()
+            .w_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .text_lg()
+                    .font_family(VICTORIAN_TITLE_FAMILY)
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Daily Routines (Shared UTO Store)"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.routine_input)))
+                    .child(
+                        Button::new("add-routine-btn")
+                            .label("Add Routine")
+                            .primary()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let title = this.routine_input.read(cx).value().to_string();
+                                if let Some(ref mut model) = this.ui_model {
+                                    model.new_routine_title = title;
+                                    match model.add_user_routine() {
+                                        Ok(()) => {
+                                            this.status_notice = Some(model.status_banner.clone());
+                                            this.routine_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                        }
+                                        Err(err) => {
+                                            this.status_notice =
+                                                Some(format!("Add routine failed: {err}"));
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(routines.into_iter().enumerate().map(|(idx, r)| {
+                let r_id = r.meta.id;
+                let summary = format!(
+                    "[{}] {} ({}–{} min, tz={})",
+                    r.meta.ownership,
+                    r.title,
+                    r.min_duration_minutes,
+                    r.max_duration_minutes,
+                    r.timezone
+                );
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(p.parchment)
+                    .border_1()
+                    .border_color(p.muted_green)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_sm().child(summary))
+                    .child(
+                        Button::new(("delete-routine-btn", idx))
+                            .xsmall()
+                            .danger()
+                            .label("Delete")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ref mut model) = this.ui_model {
+                                    match model.delete_routine(r_id) {
+                                        Ok(()) => {
+                                            this.status_notice = Some(model.status_banner.clone());
+                                        }
+                                        Err(err) => {
+                                            this.status_notice =
+                                                Some(format!("Delete failed: {err}"));
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+            }))
+    }
+
+    fn render_projects_tab(&self, p: VictorianPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let projects = self
+            .ui_model
+            .as_ref()
+            .map(|m| m.projects_snapshot.clone())
+            .unwrap_or_default();
+        div()
+            .flex_1()
+            .w_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .text_lg()
+                    .font_family(VICTORIAN_TITLE_FAMILY)
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Projects (Shared UTO Store)"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.project_title_input)))
+                    .child(div().flex_1().child(Input::new(&self.project_goal_input)))
+                    .child(
+                        Button::new("add-project-btn")
+                            .label("Add Project")
+                            .primary()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let title = this.project_title_input.read(cx).value().to_string();
+                                let goal = this.project_goal_input.read(cx).value().to_string();
+                                if let Some(ref mut model) = this.ui_model {
+                                    model.new_project_title = title;
+                                    model.new_project_goal = goal;
+                                    match model.add_user_project() {
+                                        Ok(()) => {
+                                            this.status_notice = Some(model.status_banner.clone());
+                                            this.project_title_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.project_goal_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                        }
+                                        Err(err) => {
+                                            this.status_notice =
+                                                Some(format!("Add project failed: {err}"));
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(projects.into_iter().enumerate().map(|(idx, proj)| {
+                let p_id = proj.meta.id;
+                let summary = format!("[{}] {} — {}", proj.meta.ownership, proj.title, proj.goal);
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(p.parchment)
+                    .border_1()
+                    .border_color(p.muted_green)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_sm().child(summary))
+                    .child(
+                        Button::new(("delete-project-btn", idx))
+                            .xsmall()
+                            .danger()
+                            .label("Delete")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ref mut model) = this.ui_model {
+                                    match model.delete_project(p_id) {
+                                        Ok(()) => {
+                                            this.status_notice = Some(model.status_banner.clone());
+                                        }
+                                        Err(err) => {
+                                            this.status_notice =
+                                                Some(format!("Delete failed: {err}"));
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+            }))
+    }
+
+    fn render_memory_tab(&self, p: VictorianPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let hits = self
+            .ui_model
+            .as_ref()
+            .map(|m| m.memory_results.clone())
+            .unwrap_or_default();
+        div()
+            .flex_1()
+            .w_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .text_lg()
+                    .font_family(VICTORIAN_TITLE_FAMILY)
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Memory Inspection (SQLite + USearch + petgraph)"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.memory_query_input)))
+                    .child(
+                        Button::new("search-memory-btn")
+                            .label("Search")
+                            .primary()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let query = this.memory_query_input.read(cx).value().to_string();
+                                if let Some(ref mut model) = this.ui_model {
+                                    model.memory_query = query;
+                                    if let Err(err) = model.search_memory() {
+                                        this.status_notice = Some(format!("Search failed: {err}"));
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(hits.into_iter().map(|hit| {
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(p.parchment)
+                    .border_1()
+                    .border_color(p.muted_green)
+                    .text_sm()
+                    .child(hit)
+            }))
+    }
+
+    fn render_observatory_tab(&self, p: VictorianPalette) -> AnyElement {
+        let Some(ref model) = self.ui_model else {
+            return div()
+                .p_5()
+                .child("Observatory store unavailable.")
+                .into_any_element();
+        };
+        let s = &model.observatory_summary;
+        div()
+            .flex_1()
+            .w_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .text_lg()
+                    .font_family(VICTORIAN_TITLE_FAMILY)
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Emergence Observatory (Append-Only Hash Chain)"),
+            )
+            .child(
+                div()
+                    .p_4()
+                    .rounded_md()
+                    .bg(p.parchment)
+                    .border_1()
+                    .border_color(p.muted_green)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_sm()
+                    .child(format!("Total records: {}", s.total_records))
+                    .child(format!("Chain verified: {}", s.chain_verified))
+                    .child(format!("Autonomous choices: {}", s.autonomous_choices))
+                    .child(format!("Emergent patterns: {}", s.emergent_patterns))
+                    .child(format!("User interventions: {}", s.user_interventions))
+                    .child(format!(
+                        "Idle periods: {} | Failures: {}",
+                        s.idle_periods, s.failures
+                    ))
+                    .child(format!("Total tokens accounted: {}", s.total_tokens_cost)),
+            )
+            .into_any_element()
+    }
+
+    fn render_permissions_tab(
+        &self,
+        p: VictorianPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let sub_nav = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child({
+                let b = Button::new("perm-subtab-resources")
+                    .small()
+                    .label("Resources & Safety");
+                if self.permissions_subtab == PermissionsSubTab::Resources {
+                    b.primary()
+                } else {
+                    b.ghost()
+                }
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.permissions_subtab = PermissionsSubTab::Resources;
+                    cx.notify();
+                }))
+            })
+            .child({
+                let b = Button::new("perm-subtab-persona")
+                    .small()
+                    .label("Persona & System Prompts");
+                if self.permissions_subtab == PermissionsSubTab::Persona {
+                    b.primary()
+                } else {
+                    b.ghost()
+                }
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.permissions_subtab = PermissionsSubTab::Persona;
+                    cx.notify();
+                }))
+            });
+
+        let body = match self.permissions_subtab {
+            PermissionsSubTab::Resources => self.render_permissions_resources_tab(p),
+            PermissionsSubTab::Persona => self.render_permissions_persona_tab(p, cx),
+        };
+
+        div()
+            .flex_1()
+            .w_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .child(sub_nav)
+            .child(body)
+    }
+
+    fn render_permissions_resources_tab(&self, p: VictorianPalette) -> gpui::Div {
+        let fmt_mib = |v: Option<u64>| v.map_or_else(|| "N/A".to_string(), |m| format!("{m} MiB"));
+        div()
+            .p_4()
+            .rounded_md()
+            .bg(p.parchment)
+            .border_1()
+            .border_color(p.muted_green)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_sm()
+            .child(
+                div()
+                    .text_base()
+                    .font_family(VICTORIAN_TITLE_FAMILY)
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Resources & Safety Permissions"),
+            )
+            .child(format!(
+                "Inference Engine: {}",
+                self.core_config.inference.engine
+            ))
+            .child(format!(
+                "Allow Paid APIs: {}",
+                self.core_config.limits.allow_paid_apis
+            ))
+            .child(format!(
+                "Max RAM Budget: {} MiB",
+                self.core_config.limits.max_ram_mib
+            ))
+            .child(format!(
+                "Host RAM — Used: {} | Available: {} | Total: {}",
+                fmt_mib(self.resources.ram_used_mib),
+                fmt_mib(self.resources.ram_available_mib),
+                fmt_mib(self.resources.ram_total_mib)
+            ))
+            .child(format!(
+                "GPU VRAM — Used: {} | Available: {} | Total: {}",
+                fmt_mib(self.resources.vram_used_mib),
+                fmt_mib(
+                    self.resources
+                        .vram_total_mib
+                        .zip(self.resources.vram_used_mib)
+                        .map(|(tot, used)| tot.saturating_sub(used))
+                ),
+                fmt_mib(self.resources.vram_total_mib)
+            ))
+            .child(format!("Emergency Stop Active: {}", self.emergency_stopped))
+    }
+
+    fn render_permissions_persona_tab(
+        &self,
+        p: VictorianPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let inf = &self.core_config.inference;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .p_4()
+                    .rounded_md()
+                    .bg(p.parchment)
+                    .border_1()
+                    .border_color(p.muted_green)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_sm()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_family(VICTORIAN_TITLE_FAMILY)
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("Clara Persona Details"),
+                    )
+                    .child(format!("Executive Name: {}", self.core_config.persona_name))
+                    .child(format!(
+                        "Main Model: {}",
+                        inf.default_model.as_deref().unwrap_or("(none)")
+                    ))
+                    .child(format!(
+                        "Draft Model: {} (spec_enabled={}, depth={})",
+                        inf.draft_model.as_deref().unwrap_or("(none)"),
+                        inf.spec_enabled,
+                        inf.spec_depth
+                    )),
+            )
+            .child(self.render_persona_prefs(p))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("save-persona-btn")
+                            .label("Save Persona & Prompts")
+                            .primary()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_preferences(false, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("reset-persona-defaults-btn")
+                            .label("Reset Defaults")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let defaults = ClaraConfig::default();
+                                this.prefs_form.persona_name_input.update(cx, |s, cx| {
+                                    s.set_value(defaults.persona_name.clone(), window, cx);
+                                });
+                                this.prefs_form.persona_bio_input.update(cx, |s, cx| {
+                                    s.set_value(defaults.persona.bio.clone(), window, cx);
+                                });
+                                this.prefs_form.chat_prompt_input.update(cx, |s, cx| {
+                                    s.set_value(
+                                        defaults.persona.chat_system_prompt.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                this.prefs_form.cognitive_prompt_input.update(cx, |s, cx| {
+                                    s.set_value(
+                                        defaults.persona.cognitive_system_prompt.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                this.status_notice = Some(
+                                    "Persona fields reset to defaults (click Save to persist)."
+                                        .to_string(),
+                                );
                                 cx.notify();
                             })),
                     ),
@@ -1467,6 +2211,7 @@ impl Render for ClaraGpuiApp {
         let is_generating = self.conversation.active_request_id.is_some();
         let transcript_col = self.render_transcript_column(p, cx);
         let header = self.render_header(is_generating, p, cx);
+        let tab_bar = self.render_tab_bar(p, cx);
         let composer = self.render_composer(is_generating, p, cx);
 
         let banner: Option<SharedString> = self
@@ -1475,7 +2220,7 @@ impl Render for ClaraGpuiApp {
             .or(self.status_notice.as_ref())
             .map(|s| SharedString::from(s.clone()));
 
-        let main_col = div()
+        let mut main_col = div()
             .flex_1()
             .h_full()
             .min_w(px(360.0))
@@ -1495,17 +2240,28 @@ impl Render for ClaraGpuiApp {
                         .text_color(p.deep_green)
                         .child(msg),
                 )
-            })
-            .child(
-                div()
-                    .id("transcript-scroller")
-                    .flex_1()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.transcript_scroll)
-                    .child(transcript_col),
-            )
-            .child(composer);
+            });
+
+        main_col = match self.active_tab {
+            UiTab::Chat => main_col
+                .child(
+                    div()
+                        .id("transcript-scroller")
+                        .flex_1()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.transcript_scroll)
+                        .child(transcript_col),
+                )
+                .child(composer),
+            UiTab::Todo => main_col.child(self.render_todo_tab(p, cx)),
+            UiTab::Calendar => main_col.child(self.render_calendar_tab(p, cx)),
+            UiTab::DailyRoutine => main_col.child(self.render_routines_tab(p, cx)),
+            UiTab::Projects => main_col.child(self.render_projects_tab(p, cx)),
+            UiTab::Memory => main_col.child(self.render_memory_tab(p, cx)),
+            UiTab::Observatory => main_col.child(self.render_observatory_tab(p)),
+            UiTab::Permissions => main_col.child(self.render_permissions_tab(p, cx)),
+        };
 
         div()
             .size_full()
@@ -1516,6 +2272,7 @@ impl Render for ClaraGpuiApp {
             .flex()
             .flex_col()
             .child(header)
+            .child(tab_bar)
             .child(
                 div()
                     .flex_1()

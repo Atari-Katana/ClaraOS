@@ -1,12 +1,12 @@
-//! Real Dreadnought Stage 2 benchmark runner (pure Rust).
+//! Real `llama.cpp` (`llama-server`) Stage 2 benchmark runner (pure Rust).
 //!
 //! Run with:
-//! `DREADNOUGHT_BIN=/path/to/dreadnought CLARA_TEST_MODEL=/path/to/model.gguf cargo run --release --offline -p clara-bench --example stage2_dreadnought_bench`
+//! `CLARA_TEST_MODEL=/path/to/model.gguf cargo run --release --offline -p clara-bench --example stage2_dreadnought_bench`
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clara_inference::{ChatMessage, DreadnoughtBackend, DreadnoughtConfig, GenerateRequest};
+use clara_inference::{ChatMessage, GenerateRequest, LlamaCppBackend, LlamaCppConfig};
 use tempfile::TempDir;
 use tokio::sync::watch;
 
@@ -26,25 +26,14 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
 async fn main() {
-    let bin = std::env::var("DREADNOUGHT_BIN").expect("set DREADNOUGHT_BIN");
-    let model = std::env::var("CLARA_TEST_MODEL").expect("set CLARA_TEST_MODEL");
+    let model = std::env::var("CLARA_TEST_MODEL").unwrap_or_else(|_| {
+        "/home/davidjackson/claraos/models/Qwen3.8-27B-IQ3_XXS.gguf".to_string()
+    });
 
     let tmp = TempDir::new().unwrap();
-    let mut cfg =
-        DreadnoughtConfig::isolated(tmp.path(), Some(PathBuf::from(&model)), 2048).unwrap();
-    cfg.binary_path = PathBuf::from(bin);
-    if let Ok(draft) = std::env::var("CLARA_DRAFT_MODEL") {
-        if !draft.trim().is_empty() {
-            cfg.draft_model = Some(PathBuf::from(draft));
-            cfg.spec_enabled = true;
-            cfg.spec_depth = std::env::var("CLARA_SPEC_DEPTH")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(2);
-        }
-    }
+    let cfg = LlamaCppConfig::isolated(tmp.path(), Some(PathBuf::from(&model)), 2048).unwrap();
 
-    let backend = DreadnoughtBackend::new(cfg);
+    let backend = LlamaCppBackend::new(cfg);
     let mem_before = backend.memory_telemetry().await;
     let cold_load_ms = backend.start().await.unwrap();
     let mem_loaded = backend.memory_telemetry().await;
@@ -112,7 +101,8 @@ async fn main() {
     tokio::time::sleep(Duration::from_millis(250)).await;
     let mem_after = backend.memory_telemetry().await;
 
-    println!("=== Stage 2 Dreadnought Real Benchmark ===");
+    println!("=== Stage 2 llama.cpp (llama-server) Real Benchmark ===");
+    println!("model: {model}");
     println!("cold_load_ms: {cold_load_ms:.1}");
     println!(
         "ttft_ms: p50={:.2}, p95={:.2}",

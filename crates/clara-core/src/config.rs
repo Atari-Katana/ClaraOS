@@ -118,27 +118,35 @@ fn non_empty_path(env: &BTreeMap<String, String>, key: &str) -> Option<PathBuf> 
 
 /// Inference backend configuration.
 ///
-/// Per Amendment 003, **Dreadnought** is the mandatory production generative
+/// **mini-vLLM** (`Wenyueh/MinivLLM`) is the primary production generative
 /// inference engine. No GPU device IDs or model paths are hardcoded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InferenceConfig {
-    /// Mandatory inference engine identifier (`"dreadnought"`).
+    /// Primary inference engine identifier (`"mini-vllm"`, or legacy `"dreadnought"`).
     pub engine: String,
-    /// Optional path to Dreadnought workspace or socket/binary, resolved at runtime.
-    pub dreadnought_endpoint: Option<String>,
-    /// Optional model identifier or relative path within `$CLARA_DATA_HOME/models`.
+    /// Optional HTTP endpoint for an already-running inference server.
+    #[serde(default, alias = "dreadnought_endpoint")]
+    pub endpoint: Option<String>,
+    /// Optional model identifier (Hugging Face repo ID or local directory).
     pub default_model: Option<String>,
-    /// Optional draft model for speculative decoding (when supported by target & engine).
+    /// Maximum context window (prompt + completion tokens) enforced by the engine.
+    #[serde(default = "default_max_context_tokens")]
+    pub max_context_tokens: usize,
+    /// Legacy draft model field preserved for config compatibility.
     #[serde(default)]
     pub draft_model: Option<String>,
-    /// Enable speculative decoding when `draft_model` is configured.
+    /// Legacy speculative decoding flag preserved for config compatibility.
     #[serde(default)]
     pub spec_enabled: bool,
-    /// Speculative draft tree depth (`1..=7`, default `2`).
+    /// Legacy speculative depth field preserved for config compatibility.
     #[serde(default = "default_spec_depth")]
     pub spec_depth: usize,
     /// Maximum concurrent inference requests queued by the supervisor.
     pub max_queued_requests: usize,
+}
+
+const fn default_max_context_tokens() -> usize {
+    4096
 }
 
 const fn default_spec_depth() -> usize {
@@ -148,9 +156,10 @@ const fn default_spec_depth() -> usize {
 impl Default for InferenceConfig {
     fn default() -> Self {
         Self {
-            engine: "dreadnought".to_string(),
-            dreadnought_endpoint: None,
+            engine: "llama.cpp".to_string(),
+            endpoint: None,
             default_model: Some("Qwen3.8-27B-IQ3_XXS.gguf".to_string()),
+            max_context_tokens: default_max_context_tokens(),
             draft_model: Some("Qwen3.5-0.8B-Qwen3.8-27B-Draft-Q8_0.gguf".to_string()),
             spec_enabled: true,
             spec_depth: default_spec_depth(),
@@ -404,9 +413,12 @@ impl ClaraConfig {
                 "persona_name cannot be empty".to_string(),
             ));
         }
-        if self.inference.engine != "dreadnought" {
+        if self.inference.engine != "llama.cpp"
+            && self.inference.engine != "mini-vllm"
+            && self.inference.engine != "dreadnought"
+        {
             return Err(ClaraError::InvalidConfig(format!(
-                "inference.engine must be 'dreadnought' per Amendment 003, got '{}'",
+                "inference.engine must be 'llama.cpp' (or 'mini-vllm' / legacy 'dreadnought'), got '{}'",
                 self.inference.engine
             )));
         }
@@ -470,14 +482,14 @@ mod tests {
             cfg.save_to(&paths.config_file).unwrap();
             let reloaded = ClaraConfig::load_or_default(paths).unwrap();
             assert_eq!(reloaded.persona_name, "Clara Pennington");
-            assert_eq!(reloaded.inference.engine, "dreadnought");
+            assert_eq!(reloaded.inference.engine, "llama.cpp");
         }
     }
 
     #[test]
-    fn rejects_non_dreadnought_engine() {
+    fn rejects_unsupported_engine() {
         let mut cfg = ClaraConfig::default();
-        cfg.inference.engine = "llama.cpp".to_string();
+        cfg.inference.engine = "unsupported-engine".to_string();
         assert!(cfg.validate().is_err());
     }
 

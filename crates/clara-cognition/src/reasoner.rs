@@ -170,11 +170,11 @@ pub fn parse_decision_or_insight(raw: &str) -> CognitiveDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clara_inference::{DreadnoughtBackend, InferenceScheduler};
+    use clara_inference::{InferenceScheduler, LlamaCppBackend};
 
     #[test]
     fn reasoner_uses_shared_identity_bio_and_cognitive_contract() {
-        let backend = Arc::new(DreadnoughtBackend::connect_existing(
+        let backend = Arc::new(LlamaCppBackend::connect_existing(
             "http://127.0.0.1:8080",
             2048,
         ));

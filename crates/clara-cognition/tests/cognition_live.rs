@@ -7,7 +7,7 @@ use std::time::Duration;
 use chrono::Utc;
 use clara_cognition::{CognitiveBudget, CognitiveLoop, CycleOutcome, DreadnoughtReasoner};
 use clara_core::temporal::Actor;
-use clara_inference::{DreadnoughtBackend, DreadnoughtConfig, InferenceScheduler};
+use clara_inference::{InferenceScheduler, LlamaCppBackend, LlamaCppConfig};
 use clara_memory::{
     AccessClass, LexicalHashEmbedder, MemoryClass, MemoryEngine, NewMemory, VerificationStatus,
 };
@@ -16,11 +16,7 @@ use tempfile::TempDir;
 use tokio::sync::watch;
 
 #[tokio::test]
-async fn live_cognitive_cycle_with_dreadnought_and_memory() {
-    let Ok(bin) = std::env::var("DREADNOUGHT_BIN") else {
-        eprintln!("skipping live_cognitive_cycle: DREADNOUGHT_BIN not set");
-        return;
-    };
+async fn live_cognitive_cycle_with_llamacpp_and_memory() {
     let Ok(model) = std::env::var("CLARA_TEST_MODEL") else {
         eprintln!("skipping live_cognitive_cycle: CLARA_TEST_MODEL not set");
         return;
@@ -59,10 +55,8 @@ async fn live_cognitive_cycle_with_dreadnought_and_memory() {
     })
     .unwrap();
 
-    let mut dn_cfg =
-        DreadnoughtConfig::isolated(tmp.path(), Some(PathBuf::from(model)), 2048).unwrap();
-    dn_cfg.binary_path = PathBuf::from(bin);
-    let backend = Arc::new(DreadnoughtBackend::new(dn_cfg));
+    let lc_cfg = LlamaCppConfig::isolated(tmp.path(), Some(PathBuf::from(model)), 2048).unwrap();
+    let backend = Arc::new(LlamaCppBackend::new(lc_cfg));
     backend.start().await.unwrap();
 
     let sched = Arc::new(InferenceScheduler::new(Arc::clone(&backend), 8));

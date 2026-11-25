@@ -9,11 +9,13 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DREADNOUGHT_REPO="${DREADNOUGHT_REPO:-/home/davidjackson/dreadnought}"
+source "${ROOT_DIR}/scripts/resolve-model-path.sh"
 STATE_DIR="${CLARA_STATE_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/clara-os}"
+DATA_DIR="${CLARA_DATA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/clara-os}"
 CONFIG_FILE="${CLARA_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/clara-os}/clara.toml"
-DREADNOUGHT_LOG="${STATE_DIR}/dreadnought-gpui-eval.log"
-DREADNOUGHT_BIND_ADDR="${DREADNOUGHT_BIND:-127.0.0.1:8080}"
+LLAMA_SERVER_BIN="${LLAMA_SERVER_BIN:-$HOME/.unsloth/llama.cpp/llama-server}"
+LLAMA_LOG="${LLAMA_LOG:-${STATE_DIR}/llama-server-gpui.log}"
+LLAMA_BIND_ADDR="${LLAMA_BIND:-127.0.0.1:8080}"
 
 CHECK_ONLY=0
 REBUILD=0
@@ -42,7 +44,7 @@ EOF
     esac
 done
 
-GPUI_BIN="${ROOT_DIR}/target/release/clara-gpui"
+GPUI_BIN="${CLARA_GPUI_BIN:-${CARGO_TARGET_DIR:-${ROOT_DIR}/target}/release/clara-gpui}"
 if [[ "$REBUILD" -eq 1 || ! -x "$GPUI_BIN" ]]; then
     echo "• Building clara-gpui release binary (nightly toolchain)..."
     cargo +nightly build --manifest-path "${ROOT_DIR}/Cargo.toml" --release --offline --bin clara-gpui
@@ -56,53 +58,72 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
     exit 0
 fi
 
-DREADNOUGHT_PID=""
+LLAMA_PID=""
 cleanup() {
-    if [[ -n "$DREADNOUGHT_PID" ]] && kill -0 "$DREADNOUGHT_PID" 2>/dev/null; then
-        kill "$DREADNOUGHT_PID" 2>/dev/null || true
-        wait "$DREADNOUGHT_PID" 2>/dev/null || true
+    if [[ -n "$LLAMA_PID" ]] && kill -0 "$LLAMA_PID" 2>/dev/null; then
+        kill "$LLAMA_PID" 2>/dev/null || true
+        wait "$LLAMA_PID" 2>/dev/null || true
     fi
 }
 trap cleanup EXIT INT TERM
 
-if [[ -z "${DREADNOUGHT_URL:-}" ]]; then
-    if command -v curl >/dev/null 2>&1 && curl -sf "http://${DREADNOUGHT_BIND_ADDR}/health" >/dev/null 2>&1; then
-        export DREADNOUGHT_URL="http://${DREADNOUGHT_BIND_ADDR}"
-        echo "• Connected to existing Dreadnought at ${DREADNOUGHT_URL}"
+if [[ -z "${LLAMA_SERVER_URL:-}" ]]; then
+    if command -v curl >/dev/null 2>&1 && curl -sf "http://${LLAMA_BIND_ADDR}/health" >/dev/null 2>&1; then
+        export LLAMA_SERVER_URL="http://${LLAMA_BIND_ADDR}"
+        echo "• Connected to existing llama-server at ${LLAMA_SERVER_URL}"
     else
-        DN_BIN="${DREADNOUGHT_BIN:-${DREADNOUGHT_REPO}/target/release/dreadnought}"
-        if [[ -x "$DN_BIN" ]]; then
-            mkdir -p "$STATE_DIR" "${STATE_DIR}/dreadnought-state"
-            echo "• Starting Dreadnought at http://${DREADNOUGHT_BIND_ADDR} (log: ${DREADNOUGHT_LOG})..."
+        if [[ ! -x "$LLAMA_SERVER_BIN" ]] && command -v llama-server >/dev/null 2>&1; then
+            LLAMA_SERVER_BIN="$(command -v llama-server)"
+        fi
+        if [[ -x "$LLAMA_SERVER_BIN" ]]; then
+            mkdir -p "$STATE_DIR"
+            echo "• Starting llama-server at http://${LLAMA_BIND_ADDR} (log: ${LLAMA_LOG})..."
             TARGET_MODEL="${CLARA_MODEL:-$(awk -F'=' '/^[[:space:]]*default_model[[:space:]]*=/{v=$2; sub(/^[[:space:]]*"/,"",v); sub(/"[[:space:]]*$/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)}"
-            DRAFT_MODEL="$(awk -F'=' '/^[[:space:]]*draft_model[[:space:]]*=/{v=$2; sub(/^[[:space:]]*"/,"",v); sub(/"[[:space:]]*$/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)}"
+            TARGET_MODEL="$(resolve_model_path "${TARGET_MODEL:-Qwen3.8-27B-IQ3_XXS.gguf}")"
+            DRAFT_MODEL="$(awk -F'=' '/^[[:space:]]*draft_model[[:space:]]*=/{v=$2; sub(/^[[:space:]]*"/,"",v); sub(/"[[:space:]]*$/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
+            DRAFT_MODEL="$(resolve_model_path "$DRAFT_MODEL")"
             SPEC_ENABLED="$(awk -F'=' '/^[[:space:]]*spec_enabled[[:space:]]*=/{v=$2; gsub(/[[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
             SPEC_DEPTH="$(awk -F'=' '/^[[:space:]]*spec_depth[[:space:]]*=/{v=$2; gsub(/[[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
-            (
-                export DREADNOUGHT_BIND="$DREADNOUGHT_BIND_ADDR"
-                export DREADNOUGHT_UNIX_SOCKET="${STATE_DIR}/dreadnought.sock"
-                export DREADNOUGHT_DATA_DIR="${STATE_DIR}/dreadnought-state"
-                export DREADNOUGHT_MAX_CTX="${DREADNOUGHT_MAX_CTX:-2048}"
-                [[ -n "$TARGET_MODEL" ]] && export DREADNOUGHT_TARGET_MODEL="$TARGET_MODEL"
-                if [[ -n "$DRAFT_MODEL" && -f "$DRAFT_MODEL" ]]; then
-                    export DREADNOUGHT_DRAFT_MODEL="$DRAFT_MODEL"
-                    [[ "$SPEC_ENABLED" == "true" ]] && export DREADNOUGHT_SPEC_ENABLED="1" || export DREADNOUGHT_SPEC_ENABLED="0"
-                    [[ -n "$SPEC_DEPTH" ]] && export DREADNOUGHT_SPEC_DEPTH="$SPEC_DEPTH"
-                fi
-                exec "$DN_BIN"
-            ) >"$DREADNOUGHT_LOG" 2>&1 &
-            DREADNOUGHT_PID=$!
-            for _ in $(seq 1 180); do
-                if ! kill -0 "$DREADNOUGHT_PID" 2>/dev/null; then
-                    echo "✗ Dreadnought exited during startup. Check ${DREADNOUGHT_LOG}" >&2
+            MAX_CTX="$(awk -F'=' '/^[[:space:]]*max_context_tokens[[:space:]]*=/{v=$2; gsub(/[[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
+            MAX_CTX="${MAX_CTX:-4096}"
+            LLAMA_HOST="${LLAMA_BIND_ADDR%:*}"
+            LLAMA_PORT="${LLAMA_BIND_ADDR##*:}"
+            ARGS=(--host "${LLAMA_HOST:-127.0.0.1}" --port "${LLAMA_PORT:-8080}" --ctx-size "$MAX_CTX" --n-gpu-layers 99 --parallel 1 --reasoning off)
+            [[ -n "$TARGET_MODEL" ]] && ARGS+=(--model "$TARGET_MODEL")
+            if [[ "$SPEC_ENABLED" == "true" && -n "$DRAFT_MODEL" && -f "$DRAFT_MODEL" ]]; then
+                ARGS+=(--spec-draft-model "$DRAFT_MODEL" --spec-draft-n-max "${SPEC_DEPTH:-2}")
+            fi
+            "$LLAMA_SERVER_BIN" "${ARGS[@]}" >"$LLAMA_LOG" 2>&1 &
+            LLAMA_PID=$!
+            MAX_WAIT=180
+            BAR_WIDTH=24
+            READY=0
+            for elapsed in $(seq 1 "$MAX_WAIT"); do
+                if ! kill -0 "$LLAMA_PID" 2>/dev/null; then
+                    printf "\r\033[K"
+                    echo "✗ llama-server exited during startup. Check ${LLAMA_LOG}" >&2
                     exit 1
                 fi
-                if curl -sf "http://${DREADNOUGHT_BIND_ADDR}/health" >/dev/null 2>&1; then
-                    export DREADNOUGHT_URL="http://${DREADNOUGHT_BIND_ADDR}"
+                if curl -sf "http://${LLAMA_BIND_ADDR}/health" >/dev/null 2>&1; then
+                    export LLAMA_SERVER_URL="http://${LLAMA_BIND_ADDR}"
+                    READY=1
+                    filled_str="$(printf '%*s' "$BAR_WIDTH" '' | tr ' ' '#')"
+                    printf "\r\033[K  [%s] 100%% (%ds) llama-server ready\n" "$filled_str" "$elapsed"
                     break
                 fi
+                pct=$(( elapsed * 100 / MAX_WAIT ))
+                filled=$(( elapsed * BAR_WIDTH / MAX_WAIT ))
+                empty=$(( BAR_WIDTH - filled ))
+                filled_str="$(printf '%*s' "$filled" '' | tr ' ' '#')"
+                empty_str="$(printf '%*s' "$empty" '' | tr ' ' '-')"
+                printf "\r  [%s%s] %3d%% (%ds/%ds) Loading model..." "$filled_str" "$empty_str" "$pct" "$elapsed" "$MAX_WAIT"
                 sleep 1
             done
+            if [[ "$READY" -ne 1 ]]; then
+                printf "\n"
+                echo "✗ Timed out waiting for llama-server after ${MAX_WAIT}s. Check ${LLAMA_LOG}" >&2
+                exit 1
+            fi
         fi
     fi
 fi

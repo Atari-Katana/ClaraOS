@@ -1,0 +1,859 @@
+//! Primary `llama.cpp` (`llama-server`) inference engine adapter.
+//!
+//! Manages an isolated `llama-server` process, health/slot telemetry queries,
+//! exact Jinja chat-template + tokenizer token counting, real SSE token
+//! streaming, cancellation, timeouts, and GPU VRAM cleanup on unload/drop.
+
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use tokio::process::{Child, Command};
+use tokio::sync::{watch, Mutex};
+use tracing::{info, warn};
+
+use crate::error::{InferenceError, Result};
+use crate::types::{
+    ChatMessage, ChatTokenCount, EngineHealth, EngineTelemetry, GenerateRequest, GenerateResponse,
+    MemoryTelemetry, TokenDelta, TokenUsage,
+};
+
+/// Configuration for launching or connecting to `llama-server`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlamaCppConfig {
+    /// Path to the `llama-server` binary.
+    pub binary_path: PathBuf,
+    /// HTTP bind address (e.g. `"127.0.0.1:18089"`).
+    pub bind_addr: String,
+    /// Isolated state directory for runtime artifacts.
+    pub data_dir: PathBuf,
+    /// Path to the target GGUF model.
+    pub model: Option<PathBuf>,
+    /// Optional draft GGUF model for speculative decoding.
+    pub draft_model: Option<PathBuf>,
+    /// Enable speculative decoding when `draft_model` is configured.
+    pub spec_enabled: bool,
+    /// Maximum speculative draft tokens (`--spec-draft-n-max`).
+    pub spec_depth: usize,
+    /// Maximum context length (`--ctx-size`).
+    pub max_ctx: usize,
+    /// Number of GPU layers to offload (`--n-gpu-layers`).
+    pub n_gpu_layers: i32,
+    /// Number of server slots (`--parallel`).
+    pub parallel: usize,
+    /// Maximum time to wait for `/health` on startup.
+    pub startup_timeout: Duration,
+}
+
+impl LlamaCppConfig {
+    /// Build an isolated configuration using `state_root` and an available localhost port.
+    pub fn isolated(state_root: &Path, model: Option<PathBuf>, max_ctx: usize) -> Result<Self> {
+        let port = pick_free_port()?;
+        let binary_path = resolve_llama_server_bin();
+        let resolved_model = model.map(|m| resolve_model_path(&m));
+
+        Ok(Self {
+            binary_path,
+            bind_addr: format!("127.0.0.1:{port}"),
+            data_dir: state_root.join("llamacpp-state"),
+            model: resolved_model,
+            draft_model: None,
+            spec_enabled: false,
+            spec_depth: 2,
+            max_ctx,
+            n_gpu_layers: 99,
+            parallel: 1,
+            startup_timeout: Duration::from_secs(180),
+        })
+    }
+}
+
+/// Resolve the `llama-server` binary from `LLAMA_SERVER_BIN`, common install paths, or `PATH`.
+#[must_use]
+pub fn resolve_llama_server_bin() -> PathBuf {
+    if let Ok(bin) = std::env::var("LLAMA_SERVER_BIN") {
+        if !bin.trim().is_empty() {
+            return PathBuf::from(bin);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let candidates = [
+            PathBuf::from(&home).join(".unsloth/llama.cpp/llama-server"),
+            PathBuf::from(&home).join("Applications/llama.cpp/build/bin/llama-server"),
+            PathBuf::from(&home).join("Applications/llama.cpp/llama-server"),
+        ];
+        for candidate in candidates {
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("llama-server")
+}
+
+fn resolve_model_path(model: &Path) -> PathBuf {
+    if model.is_absolute() && model.exists() {
+        return model.to_path_buf();
+    }
+    if model.exists() {
+        return model.to_path_buf();
+    }
+    let manifest_rel = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../models")
+        .join(model);
+    if manifest_rel.exists() {
+        return manifest_rel;
+    }
+    let cwd_rel = PathBuf::from("models").join(model);
+    if cwd_rel.exists() {
+        return cwd_rel;
+    }
+    model.to_path_buf()
+}
+
+fn pick_free_port() -> Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| InferenceError::Process(format!("failed to bind ephemeral port: {e}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| InferenceError::Process(format!("failed to read local_addr: {e}")))?
+        .port();
+    Ok(port)
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
+struct OpenAiRequest<'a> {
+    model: &'a str,
+    messages: &'a [ChatMessage],
+    max_tokens: usize,
+    temperature: f32,
+    #[serde(skip_serializing_if = "<[u32]>::is_empty")]
+    stop_token_ids: &'a [u32],
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiResponse {
+    choices: Vec<OpenAiChoice>,
+    usage: Option<OpenAiUsage>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiChoice {
+    message: OpenAiMessage,
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiMessage {
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[allow(clippy::struct_field_names)]
+struct OpenAiUsage {
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    total_tokens: usize,
+}
+
+#[derive(Deserialize)]
+struct OpenAiStreamChunk {
+    #[serde(default)]
+    choices: Vec<OpenAiStreamChoice>,
+    #[serde(default)]
+    completion_tokens: usize,
+    usage: Option<OpenAiUsage>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiStreamChoice {
+    delta: OpenAiDelta,
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiDelta {
+    content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LlamaHealthRaw {
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct LlamaSlotRaw {
+    #[serde(default)]
+    is_processing: bool,
+}
+
+#[derive(Deserialize)]
+struct ApplyTemplateResponse {
+    prompt: String,
+}
+
+#[derive(Deserialize)]
+struct TokenizeResponse {
+    tokens: Vec<serde_json::Value>,
+}
+
+/// Primary `llama.cpp` (`llama-server`) inference backend.
+pub struct LlamaCppBackend {
+    config: Mutex<LlamaCppConfig>,
+    child: Mutex<Option<Child>>,
+    http: reqwest::Client,
+    base_url: Mutex<String>,
+    external: bool,
+}
+
+impl LlamaCppBackend {
+    /// Create a backend handle without starting `llama-server` yet.
+    #[must_use]
+    pub fn new(config: LlamaCppConfig) -> Self {
+        let base_url = format!("http://{}", config.bind_addr);
+        Self {
+            config: Mutex::new(config),
+            child: Mutex::new(None),
+            http: reqwest::Client::new(),
+            base_url: Mutex::new(base_url),
+            external: false,
+        }
+    }
+
+    /// Connect to an already-running `llama-server` HTTP endpoint (e.g. `http://127.0.0.1:8080`).
+    #[must_use]
+    pub fn connect_existing(base_url: impl Into<String>, max_ctx: usize) -> Self {
+        let url = base_url.into();
+        let cfg = LlamaCppConfig {
+            binary_path: resolve_llama_server_bin(),
+            bind_addr: url
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .to_string(),
+            data_dir: PathBuf::from(".llamacpp-state"),
+            model: None,
+            draft_model: None,
+            spec_enabled: false,
+            spec_depth: 2,
+            max_ctx,
+            n_gpu_layers: 99,
+            parallel: 1,
+            startup_timeout: Duration::from_secs(30),
+        };
+        Self {
+            config: Mutex::new(cfg),
+            child: Mutex::new(None),
+            http: reqwest::Client::new(),
+            base_url: Mutex::new(url),
+            external: true,
+        }
+    }
+
+    /// Attach target/draft model and speculation metadata (useful for `connect_existing`).
+    #[must_use]
+    pub fn with_model_info(
+        mut self,
+        model: Option<PathBuf>,
+        draft_model: Option<PathBuf>,
+        spec_enabled: bool,
+        spec_depth: usize,
+    ) -> Self {
+        let cfg = self.config.get_mut();
+        cfg.model = model;
+        cfg.draft_model = draft_model;
+        cfg.spec_enabled = spec_enabled;
+        cfg.spec_depth = spec_depth;
+        self
+    }
+
+    /// Start `llama-server` and wait until `/health` reports HTTP 200.
+    /// Returns cold-load duration in milliseconds.
+    pub async fn start(&self) -> Result<f64> {
+        let cfg = self.config.lock().await.clone();
+        std::fs::create_dir_all(&cfg.data_dir)
+            .map_err(|e| InferenceError::Process(format!("create data_dir failed: {e}")))?;
+
+        let (host, port) = split_host_port(&cfg.bind_addr);
+        let mut cmd = Command::new(&cfg.binary_path);
+        cmd.arg("--host")
+            .arg(host)
+            .arg("--port")
+            .arg(port)
+            .arg("--ctx-size")
+            .arg(cfg.max_ctx.to_string())
+            .arg("--n-gpu-layers")
+            .arg(cfg.n_gpu_layers.to_string())
+            .arg("--parallel")
+            .arg(cfg.parallel.max(1).to_string())
+            .arg("--reasoning")
+            .arg("off")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        if let Some(ref model) = cfg.model {
+            let resolved = resolve_model_path(model);
+            cmd.arg("--model").arg(resolved);
+        }
+        if cfg.spec_enabled {
+            if let Some(ref draft) = cfg.draft_model {
+                let resolved_draft = resolve_model_path(draft);
+                if resolved_draft.exists() {
+                    cmd.arg("--spec-draft-model")
+                        .arg(resolved_draft)
+                        .arg("--spec-draft-n-max")
+                        .arg(cfg.spec_depth.clamp(1, 16).to_string());
+                }
+            }
+        }
+
+        let started = Instant::now();
+        let child = cmd
+            .spawn()
+            .map_err(|e| InferenceError::Process(format!("failed to spawn llama-server: {e}")))?;
+
+        *self.child.lock().await = Some(child);
+        *self.base_url.lock().await = format!("http://{}", cfg.bind_addr);
+
+        let health_url = format!("http://{}/health", cfg.bind_addr);
+        let deadline = Instant::now() + cfg.startup_timeout;
+
+        loop {
+            if Instant::now() >= deadline {
+                let _ = self.unload().await;
+                return Err(InferenceError::HealthTimeout(
+                    u64::try_from(cfg.startup_timeout.as_millis()).unwrap_or(u64::MAX),
+                ));
+            }
+            if let Ok(resp) = self.http.get(&health_url).send().await {
+                if resp.status().is_success() {
+                    let load_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    info!(load_ms = format_args!("{load_ms:.1}"), "llama-server ready");
+                    return Ok(load_ms);
+                }
+            }
+            if let Some(ref mut ch) = *self.child.lock().await {
+                if let Ok(Some(status)) = ch.try_wait() {
+                    return Err(InferenceError::Process(format!(
+                        "llama-server exited prematurely with {status}"
+                    )));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Unload `llama-server` cleanly so GPU VRAM and host RAM are reclaimed.
+    pub async fn unload(&self) -> Result<()> {
+        let mut guard = self.child.lock().await;
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            info!("llama-server unloaded and process reaped");
+        }
+        Ok(())
+    }
+
+    /// Count exact prompt tokens using `llama-server`'s `/apply-template` + `/tokenize`.
+    pub async fn count_chat_tokens(
+        &self,
+        messages: &[ChatMessage],
+        timeout: Duration,
+    ) -> Result<ChatTokenCount> {
+        let base = self.base_url.lock().await.clone();
+        let max_ctx = self.config.lock().await.max_ctx;
+
+        let apply_req = self
+            .http
+            .post(format!("{base}/apply-template"))
+            .json(&serde_json::json!({ "messages": messages }))
+            .send();
+        let apply_resp = tokio::time::timeout(timeout, apply_req)
+            .await
+            .map_err(|_| {
+                InferenceError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
+            })??;
+
+        if apply_resp.status().is_success() {
+            let templated =
+                tokio::time::timeout(timeout, apply_resp.json::<ApplyTemplateResponse>())
+                    .await
+                    .map_err(|_| {
+                        InferenceError::Timeout(
+                            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                        )
+                    })??;
+            let tok_req = self
+                .http
+                .post(format!("{base}/tokenize"))
+                .json(&serde_json::json!({
+                    "content": templated.prompt,
+                    "add_special": false,
+                }))
+                .send();
+            let tok_resp = tokio::time::timeout(timeout, tok_req).await.map_err(|_| {
+                InferenceError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
+            })??;
+            let status = tok_resp.status();
+            if !status.is_success() {
+                let message = tokio::time::timeout(timeout, tok_resp.text())
+                    .await
+                    .map_err(|_| {
+                        InferenceError::Timeout(
+                            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                        )
+                    })?
+                    .unwrap_or_default();
+                return Err(InferenceError::Engine {
+                    status: status.as_u16(),
+                    message,
+                });
+            }
+            let tokenized = tokio::time::timeout(timeout, tok_resp.json::<TokenizeResponse>())
+                .await
+                .map_err(|_| {
+                    InferenceError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
+                })??;
+            return Ok(ChatTokenCount {
+                prompt_tokens: tokenized.tokens.len(),
+                max_context_tokens: max_ctx,
+            });
+        }
+
+        let status = apply_resp.status();
+        let message = tokio::time::timeout(timeout, apply_resp.text())
+            .await
+            .map_err(|_| {
+                InferenceError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
+            })?
+            .unwrap_or_default();
+        Err(InferenceError::Engine {
+            status: status.as_u16(),
+            message,
+        })
+    }
+
+    /// Query `/health` from the running `llama-server` instance.
+    pub async fn health(&self) -> Result<EngineHealth> {
+        if !self.external && self.child.lock().await.is_none() {
+            return Err(InferenceError::NotLoaded);
+        }
+        let base = self.base_url.lock().await.clone();
+        let resp = self.http.get(format!("{base}/health")).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(InferenceError::Engine {
+                status: status.as_u16(),
+                message: resp.text().await.unwrap_or_default(),
+            });
+        }
+        let raw: LlamaHealthRaw = resp.json().await?;
+        let cfg = self.config.lock().await;
+        Ok(EngineHealth {
+            status: raw.status,
+            engine: "llama.cpp".to_string(),
+            target_model: cfg.model.as_ref().map(|p| p.display().to_string()),
+            draft_model: cfg
+                .spec_enabled
+                .then(|| cfg.draft_model.as_ref().map(|p| p.display().to_string()))
+                .flatten(),
+            speculation_status: if cfg.spec_enabled && cfg.draft_model.is_some() {
+                Some("enabled".to_string())
+            } else {
+                None
+            },
+        })
+    }
+
+    /// Query `/slots` from `llama-server` to produce an [`EngineTelemetry`] snapshot.
+    pub async fn telemetry(&self) -> Result<EngineTelemetry> {
+        if !self.external && self.child.lock().await.is_none() {
+            return Err(InferenceError::NotLoaded);
+        }
+        let base = self.base_url.lock().await.clone();
+        let resp = self.http.get(format!("{base}/slots")).send().await?;
+        if !resp.status().is_success() {
+            return Ok(EngineTelemetry {
+                in_flight_requests: 0,
+                kv_free_pages: 0,
+                kv_utilization_ratio: 0.0,
+                radix_cached_pages: 0,
+                radix_hit_rate: 0.0,
+                speculative_mean_tokens_per_step: 1.0,
+            });
+        }
+        let slots: Vec<LlamaSlotRaw> = resp.json().await.unwrap_or_default();
+        let busy = slots.iter().filter(|s| s.is_processing).count();
+        let total = slots.len().max(1);
+        #[allow(clippy::cast_precision_loss)]
+        let util = busy as f64 / total as f64;
+        Ok(EngineTelemetry {
+            in_flight_requests: busy,
+            kv_free_pages: total.saturating_sub(busy),
+            kv_utilization_ratio: util,
+            radix_cached_pages: 0,
+            radix_hit_rate: 0.0,
+            speculative_mean_tokens_per_step: 1.0,
+        })
+    }
+
+    /// Read child process RSS (from `/proc/<pid>/status`) and optional GPU VRAM
+    /// (via `nvidia-smi` if available).
+    pub async fn memory_telemetry(&self) -> MemoryTelemetry {
+        let pid = {
+            let guard = self.child.lock().await;
+            guard.as_ref().and_then(Child::id)
+        };
+        let process_rss_kib = pid.and_then(read_proc_rss_kib);
+        let (gpu_vram_used_mib, gpu_vram_total_mib) = query_nvidia_vram().await;
+        MemoryTelemetry {
+            process_rss_kib,
+            gpu_vram_used_mib,
+            gpu_vram_total_mib,
+        }
+    }
+
+    /// Execute a non-streaming completion with cancellation and timeout.
+    pub async fn generate(
+        &self,
+        req: &GenerateRequest,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> Result<GenerateResponse> {
+        let max_ctx = self.config.lock().await.max_ctx;
+        if req.max_tokens > max_ctx {
+            return Err(InferenceError::ContextLimitExceeded {
+                requested: req.max_tokens,
+                limit: max_ctx,
+            });
+        }
+        if *cancel_rx.borrow() {
+            return Err(InferenceError::Cancelled);
+        }
+
+        let base = self.base_url.lock().await.clone();
+        let body = OpenAiRequest {
+            model: &req.model,
+            messages: &req.messages,
+            max_tokens: req.max_tokens,
+            temperature: req.temperature,
+            stop_token_ids: &req.stop_token_ids,
+            stream: false,
+            stream_options: None,
+        };
+
+        let started = Instant::now();
+        let send_fut = self
+            .http
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&body)
+            .send();
+
+        let resp = tokio::select! {
+            _ = cancel_rx.changed() => {
+                return Err(InferenceError::Cancelled);
+            }
+            () = tokio::time::sleep(req.timeout) => {
+                return Err(InferenceError::Timeout(
+                    u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
+                ));
+            }
+            res = send_fut => res?,
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(InferenceError::Engine {
+                status: status.as_u16(),
+                message: resp.text().await.unwrap_or_default(),
+            });
+        }
+
+        let parsed: OpenAiResponse = resp.json().await?;
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let choice = parsed
+            .choices
+            .into_iter()
+            .next()
+            .ok_or_else(|| InferenceError::Engine {
+                status: 500,
+                message: "empty choices array".to_string(),
+            })?;
+        let usage = parsed.usage.map_or(TokenUsage::default(), |u| TokenUsage {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            total_tokens: u.total_tokens,
+        });
+        let decode_tps = if total_ms > 0.0 {
+            f64::from(u32::try_from(usage.completion_tokens).unwrap_or(u32::MAX))
+                / (total_ms / 1000.0)
+        } else {
+            0.0
+        };
+
+        Ok(GenerateResponse {
+            content: choice.message.content,
+            finish_reason: choice.finish_reason,
+            usage,
+            ttft_ms: total_ms,
+            total_ms,
+            decode_tps,
+        })
+    }
+
+    /// Execute a streaming SSE completion, invoking `on_delta` for each token chunk.
+    pub async fn generate_stream<F>(
+        &self,
+        req: &GenerateRequest,
+        mut cancel_rx: watch::Receiver<bool>,
+        mut on_delta: F,
+    ) -> Result<GenerateResponse>
+    where
+        F: FnMut(&TokenDelta),
+    {
+        let max_ctx = self.config.lock().await.max_ctx;
+        if req.max_tokens > max_ctx {
+            return Err(InferenceError::ContextLimitExceeded {
+                requested: req.max_tokens,
+                limit: max_ctx,
+            });
+        }
+        if *cancel_rx.borrow() {
+            return Err(InferenceError::Cancelled);
+        }
+
+        let base = self.base_url.lock().await.clone();
+        let body = OpenAiRequest {
+            model: &req.model,
+            messages: &req.messages,
+            max_tokens: req.max_tokens,
+            temperature: req.temperature,
+            stop_token_ids: &req.stop_token_ids,
+            stream: true,
+            stream_options: Some(StreamOptions {
+                include_usage: true,
+            }),
+        };
+
+        let started = Instant::now();
+        let timeout_sleep = tokio::time::sleep(req.timeout);
+        tokio::pin!(timeout_sleep);
+        let send_fut = self
+            .http
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&body)
+            .send();
+        let resp = tokio::select! {
+            _ = cancel_rx.changed() => return Err(InferenceError::Cancelled),
+            () = &mut timeout_sleep => return Err(InferenceError::Timeout(
+                u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
+            )),
+            result = send_fut => result?,
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let message = tokio::select! {
+                _ = cancel_rx.changed() => return Err(InferenceError::Cancelled),
+                () = &mut timeout_sleep => return Err(InferenceError::Timeout(
+                    u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
+                )),
+                result = resp.text() => result.unwrap_or_default(),
+            };
+            return Err(InferenceError::Engine {
+                status: status.as_u16(),
+                message,
+            });
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut buf = Vec::new();
+        let mut state = StreamState::default();
+        loop {
+            let next_bytes = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        warn!("streaming inference cancelled");
+                        return Err(InferenceError::Cancelled);
+                    }
+                    continue;
+                }
+                () = &mut timeout_sleep => {
+                    return Err(InferenceError::Timeout(
+                        u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
+                    ));
+                }
+                item = stream.next() => item,
+            };
+
+            let Some(chunk_res) = next_bytes else {
+                break;
+            };
+            let bytes = chunk_res?;
+            buf.extend_from_slice(&bytes);
+
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8_lossy(&buf[..pos]).trim().to_string();
+                buf.drain(..=pos);
+                if process_sse_line(&line, started, &mut state, &mut on_delta) {
+                    break;
+                }
+            }
+        }
+
+        Ok(build_stream_response(
+            started,
+            state.ttft_ms,
+            state.prompt_tokens,
+            state.completion_tokens,
+            state.full_text,
+            state.finish_reason,
+        ))
+    }
+}
+
+fn split_host_port(bind_addr: &str) -> (&str, &str) {
+    bind_addr
+        .rsplit_once(':')
+        .map_or(("127.0.0.1", "8080"), |(h, p)| {
+            (if h.is_empty() { "127.0.0.1" } else { h }, p)
+        })
+}
+
+fn build_stream_response(
+    started: Instant,
+    ttft_ms: Option<f64>,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    content: String,
+    finish_reason: Option<String>,
+) -> GenerateResponse {
+    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let ttft = ttft_ms.unwrap_or(total_ms);
+    let decode_ms = (total_ms - ttft).max(0.001);
+    let decode_tps = if completion_tokens > 1 {
+        f64::from(u32::try_from(completion_tokens - 1).unwrap_or(u32::MAX)) / (decode_ms / 1000.0)
+    } else if total_ms > 0.0 {
+        f64::from(u32::try_from(completion_tokens).unwrap_or(u32::MAX)) / (total_ms / 1000.0)
+    } else {
+        0.0
+    };
+
+    GenerateResponse {
+        content,
+        finish_reason,
+        usage: TokenUsage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+        },
+        ttft_ms: ttft,
+        total_ms,
+        decode_tps,
+    }
+}
+
+#[derive(Default)]
+struct StreamState {
+    ttft_ms: Option<f64>,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    content_chunks: usize,
+    full_text: String,
+    finish_reason: Option<String>,
+}
+
+fn process_sse_line<F>(
+    line: &str,
+    started: Instant,
+    state: &mut StreamState,
+    on_delta: &mut F,
+) -> bool
+where
+    F: FnMut(&TokenDelta),
+{
+    let Some(data) = line.strip_prefix("data:") else {
+        return false;
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return true;
+    }
+    if let Ok(parsed) = serde_json::from_str::<OpenAiStreamChunk>(data) {
+        if let Some(usage) = parsed.usage {
+            state.prompt_tokens = usage.prompt_tokens;
+            if usage.completion_tokens > 0 {
+                state.completion_tokens = usage.completion_tokens;
+            }
+        } else if parsed.completion_tokens > 0 {
+            state.completion_tokens = parsed.completion_tokens;
+        }
+        if let Some(ch) = parsed.choices.into_iter().next() {
+            if let Some(txt) = ch.delta.content {
+                if state.ttft_ms.is_none() && !txt.is_empty() {
+                    state.ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                state.content_chunks += 1;
+                if state.completion_tokens < state.content_chunks {
+                    state.completion_tokens = state.content_chunks;
+                }
+                state.full_text.push_str(&txt);
+                let delta = TokenDelta {
+                    text: txt,
+                    finish_reason: ch.finish_reason.clone(),
+                };
+                on_delta(&delta);
+            }
+            if ch.finish_reason.is_some() {
+                state.finish_reason = ch.finish_reason;
+            }
+        }
+    }
+    false
+}
+
+fn read_proc_rss_kib(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let num = rest.split_whitespace().next()?;
+            return num.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+async fn query_nvidia_vram() -> (Option<u64>, Option<u64>) {
+    let out = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .await;
+    let Ok(out) = out else {
+        return (None, None);
+    };
+    if !out.status.success() {
+        return (None, None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(first_line) = text.lines().next() else {
+        return (None, None);
+    };
+    let mut parts = first_line.split(',').map(|s| s.trim().parse::<u64>().ok());
+    let used = parts.next().flatten();
+    let total = parts.next().flatten();
+    (used, total)
+}

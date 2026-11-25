@@ -530,12 +530,12 @@ pub struct LoadedSettings {
     pub diagnostic: Option<String>,
 }
 
-/// Resolve default portrait path if `assets/main_logo.png` exists in the workspace or data dir.
+/// Resolve default portrait path if `assets/logo.svg` exists in the workspace or data dir.
 #[must_use]
 pub fn default_portrait_candidate() -> Option<String> {
     let candidates = [
-        PathBuf::from("assets/main_logo.png"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/main_logo.png"),
+        PathBuf::from("assets/logo.svg"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/logo.svg"),
     ];
     for c in candidates {
         if c.is_file() {

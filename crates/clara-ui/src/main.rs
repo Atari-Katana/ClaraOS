@@ -8,7 +8,7 @@ use std::time::Duration as StdDuration;
 use chrono::{Duration, Utc};
 use clara_core::temporal::{Actor, RecordId};
 use clara_core::ClaraPaths;
-use clara_inference::{ChatMessage, DreadnoughtBackend, DreadnoughtConfig, GenerateRequest};
+use clara_inference::{ChatMessage, GenerateRequest, LlamaCppBackend, LlamaCppConfig};
 use clara_memory::{AccessClass, MemoryClass, NewMemory, VerificationStatus};
 use clara_ui::{ClaraUiModel, PermissionsSubTab, UiTab};
 use iced::widget::{
@@ -80,7 +80,7 @@ enum Message {
 
 struct ClaraApp {
     model: ClaraUiModel,
-    backend: Arc<DreadnoughtBackend>,
+    backend: Arc<LlamaCppBackend>,
     thinking: bool,
 }
 
@@ -88,7 +88,7 @@ impl ClaraApp {
     fn new() -> (Self, Task<Message>) {
         let paths = ClaraPaths::resolve().expect("failed to resolve ClaraPaths");
         let model = ClaraUiModel::open(&paths).expect("failed to open ClaraUiModel");
-        let backend = Arc::new(resolve_dreadnought_backend(&paths, &model));
+        let backend = Arc::new(resolve_llamacpp_backend(&paths, &model));
         (
             Self {
                 model,
@@ -707,51 +707,59 @@ impl ClaraApp {
     }
 }
 
-fn resolve_dreadnought_backend(paths: &ClaraPaths, model: &ClaraUiModel) -> DreadnoughtBackend {
-    if let Ok(url) = std::env::var("DREADNOUGHT_URL") {
-        if !url.trim().is_empty() {
-            return DreadnoughtBackend::connect_existing(url, 4096);
-        }
-    }
-    if let Some(ref endpoint) = model.config.inference.dreadnought_endpoint {
-        if !endpoint.trim().is_empty() {
-            return DreadnoughtBackend::connect_existing(endpoint.clone(), 4096);
-        }
-    }
+fn resolve_llamacpp_backend(paths: &ClaraPaths, model: &ClaraUiModel) -> LlamaCppBackend {
+    let max_ctx = model.config.inference.max_context_tokens.max(512);
     let model_path = std::env::var("CLARA_MODEL")
         .or_else(|_| std::env::var("CLARA_TEST_MODEL"))
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            model
-                .config
-                .inference
-                .default_model
-                .as_ref()
-                .map(PathBuf::from)
-        });
+        .or_else(|| model.config.inference.default_model.clone())
+        .map(PathBuf::from);
+    let draft_path = model
+        .config
+        .inference
+        .draft_model
+        .as_ref()
+        .map(PathBuf::from);
 
-    if let Ok(mut cfg) = DreadnoughtConfig::isolated(&paths.state_dir, model_path.clone(), 4096) {
-        cfg.draft_model = model
-            .config
-            .inference
-            .draft_model
-            .as_ref()
-            .map(PathBuf::from);
-        cfg.spec_enabled = model.config.inference.spec_enabled;
-        cfg.spec_depth = model.config.inference.spec_depth;
-        if let Ok(bin) = std::env::var("DREADNOUGHT_BIN") {
-            if !bin.trim().is_empty() {
-                cfg.binary_path = PathBuf::from(bin);
-                return DreadnoughtBackend::new(cfg);
-            }
-        }
-        if model_path.as_ref().is_some_and(|p| p.exists()) {
-            return DreadnoughtBackend::new(cfg);
+    if let Ok(url) = std::env::var("LLAMA_SERVER_URL")
+        .or_else(|_| std::env::var("MINIVLLM_URL"))
+        .or_else(|_| std::env::var("DREADNOUGHT_URL"))
+    {
+        if !url.trim().is_empty() {
+            return LlamaCppBackend::connect_existing(url, max_ctx).with_model_info(
+                model_path,
+                draft_path,
+                model.config.inference.spec_enabled,
+                model.config.inference.spec_depth,
+            );
         }
     }
-    DreadnoughtBackend::connect_existing("http://127.0.0.1:8080", 4096)
+    if let Some(ref endpoint) = model.config.inference.endpoint {
+        if !endpoint.trim().is_empty() {
+            return LlamaCppBackend::connect_existing(endpoint.clone(), max_ctx).with_model_info(
+                model_path,
+                draft_path,
+                model.config.inference.spec_enabled,
+                model.config.inference.spec_depth,
+            );
+        }
+    }
+
+    if let Ok(mut cfg) = LlamaCppConfig::isolated(&paths.state_dir, model_path.clone(), max_ctx) {
+        cfg.draft_model.clone_from(&draft_path);
+        cfg.spec_enabled = model.config.inference.spec_enabled;
+        cfg.spec_depth = model.config.inference.spec_depth;
+        if cfg.binary_path.exists() {
+            return LlamaCppBackend::new(cfg);
+        }
+    }
+    LlamaCppBackend::connect_existing("http://127.0.0.1:8080", max_ctx).with_model_info(
+        model_path,
+        draft_path,
+        model.config.inference.spec_enabled,
+        model.config.inference.spec_depth,
+    )
 }
 
 static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -766,7 +774,7 @@ fn tokio_rt() -> &'static tokio::runtime::Runtime {
 }
 
 async fn query_dreadnought(
-    backend: Arc<DreadnoughtBackend>,
+    backend: Arc<LlamaCppBackend>,
     model_name: String,
     sys_prompt: String,
     user_msg: String,

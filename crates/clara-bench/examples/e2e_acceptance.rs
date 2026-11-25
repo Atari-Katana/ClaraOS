@@ -14,7 +14,7 @@ use clara_conversation::{ConversationCoordinator, DreadnoughtChatResponder};
 use clara_core::temporal::{Actor, CalendarEvent, Ownership, RecordMeta, RoutineDefinition};
 use clara_core::ClaraPaths;
 use clara_curiosity::{CuriosityEngine, CuriosityPolicy};
-use clara_inference::{DreadnoughtBackend, DreadnoughtConfig, InferenceScheduler};
+use clara_inference::{InferenceScheduler, LlamaCppBackend, LlamaCppConfig};
 use clara_memory::{
     AccessClass, LexicalHashEmbedder, MemoryClass, MemoryEngine, NewMemory, VerificationStatus,
 };
@@ -30,8 +30,8 @@ use tokio::sync::watch;
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
 async fn main() {
-    let bin = std::env::var("DREADNOUGHT_BIN").expect("set DREADNOUGHT_BIN");
-    let model = std::env::var("CLARA_TEST_MODEL").expect("set CLARA_TEST_MODEL");
+    let model = std::env::var("CLARA_TEST_MODEL")
+        .unwrap_or_else(|_| "Qwen3.8-27B-IQ3_XXS.gguf".to_string());
 
     let tmp = TempDir::new().unwrap();
     let now = Utc::now();
@@ -90,10 +90,9 @@ async fn main() {
         .unwrap();
     }
 
-    let mut dn_cfg =
-        DreadnoughtConfig::isolated(&paths.state_dir, Some(PathBuf::from(model)), 2048).unwrap();
-    dn_cfg.binary_path = PathBuf::from(bin);
-    let backend = Arc::new(DreadnoughtBackend::new(dn_cfg));
+    let lc_cfg =
+        LlamaCppConfig::isolated(&paths.state_dir, Some(PathBuf::from(model)), 2048).unwrap();
+    let backend = Arc::new(LlamaCppBackend::new(lc_cfg));
     backend.start().await.unwrap();
 
     let sched = Arc::new(InferenceScheduler::new(Arc::clone(&backend), 16));

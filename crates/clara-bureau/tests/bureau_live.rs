@@ -10,7 +10,7 @@ use clara_bureau::{
     DreadnoughtBureauExecutor, ToolCapability,
 };
 use clara_core::temporal::{Actor, RecordId};
-use clara_inference::{DreadnoughtBackend, DreadnoughtConfig, InferenceScheduler};
+use clara_inference::{InferenceScheduler, LlamaCppBackend, LlamaCppConfig};
 use clara_memory::{
     AccessClass, LexicalHashEmbedder, MemoryClass, MemoryEngine, NewMemory, VerificationStatus,
 };
@@ -19,10 +19,6 @@ use tokio::sync::watch;
 
 #[tokio::test]
 async fn live_bureau_delegation_verification_and_memory_update() {
-    let Ok(bin) = std::env::var("DREADNOUGHT_BIN") else {
-        eprintln!("skipping live_bureau test: DREADNOUGHT_BIN not set");
-        return;
-    };
     let Ok(model) = std::env::var("CLARA_TEST_MODEL") else {
         eprintln!("skipping live_bureau test: CLARA_TEST_MODEL not set");
         return;
@@ -58,10 +54,8 @@ async fn live_bureau_delegation_verification_and_memory_update() {
     })
     .unwrap();
 
-    let mut dn_cfg =
-        DreadnoughtConfig::isolated(tmp.path(), Some(PathBuf::from(model)), 2048).unwrap();
-    dn_cfg.binary_path = PathBuf::from(bin);
-    let backend = Arc::new(DreadnoughtBackend::new(dn_cfg));
+    let lc_cfg = LlamaCppConfig::isolated(tmp.path(), Some(PathBuf::from(model)), 2048).unwrap();
+    let backend = Arc::new(LlamaCppBackend::new(lc_cfg));
     backend.start().await.unwrap();
 
     let sched = Arc::new(InferenceScheduler::new(Arc::clone(&backend), 8));

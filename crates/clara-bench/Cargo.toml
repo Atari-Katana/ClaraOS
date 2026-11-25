@@ -24,6 +24,8 @@ clara-supervisor = { workspace = true }
 clara-ui = { workspace = true }
 clara-uto = { workspace = true }
 criterion = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }

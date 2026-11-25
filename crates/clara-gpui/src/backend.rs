@@ -1,21 +1,25 @@
 //! Off-UI-thread Dreadnought & Supervisor adapter with bounded channels and batched streaming.
 
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use clara_core::{ClaraConfig, ClaraPaths};
 use clara_inference::{
-    ChatMessage, DreadnoughtBackend, DreadnoughtConfig, GenerateRequest, InferenceError,
-    InferencePriority,
+    ChatMessage, GenerateRequest, InferenceError, InferencePriority, LlamaCppBackend,
+    LlamaCppConfig,
 };
 use clara_supervisor::{LifecycleState, SupervisorStore};
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, watch, Mutex, Notify};
 
 use crate::state::{BackendEvent, HostResources};
+
+const BENCH_PROMPT: &str =
+    "Write exactly 50 words explaining why Rust is useful for systems programming.";
+const BENCH_OUTPUT_TOKENS: usize = 64;
+const BENCH_RUNS: usize = 10;
 
 /// Commands sent from the GPUI UI thread to the background worker.
 #[derive(Debug)]
@@ -99,36 +103,212 @@ impl Drop for BackendBridge {
     }
 }
 
-fn build_backend_from_config(paths: &ClaraPaths, cfg: &ClaraConfig) -> DreadnoughtBackend {
-    if let Ok(url) = std::env::var("DREADNOUGHT_URL") {
+/// Exercise the actual GPUI command, batching, event, and Dreadnought path without opening a window.
+pub fn run_headless_throughput_benchmark(
+    paths: ClaraPaths,
+    config: ClaraConfig,
+) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(async move {
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(128);
+        let worker = tokio::spawn(run_backend_loop(paths, config, cmd_rx, evt_tx));
+        let mut lines = Vec::with_capacity(BENCH_RUNS);
+        for run in 0..BENCH_RUNS {
+            let request_id = u64::try_from(run + 1).unwrap_or(u64::MAX);
+            let started = Instant::now();
+            cmd_tx
+                .send(BackendCommand::SendChat {
+                    request_id,
+                    model: "default".to_string(),
+                    messages: vec![ChatMessage::user(BENCH_PROMPT)],
+                    max_tokens: BENCH_OUTPUT_TOKENS,
+                    temperature: 0.0,
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut first_visible_ms = None;
+            let (completion_tokens, error) = loop {
+                match evt_rx.recv().await {
+                    Some(BackendEvent::StreamDelta {
+                        request_id: event_id,
+                        text_delta,
+                        ..
+                    }) if event_id == request_id => {
+                        if first_visible_ms.is_none() && !text_delta.is_empty() {
+                            first_visible_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                    Some(BackendEvent::StreamCompleted {
+                        request_id: event_id,
+                        tokens_generated,
+                        ..
+                    }) if event_id == request_id => break (tokens_generated, None),
+                    Some(BackendEvent::StreamFailed {
+                        request_id: event_id,
+                        error,
+                        ..
+                    }) if event_id == request_id => break (0, Some(error)),
+                    Some(_) => {}
+                    None => break (0, Some("backend event channel closed".to_string())),
+                }
+            };
+            let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let ttft_ms = first_visible_ms.unwrap_or(total_ms);
+            let decode_ms = (total_ms - ttft_ms).max(0.001);
+            let decode_tps = if completion_tokens > 1 {
+                f64::from(u32::try_from(completion_tokens - 1).unwrap_or(u32::MAX))
+                    / (decode_ms / 1000.0)
+            } else {
+                0.0
+            };
+            let line = serde_json::json!({
+                "path": "claraos_gpui_plus_dreadnought",
+                "run": run,
+                "warmup": run == 0,
+                "ttft_ms": ttft_ms,
+                "total_ms": total_ms,
+                "completion_tokens": completion_tokens,
+                "decode_tps": decode_tps,
+                "error": error,
+                "prompt": BENCH_PROMPT,
+                "output_ceiling": BENCH_OUTPUT_TOKENS,
+                "temperature": 0.0,
+            })
+            .to_string();
+            println!("{line}");
+            lines.push(line);
+        }
+        let _ = cmd_tx.send(BackendCommand::Shutdown).await;
+        let _ = worker.await;
+        if let Ok(path) = std::env::var("CLARA_BENCH_OUTPUT") {
+            std::fs::write(path, format!("{}\n", lines.join("\n")))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })
+}
+
+fn build_backend_from_config(paths: &ClaraPaths, cfg: &ClaraConfig) -> LlamaCppBackend {
+    let max_ctx = cfg.inference.max_context_tokens.max(512);
+    let model_path = cfg.inference.default_model.as_ref().map(PathBuf::from);
+    let draft_path = cfg.inference.draft_model.as_ref().map(PathBuf::from);
+    if let Ok(url) = std::env::var("LLAMA_SERVER_URL")
+        .or_else(|_| std::env::var("MINIVLLM_URL"))
+        .or_else(|_| std::env::var("DREADNOUGHT_URL"))
+    {
         if !url.trim().is_empty() {
-            return DreadnoughtBackend::connect_existing(url, 4096);
+            return LlamaCppBackend::connect_existing(url, max_ctx).with_model_info(
+                model_path,
+                draft_path,
+                cfg.inference.spec_enabled,
+                cfg.inference.spec_depth,
+            );
         }
     }
-    if let Some(ref endpoint) = cfg.inference.dreadnought_endpoint {
+    if let Some(ref endpoint) = cfg.inference.endpoint {
         if !endpoint.trim().is_empty() {
-            return DreadnoughtBackend::connect_existing(endpoint.clone(), 4096);
+            return LlamaCppBackend::connect_existing(endpoint.clone(), max_ctx).with_model_info(
+                model_path,
+                draft_path,
+                cfg.inference.spec_enabled,
+                cfg.inference.spec_depth,
+            );
         }
     }
-    if let Ok(bin) = std::env::var("DREADNOUGHT_BIN") {
-        if !bin.trim().is_empty() {
-            let model_path = cfg.inference.default_model.as_ref().map(PathBuf::from);
-            if let Ok(mut dn_cfg) = DreadnoughtConfig::isolated(&paths.state_dir, model_path, 4096)
-            {
-                dn_cfg.binary_path = PathBuf::from(bin);
-                dn_cfg.draft_model = cfg.inference.draft_model.as_ref().map(PathBuf::from);
-                dn_cfg.spec_enabled = cfg.inference.spec_enabled;
-                dn_cfg.spec_depth = cfg.inference.spec_depth;
-                return DreadnoughtBackend::new(dn_cfg);
-            }
+    if let Ok(mut lc_cfg) = LlamaCppConfig::isolated(&paths.state_dir, model_path.clone(), max_ctx)
+    {
+        lc_cfg.draft_model.clone_from(&draft_path);
+        lc_cfg.spec_enabled = cfg.inference.spec_enabled;
+        lc_cfg.spec_depth = cfg.inference.spec_depth;
+        if lc_cfg.binary_path.exists() {
+            return LlamaCppBackend::new(lc_cfg);
         }
     }
-    DreadnoughtBackend::connect_existing("http://127.0.0.1:8080", 4096)
+    LlamaCppBackend::connect_existing("http://127.0.0.1:8080", max_ctx).with_model_info(
+        model_path,
+        draft_path,
+        cfg.inference.spec_enabled,
+        cfg.inference.spec_depth,
+    )
 }
 
 struct ActiveStreamHandle {
     request_id: u64,
     cancel_tx: watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct DeltaAccumulator {
+    text: String,
+    chunks: usize,
+    pending_chunks: usize,
+    first_ttft_ms: Option<f64>,
+    had_output: bool,
+    done: bool,
+}
+
+fn drop_oldest_turn(messages: &mut Vec<ChatMessage>) -> bool {
+    let first = usize::from(messages.first().is_some_and(|m| m.role == "system"));
+    if first >= messages.len().saturating_sub(1) {
+        return false;
+    }
+    let mut end = first + 1;
+    while end < messages.len() - 1 && messages[end].role != "user" {
+        end += 1;
+    }
+    messages.drain(first..end);
+    true
+}
+
+async fn fit_chat_context(
+    backend: &LlamaCppBackend,
+    mut messages: Vec<ChatMessage>,
+    requested_output: usize,
+    request_id: u64,
+) -> Result<(Vec<ChatMessage>, usize), String> {
+    let mut dropped_turns = 0usize;
+    loop {
+        let count = backend
+            .count_chat_tokens(&messages, Duration::from_secs(5))
+            .await
+            .map_err(|err| format!("Cannot verify chat context with Dreadnought: {err}"))?;
+        let available = count.max_context_tokens.saturating_sub(count.prompt_tokens);
+        if available >= requested_output {
+            tracing::info!(
+                request_id,
+                prompt_tokens = count.prompt_tokens,
+                context_tokens = count.max_context_tokens,
+                reserved_output_tokens = requested_output,
+                dropped_turns,
+                "chat context budgeted"
+            );
+            return Ok((messages, requested_output));
+        }
+        if drop_oldest_turn(&mut messages) {
+            dropped_turns += 1;
+            continue;
+        }
+        if available >= 64 {
+            tracing::info!(
+                request_id,
+                prompt_tokens = count.prompt_tokens,
+                context_tokens = count.max_context_tokens,
+                reserved_output_tokens = available,
+                dropped_turns,
+                "chat context budgeted with reduced reply ceiling"
+            );
+            return Ok((messages, available));
+        }
+        return Err(format!(
+            "Chat prompt uses {} of {} context tokens; shorten the persona or increase the verified engine context to reserve a useful reply.",
+            count.prompt_tokens, count.max_context_tokens
+        ));
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -138,37 +318,70 @@ async fn run_backend_loop(
     mut cmd_rx: mpsc::Receiver<BackendCommand>,
     evt_tx: mpsc::Sender<BackendEvent>,
 ) {
-    let supervisor = SupervisorStore::open(&paths.data_dir.join("supervisor.sqlite3")).ok();
+    let supervisor = SupervisorStore::open(&paths.data_dir.join("supervisor.sqlite3"))
+        .ok()
+        .map(Arc::new);
     let mut backend = Arc::new(build_backend_from_config(&paths, &core_config));
     let active_stream: Arc<Mutex<Option<ActiveStreamHandle>>> = Arc::new(Mutex::new(None));
 
     // Initial probes on startup.
-    emit_health_snapshot(&backend, supervisor.as_ref(), &core_config, &evt_tx).await;
-    let _ = evt_tx.try_send(BackendEvent::ResourcesUpdated(sample_host_resources()));
+    let mut health_probe = Some(spawn_health_probe(
+        Arc::clone(&backend),
+        supervisor.clone(),
+        core_config.clone(),
+        evt_tx.clone(),
+    ));
+    let mut resource_probe = Some(spawn_resource_probe(evt_tx.clone()));
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             BackendCommand::Shutdown => {
+                if let Some(probe) = health_probe.take() {
+                    probe.abort();
+                }
+                if let Some(probe) = resource_probe.take() {
+                    probe.abort();
+                }
                 if let Some(active) = active_stream.lock().await.take() {
                     let _ = active.cancel_tx.send(true);
                 }
                 break;
             }
             BackendCommand::RefreshHealth => {
-                emit_health_snapshot(&backend, supervisor.as_ref(), &core_config, &evt_tx).await;
+                if health_probe
+                    .as_ref()
+                    .is_none_or(tokio::task::JoinHandle::is_finished)
+                {
+                    health_probe = Some(spawn_health_probe(
+                        Arc::clone(&backend),
+                        supervisor.clone(),
+                        core_config.clone(),
+                        evt_tx.clone(),
+                    ));
+                }
             }
             BackendCommand::RefreshResources => {
-                let res = tokio::task::spawn_blocking(sample_host_resources)
-                    .await
-                    .unwrap_or_default();
-                let _ = evt_tx.try_send(BackendEvent::ResourcesUpdated(res));
+                if resource_probe
+                    .as_ref()
+                    .is_none_or(tokio::task::JoinHandle::is_finished)
+                {
+                    resource_probe = Some(spawn_resource_probe(evt_tx.clone()));
+                }
             }
             BackendCommand::Configure {
                 core_config: new_cfg,
             } => {
                 core_config = *new_cfg;
                 backend = Arc::new(build_backend_from_config(&paths, &core_config));
-                emit_health_snapshot(&backend, supervisor.as_ref(), &core_config, &evt_tx).await;
+                if let Some(probe) = health_probe.take() {
+                    probe.abort();
+                }
+                health_probe = Some(spawn_health_probe(
+                    Arc::clone(&backend),
+                    supervisor.clone(),
+                    core_config.clone(),
+                    evt_tx.clone(),
+                ));
             }
             BackendCommand::ToggleEmergencyStop => {
                 if let Some(ref sup) = supervisor {
@@ -240,6 +453,30 @@ async fn run_backend_loop(
                 let active_clone = Arc::clone(&active_stream);
 
                 tokio::spawn(async move {
+                    let (messages, max_tokens) =
+                        if std::env::var("CLARA_STRICT_CONTEXT").is_ok_and(|value| value == "1") {
+                            match fit_chat_context(&backend_clone, messages, max_tokens, request_id)
+                                .await
+                            {
+                                Ok(fitted) => fitted,
+                                Err(error) => {
+                                    let mut guard = active_clone.lock().await;
+                                    if guard.as_ref().is_some_and(|a| a.request_id == request_id) {
+                                        *guard = None;
+                                    }
+                                    let _ = evt_clone
+                                        .send(BackendEvent::StreamFailed {
+                                            request_id,
+                                            error,
+                                            had_partial_output: false,
+                                        })
+                                        .await;
+                                    return;
+                                }
+                            }
+                        } else {
+                            (messages, max_tokens)
+                        };
                     let req = GenerateRequest {
                         model,
                         messages,
@@ -250,80 +487,73 @@ async fn run_backend_loop(
                         timeout: Duration::from_secs(180),
                     };
 
-                    // Bounded delta batcher: flushes every ~20ms or 16 chunks to avoid UI repaint storms.
-                    let (delta_tx, mut delta_rx) = mpsc::channel::<(String, usize, f64)>(256);
+                    // Keep text in one owned accumulator; notifications coalesce when the UI is slow.
+                    let deltas = Arc::new(StdMutex::new(DeltaAccumulator::default()));
+                    let delta_notify = Arc::new(Notify::new());
+                    let batch_deltas = Arc::clone(&deltas);
+                    let batch_notify = Arc::clone(&delta_notify);
                     let evt_batch = evt_clone.clone();
                     let batcher = tokio::spawn(async move {
-                        let mut pending = String::new();
-                        let mut last_tokens = 0usize;
-                        let mut first_ttft: Option<f64> = None;
                         let mut interval = tokio::time::interval(Duration::from_millis(20));
                         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        let mut chunk_counter = 0usize;
-                        let mut had_output = false;
-
                         loop {
                             tokio::select! {
-                                maybe = delta_rx.recv() => {
-                                    if let Some((text, tok_idx, elapsed_ms)) = maybe {
-                                        if first_ttft.is_none() && !text.is_empty() {
-                                            first_ttft = Some(elapsed_ms);
-                                        }
-                                        pending.push_str(&text);
-                                        last_tokens = tok_idx;
-                                        chunk_counter += 1;
-                                        if !text.is_empty() {
-                                            had_output = true;
-                                        }
-                                        if chunk_counter >= 16 && !pending.is_empty() {
-                                            let flushed = std::mem::take(&mut pending);
-                                            chunk_counter = 0;
-                                            let _ = evt_batch.send(BackendEvent::StreamDelta {
-                                                request_id,
-                                                text_delta: flushed,
-                                                tokens_so_far: last_tokens,
-                                                ttft_ms: first_ttft,
-                                            }).await;
-                                        }
-                                    } else {
-                                        if !pending.is_empty() {
-                                            let _ = evt_batch.send(BackendEvent::StreamDelta {
-                                                request_id,
-                                                text_delta: std::mem::take(&mut pending),
-                                                tokens_so_far: last_tokens,
-                                                ttft_ms: first_ttft,
-                                            }).await;
-                                        }
-                                        break;
-                                    }
-                                }
-                                _ = interval.tick() => {
-                                    if !pending.is_empty() {
-                                        let flushed = std::mem::take(&mut pending);
-                                        chunk_counter = 0;
-                                        let _ = evt_batch.send(BackendEvent::StreamDelta {
-                                            request_id,
-                                            text_delta: flushed,
-                                            tokens_so_far: last_tokens,
-                                            ttft_ms: first_ttft,
-                                        }).await;
-                                    }
-                                }
+                                () = batch_notify.notified() => {}
+                                _ = interval.tick() => {}
+                            }
+                            let (text, chunks, first_ttft, had_output, done) = {
+                                let mut pending =
+                                    batch_deltas.lock().expect("delta accumulator poisoned");
+                                pending.pending_chunks = 0;
+                                (
+                                    std::mem::take(&mut pending.text),
+                                    pending.chunks,
+                                    pending.first_ttft_ms,
+                                    pending.had_output,
+                                    pending.done,
+                                )
+                            };
+                            if !text.is_empty() {
+                                let _ = evt_batch
+                                    .send(BackendEvent::StreamDelta {
+                                        request_id,
+                                        text_delta: text,
+                                        tokens_so_far: chunks,
+                                        ttft_ms: first_ttft,
+                                    })
+                                    .await;
+                            }
+                            if done {
+                                break (had_output, chunks, first_ttft);
                             }
                         }
-                        (had_output, last_tokens, first_ttft)
                     });
 
                     let started = Instant::now();
-                    let chunk_seq = AtomicUsize::new(0);
                     let stream_res = backend_clone
                         .generate_stream(&req, cancel_rx, |delta| {
                             let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-                            let seq = chunk_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                            let _ = delta_tx.try_send((delta.text.clone(), seq, elapsed));
+                            let should_notify = {
+                                let mut pending =
+                                    deltas.lock().expect("delta accumulator poisoned");
+                                pending.chunks += 1;
+                                pending.pending_chunks += 1;
+                                if !delta.text.is_empty() {
+                                    pending.had_output = true;
+                                    if pending.first_ttft_ms.is_none() {
+                                        pending.first_ttft_ms = Some(elapsed);
+                                    }
+                                    pending.text.push_str(&delta.text);
+                                }
+                                pending.pending_chunks >= 16
+                            };
+                            if should_notify {
+                                delta_notify.notify_one();
+                            }
                         })
                         .await;
-                    drop(delta_tx);
+                    deltas.lock().expect("delta accumulator poisoned").done = true;
+                    delta_notify.notify_one();
                     let (had_output, last_tokens, first_ttft) =
                         batcher.await.unwrap_or((false, 0, None));
 
@@ -374,8 +604,51 @@ async fn run_backend_loop(
     }
 }
 
+fn spawn_health_probe(
+    backend: Arc<LlamaCppBackend>,
+    supervisor: Option<Arc<SupervisorStore>>,
+    core_config: ClaraConfig,
+    evt_tx: mpsc::Sender<BackendEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if tokio::time::timeout(
+            Duration::from_secs(2),
+            emit_health_snapshot(&backend, supervisor.as_deref(), &core_config, &evt_tx),
+        )
+        .await
+        .is_err()
+        {
+            let _ = evt_tx.try_send(BackendEvent::HealthUpdated {
+                connected: false,
+                model_id: core_config.inference.default_model,
+                speculative_enabled: false,
+                spec_depth: core_config.inference.spec_depth,
+                radix_hit_rate: None,
+                kv_free_pages: None,
+                kv_utilization_ratio: None,
+                emergency_stopped: supervisor
+                    .as_deref()
+                    .and_then(|s| s.is_emergency_stopped().ok())
+                    .unwrap_or(false),
+                lifecycle_state: LifecycleState::Idle,
+                error: Some("llama.cpp health probe timed out after 2 seconds".to_string()),
+            });
+        }
+    })
+}
+
+fn spawn_resource_probe(evt_tx: mpsc::Sender<BackendEvent>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Ok(resources) =
+            tokio::time::timeout(Duration::from_secs(2), sample_host_resources()).await
+        {
+            let _ = evt_tx.try_send(BackendEvent::ResourcesUpdated(resources));
+        }
+    })
+}
+
 async fn emit_health_snapshot(
-    backend: &DreadnoughtBackend,
+    backend: &LlamaCppBackend,
     supervisor: Option<&SupervisorStore>,
     core_config: &ClaraConfig,
     evt_tx: &mpsc::Sender<BackendEvent>,
@@ -429,9 +702,10 @@ async fn emit_health_snapshot(
     }
 }
 
-fn sample_host_resources() -> HostResources {
+async fn sample_host_resources() -> HostResources {
     let (ram_used_mib, ram_available_mib, ram_total_mib) = read_proc_meminfo_mib();
-    let (vram_used_mib, vram_free_mib, vram_total_mib) = query_nvidia_vram_mib();
+    let (vram_used_mib, vram_free_mib, vram_total_mib) =
+        query_nvidia_vram_mib_with(Path::new("nvidia-smi"), Duration::from_secs(2)).await;
     HostResources {
         ram_used_mib,
         ram_available_mib,
@@ -470,14 +744,18 @@ fn read_proc_meminfo_mib() -> (Option<u64>, Option<u64>, Option<u64>) {
     }
 }
 
-fn query_nvidia_vram_mib() -> (Option<u64>, Option<u64>, Option<u64>) {
-    let Ok(output) = Command::new("nvidia-smi")
+async fn query_nvidia_vram_mib_with(
+    executable: &Path,
+    deadline: Duration,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let command = tokio::process::Command::new(executable)
         .args([
             "--query-gpu=memory.used,memory.free,memory.total",
             "--format=csv,noheader,nounits",
         ])
-        .output()
-    else {
+        .kill_on_drop(true)
+        .output();
+    let Ok(Ok(output)) = tokio::time::timeout(deadline, command).await else {
         return (None, None, None);
     };
     if !output.status.success() {
@@ -503,5 +781,281 @@ fn query_nvidia_vram_mib() -> (Option<u64>, Option<u64>, Option<u64>) {
         (None, None, None)
     } else {
         (Some(used_sum), Some(free_sum), Some(total_sum))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn context_pruning_preserves_system_and_latest_user_turn() {
+        let mut messages = vec![
+            ChatMessage::system("persona"),
+            ChatMessage::user("older question"),
+            ChatMessage::assistant("older answer"),
+            ChatMessage::user("latest question"),
+        ];
+        assert!(drop_oldest_turn(&mut messages));
+        assert_eq!(
+            messages,
+            vec![
+                ChatMessage::system("persona"),
+                ChatMessage::user("latest question"),
+            ]
+        );
+        assert!(!drop_oldest_turn(&mut messages));
+    }
+
+    #[tokio::test]
+    async fn context_budget_prunes_old_turns_before_reducing_reply_capacity() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for prompt_tokens in [90usize, 50usize] {
+                // /apply-template
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await;
+                let body = r#"{"prompt":"chat"}"#;
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                socket.write_all(body.as_bytes()).await.unwrap();
+
+                // /tokenize
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await;
+                let tokens = vec![1u32; prompt_tokens];
+                let body = format!("{{\"tokens\":{}}}", serde_json::to_string(&tokens).unwrap());
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                socket.write_all(body.as_bytes()).await.unwrap();
+            }
+        });
+        let backend = LlamaCppBackend::connect_existing(endpoint, 100);
+        let messages = vec![
+            ChatMessage::system("persona"),
+            ChatMessage::user("old"),
+            ChatMessage::assistant("answer"),
+            ChatMessage::user("latest"),
+        ];
+        let (fitted, output) = fit_chat_context(&backend, messages, 30, 1).await.unwrap();
+        assert_eq!(output, 30);
+        assert_eq!(
+            fitted,
+            vec![ChatMessage::system("persona"), ChatMessage::user("latest"),]
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn context_budget_rejects_essential_prompt_with_no_reply_room() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            // /apply-template
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let body = r#"{"prompt":"chat"}"#;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+
+            // /tokenize
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let tokens = vec![1u32; 95];
+            let body = format!("{{\"tokens\":{}}}", serde_json::to_string(&tokens).unwrap());
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+        });
+        let backend = LlamaCppBackend::connect_existing(endpoint, 100);
+        let result = fit_chat_context(
+            &backend,
+            vec![ChatMessage::system("persona"), ChatMessage::user("latest")],
+            30,
+            1,
+        )
+        .await;
+        assert!(result.unwrap_err().contains("shorten the persona"));
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_resource_command_has_a_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let executable = tmp.path().join("slow-nvidia-smi");
+        std::fs::write(&executable, "#!/bin/sh\nsleep 1\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        let result = query_nvidia_vram_mib_with(&executable, Duration::from_millis(50)).await;
+        assert_eq!(result, (None, None, None));
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn stalled_health_does_not_delay_chat_dispatch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let n = socket.read(&mut request).await.unwrap_or(0);
+                    let path = String::from_utf8_lossy(&request[..n]);
+                    if path.contains("GET /health") {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        return;
+                    }
+                    if path.contains("POST /v1/chat/completions") {
+                        let body = b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n";
+                        let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n", body.len());
+                        let _ = socket.write_all(headers.as_bytes()).await;
+                        let _ = socket.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ClaraPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            cache_dir: tmp.path().join("cache"),
+            config_file: tmp.path().join("config/clara.toml"),
+        };
+        paths.ensure_dirs().unwrap();
+        let mut config = ClaraConfig::default();
+        config.inference.endpoint = Some(endpoint);
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (evt_tx, mut evt_rx) = mpsc::channel(8);
+        let worker = tokio::spawn(run_backend_loop(paths, config, cmd_rx, evt_tx));
+
+        cmd_tx
+            .send(BackendCommand::SendChat {
+                request_id: 1,
+                model: "test".to_string(),
+                messages: vec![ChatMessage::user("hello")],
+                max_tokens: 8,
+                temperature: 0.0,
+            })
+            .await
+            .unwrap();
+        let completed = tokio::time::timeout(Duration::from_millis(350), async {
+            loop {
+                if matches!(
+                    evt_rx.recv().await,
+                    Some(BackendEvent::StreamCompleted { request_id: 1, .. })
+                ) {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(
+            completed.is_ok(),
+            "chat was blocked by a stalled health probe"
+        );
+        let _ = cmd_tx.send(BackendCommand::Shutdown).await;
+        worker.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn slow_ui_consumer_receives_every_stream_delta() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let n = socket.read(&mut request).await.unwrap_or(0);
+                    let path = String::from_utf8_lossy(&request[..n]);
+                    if path.contains("GET /health") {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    } else if path.contains("POST /v1/chat/completions") {
+                        let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":null}]}\n\n";
+                        let mut body = frame.repeat(500);
+                        body.push_str("data: [DONE]\n\n");
+                        let headers = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(headers.as_bytes()).await;
+                        let _ = socket.write_all(body.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ClaraPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            cache_dir: tmp.path().join("cache"),
+            config_file: tmp.path().join("config/clara.toml"),
+        };
+        paths.ensure_dirs().unwrap();
+        let mut config = ClaraConfig::default();
+        config.inference.endpoint = Some(endpoint);
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (evt_tx, mut evt_rx) = mpsc::channel(1);
+        let worker = tokio::spawn(run_backend_loop(paths, config, cmd_rx, evt_tx));
+        cmd_tx
+            .send(BackendCommand::SendChat {
+                request_id: 7,
+                model: "test".to_string(),
+                messages: vec![ChatMessage::user("hello")],
+                max_tokens: 600,
+                temperature: 0.0,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let text = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut text = String::new();
+            loop {
+                match evt_rx.recv().await {
+                    Some(BackendEvent::StreamDelta {
+                        request_id: 7,
+                        text_delta,
+                        ..
+                    }) => {
+                        text.push_str(&text_delta);
+                    }
+                    Some(BackendEvent::StreamCompleted { request_id: 7, .. }) => break text,
+                    Some(_) => {}
+                    None => panic!("backend event channel closed"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(text, "x".repeat(500));
+        let _ = cmd_tx.send(BackendCommand::Shutdown).await;
+        worker.abort();
+        server.abort();
     }
 }

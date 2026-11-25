@@ -20,6 +20,13 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// Exact prompt count and configured context capacity reported by Dreadnought.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTokenCount {
+    pub prompt_tokens: usize,
+    pub max_context_tokens: usize,
+}
+
 impl ChatMessage {
     /// Construct a user message.
     #[must_use]

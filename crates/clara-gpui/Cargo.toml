@@ -19,6 +19,7 @@ clara-core = { workspace = true }
 clara-inference = { workspace = true }
 clara-memory = { workspace = true }
 clara-supervisor = { workspace = true }
+clara-ui = { workspace = true }
 gpui = { workspace = true }
 gpui_platform = { workspace = true }
 gpui-component = { workspace = true }

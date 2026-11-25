@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use tokio::sync::{oneshot, watch, Mutex, Notify};
 
-use crate::dreadnought::DreadnoughtBackend;
 use crate::error::{InferenceError, Result};
+use crate::llamacpp::LlamaCppBackend;
 use crate::types::{GenerateRequest, GenerateResponse, InferencePriority};
 
 struct QueuedJob {
@@ -38,9 +38,9 @@ impl Ord for QueuedJob {
     }
 }
 
-/// Shared bounded inference scheduler ensuring agents and Clara share one Dreadnought instance.
+/// Shared bounded inference scheduler ensuring agents and Clara share one `llama.cpp` instance.
 pub struct InferenceScheduler {
-    backend: Arc<DreadnoughtBackend>,
+    backend: Arc<LlamaCppBackend>,
     max_queued: usize,
     queue: Mutex<BinaryHeap<QueuedJob>>,
     seq_gen: AtomicU64,
@@ -52,7 +52,7 @@ pub struct InferenceScheduler {
 impl InferenceScheduler {
     /// Create a new bounded inference scheduler.
     #[must_use]
-    pub fn new(backend: Arc<DreadnoughtBackend>, max_queued: usize) -> Self {
+    pub fn new(backend: Arc<LlamaCppBackend>, max_queued: usize) -> Self {
         Self {
             backend,
             max_queued: max_queued.max(1),
@@ -119,9 +119,9 @@ impl InferenceScheduler {
         )
     }
 
-    /// Access the underlying Dreadnought backend.
+    /// Access the underlying `llama.cpp` backend.
     #[must_use]
-    pub const fn backend(&self) -> &Arc<DreadnoughtBackend> {
+    pub const fn backend(&self) -> &Arc<LlamaCppBackend> {
         &self.backend
     }
 
@@ -148,14 +148,14 @@ impl InferenceScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dreadnought::DreadnoughtConfig;
+    use crate::llamacpp::LlamaCppConfig;
     use tempfile::TempDir;
 
     #[tokio::test]
     async fn queue_enforces_capacity_and_priority_order() {
         let tmp = TempDir::new().unwrap();
-        let cfg = DreadnoughtConfig::isolated(tmp.path(), None, 2048).unwrap();
-        let backend = Arc::new(DreadnoughtBackend::new(cfg));
+        let cfg = LlamaCppConfig::isolated(tmp.path(), None, 2048).unwrap();
+        let backend = Arc::new(LlamaCppBackend::new(cfg));
         let sched = InferenceScheduler::new(backend, 2);
 
         let (_tx, rx) = watch::channel(false);

@@ -1,40 +1,34 @@
-//! Live Dreadnought integration test (runs when `DREADNOUGHT_BIN` and
-//! `CLARA_TEST_MODEL` are set; skipped cleanly otherwise).
+//! Live `llama.cpp` (`llama-server`) integration test (runs when `CLARA_TEST_MODEL`
+//! is set; skipped cleanly otherwise).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clara_inference::{
-    ChatMessage, DreadnoughtBackend, DreadnoughtConfig, GenerateRequest, InferenceError,
-    InferencePriority, InferenceScheduler,
+    ChatMessage, GenerateRequest, InferenceError, InferencePriority, InferenceScheduler,
+    LlamaCppBackend, LlamaCppConfig,
 };
 use tempfile::TempDir;
 use tokio::sync::watch;
 
 #[tokio::test]
-async fn live_dreadnought_load_stream_cancel_long_ctx_and_unload() {
-    let Ok(bin) = std::env::var("DREADNOUGHT_BIN") else {
-        eprintln!("skipping live_dreadnought test: DREADNOUGHT_BIN not set");
-        return;
-    };
+async fn live_llamacpp_load_stream_cancel_long_ctx_and_unload() {
     let Ok(model) = std::env::var("CLARA_TEST_MODEL") else {
-        eprintln!("skipping live_dreadnought test: CLARA_TEST_MODEL not set");
+        eprintln!("skipping live_llamacpp test: CLARA_TEST_MODEL not set");
         return;
     };
 
     let tmp = TempDir::new().unwrap();
-    let mut cfg =
-        DreadnoughtConfig::isolated(tmp.path(), Some(PathBuf::from(&model)), 2048).unwrap();
-    cfg.binary_path = PathBuf::from(bin);
+    let cfg = LlamaCppConfig::isolated(tmp.path(), Some(PathBuf::from(model)), 2048).unwrap();
 
-    let backend = Arc::new(DreadnoughtBackend::new(cfg));
+    let backend = Arc::new(LlamaCppBackend::new(cfg));
     let cold_load_ms = backend.start().await.unwrap();
     assert!(cold_load_ms > 0.0);
 
     let health = backend.health().await.unwrap();
     assert_eq!(health.status, "ok");
-    assert_eq!(health.engine, "dreadnought-1.0");
+    assert_eq!(health.engine, "llama.cpp");
 
     let mem_loaded = backend.memory_telemetry().await;
     assert!(mem_loaded.process_rss_kib.is_some());

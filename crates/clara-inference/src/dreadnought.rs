@@ -17,8 +17,8 @@ use tracing::{info, warn};
 
 use crate::error::{InferenceError, Result};
 use crate::types::{
-    ChatMessage, EngineHealth, EngineTelemetry, GenerateRequest, GenerateResponse, MemoryTelemetry,
-    TokenDelta, TokenUsage,
+    ChatMessage, ChatTokenCount, EngineHealth, EngineTelemetry, GenerateRequest, GenerateResponse,
+    MemoryTelemetry, TokenDelta, TokenUsage,
 };
 
 /// Configuration for launching or connecting to Dreadnought.
@@ -121,6 +121,8 @@ struct OpenAiUsage {
 #[derive(Deserialize)]
 struct OpenAiStreamChunk {
     choices: Vec<OpenAiStreamChoice>,
+    #[serde(default)]
+    completion_tokens: usize,
 }
 
 #[derive(Deserialize)]
@@ -144,6 +146,41 @@ pub struct DreadnoughtBackend {
 }
 
 impl DreadnoughtBackend {
+    /// Ask the running engine to tokenize the exact chat template used for generation.
+    pub async fn count_chat_tokens(
+        &self,
+        messages: &[ChatMessage],
+        timeout: Duration,
+    ) -> Result<ChatTokenCount> {
+        let base = self.base_url.lock().await.clone();
+        let request = self
+            .http
+            .post(format!("{base}/v1/dreadnought/count-chat-tokens"))
+            .json(&serde_json::json!({ "messages": messages }))
+            .send();
+        let response = tokio::time::timeout(timeout, request).await.map_err(|_| {
+            InferenceError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
+        })??;
+        let status = response.status();
+        if !status.is_success() {
+            let message = tokio::time::timeout(timeout, response.text())
+                .await
+                .map_err(|_| {
+                    InferenceError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
+                })?
+                .unwrap_or_default();
+            return Err(InferenceError::Engine {
+                status: status.as_u16(),
+                message,
+            });
+        }
+        tokio::time::timeout(timeout, response.json::<ChatTokenCount>())
+            .await
+            .map_err(|_| {
+                InferenceError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
+            })?
+            .map_err(InferenceError::from)
+    }
     /// Create a backend handle without starting the engine yet.
     #[must_use]
     pub fn new(config: DreadnoughtConfig) -> Self {
@@ -440,30 +477,39 @@ impl DreadnoughtBackend {
         };
 
         let started = Instant::now();
-        let resp = self
+        let timeout_sleep = tokio::time::sleep(req.timeout);
+        tokio::pin!(timeout_sleep);
+        let send_fut = self
             .http
             .post(format!("{base}/v1/chat/completions"))
             .json(&body)
-            .send()
-            .await?;
+            .send();
+        let resp = tokio::select! {
+            _ = cancel_rx.changed() => return Err(InferenceError::Cancelled),
+            () = &mut timeout_sleep => return Err(InferenceError::Timeout(
+                u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
+            )),
+            result = send_fut => result?,
+        };
 
         let status = resp.status();
         if !status.is_success() {
+            let message = tokio::select! {
+                _ = cancel_rx.changed() => return Err(InferenceError::Cancelled),
+                () = &mut timeout_sleep => return Err(InferenceError::Timeout(
+                    u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
+                )),
+                result = resp.text() => result.unwrap_or_default(),
+            };
             return Err(InferenceError::Engine {
                 status: status.as_u16(),
-                message: resp.text().await.unwrap_or_default(),
+                message,
             });
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
-        let mut full_text = String::new();
-        let mut finish_reason = None;
-        let mut ttft_ms: Option<f64> = None;
-        let mut chunk_count = 0usize;
-        let timeout_sleep = tokio::time::sleep(req.timeout);
-        tokio::pin!(timeout_sleep);
-
+        let mut buf = Vec::new();
+        let mut state = StreamState::default();
         loop {
             let next_bytes = tokio::select! {
                 _ = cancel_rx.changed() => {
@@ -485,20 +531,12 @@ impl DreadnoughtBackend {
                 break;
             };
             let bytes = chunk_res?;
-            buf.push_str(&String::from_utf8_lossy(&bytes));
+            buf.extend_from_slice(&bytes);
 
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim().to_string();
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8_lossy(&buf[..pos]).trim().to_string();
                 buf.drain(..=pos);
-                if process_sse_line(
-                    &line,
-                    started,
-                    &mut ttft_ms,
-                    &mut chunk_count,
-                    &mut full_text,
-                    &mut finish_reason,
-                    &mut on_delta,
-                ) {
+                if process_sse_line(&line, started, &mut state, &mut on_delta) {
                     break;
                 }
             }
@@ -506,10 +544,10 @@ impl DreadnoughtBackend {
 
         Ok(build_stream_response(
             started,
-            ttft_ms,
-            chunk_count,
-            full_text,
-            finish_reason,
+            state.ttft_ms,
+            state.completion_tokens,
+            state.full_text,
+            state.finish_reason,
         ))
     }
 }
@@ -517,17 +555,17 @@ impl DreadnoughtBackend {
 fn build_stream_response(
     started: Instant,
     ttft_ms: Option<f64>,
-    chunk_count: usize,
+    completion_tokens: usize,
     content: String,
     finish_reason: Option<String>,
 ) -> GenerateResponse {
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     let ttft = ttft_ms.unwrap_or(total_ms);
     let decode_ms = (total_ms - ttft).max(0.001);
-    let decode_tps = if chunk_count > 1 {
-        f64::from(u32::try_from(chunk_count - 1).unwrap_or(u32::MAX)) / (decode_ms / 1000.0)
+    let decode_tps = if completion_tokens > 1 {
+        f64::from(u32::try_from(completion_tokens - 1).unwrap_or(u32::MAX)) / (decode_ms / 1000.0)
     } else if total_ms > 0.0 {
-        f64::from(u32::try_from(chunk_count).unwrap_or(u32::MAX)) / (total_ms / 1000.0)
+        f64::from(u32::try_from(completion_tokens).unwrap_or(u32::MAX)) / (total_ms / 1000.0)
     } else {
         0.0
     };
@@ -537,8 +575,8 @@ fn build_stream_response(
         finish_reason,
         usage: TokenUsage {
             prompt_tokens: 0,
-            completion_tokens: chunk_count,
-            total_tokens: chunk_count,
+            completion_tokens,
+            total_tokens: completion_tokens,
         },
         ttft_ms: ttft,
         total_ms,
@@ -546,13 +584,19 @@ fn build_stream_response(
     }
 }
 
+#[derive(Default)]
+struct StreamState {
+    ttft_ms: Option<f64>,
+    completion_tokens: usize,
+    content_chunks: usize,
+    full_text: String,
+    finish_reason: Option<String>,
+}
+
 fn process_sse_line<F>(
     line: &str,
     started: Instant,
-    ttft_ms: &mut Option<f64>,
-    chunk_count: &mut usize,
-    full_text: &mut String,
-    finish_reason: &mut Option<String>,
+    state: &mut StreamState,
     on_delta: &mut F,
 ) -> bool
 where
@@ -566,13 +610,19 @@ where
         return true;
     }
     if let Ok(parsed) = serde_json::from_str::<OpenAiStreamChunk>(data) {
+        if parsed.completion_tokens > 0 {
+            state.completion_tokens = parsed.completion_tokens;
+        }
         if let Some(ch) = parsed.choices.into_iter().next() {
             if let Some(txt) = ch.delta.content {
-                if ttft_ms.is_none() && !txt.is_empty() {
-                    *ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                if state.ttft_ms.is_none() && !txt.is_empty() {
+                    state.ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
                 }
-                *chunk_count += 1;
-                full_text.push_str(&txt);
+                state.content_chunks += 1;
+                if parsed.completion_tokens == 0 {
+                    state.completion_tokens = state.content_chunks;
+                }
+                state.full_text.push_str(&txt);
                 let delta = TokenDelta {
                     text: txt,
                     finish_reason: ch.finish_reason.clone(),
@@ -580,7 +630,7 @@ where
                 on_delta(&delta);
             }
             if ch.finish_reason.is_some() {
-                *finish_reason = ch.finish_reason;
+                state.finish_reason = ch.finish_reason;
             }
         }
     }

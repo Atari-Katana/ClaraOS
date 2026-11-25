@@ -10,6 +10,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${ROOT_DIR}/scripts/resolve-model-path.sh"
 DREADNOUGHT_REPO="${DREADNOUGHT_REPO:-/home/davidjackson/dreadnought}"
 CONFIG_DIR="${CLARA_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/clara-os}"
 DATA_DIR="${CLARA_DATA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/clara-os}"
@@ -281,26 +282,6 @@ if [[ -n "$OVERRIDE_SPEC" ]]; then
     CFG_SPEC_ENABLED="false"
     export CLARA_SPEC_ENABLED="$OVERRIDE_SPEC"
 fi
-
-# Resolve relative model names against ./models or $DATA_DIR/models
-resolve_model_path() {
-    local p="$1"
-    if [[ -z "$p" ]]; then
-        return 0
-    fi
-    if [[ "$p" == ~/* ]]; then
-        p="${HOME}/${p#~/}"
-    fi
-    if [[ -f "$p" ]]; then
-        printf "%s" "$p"
-    elif [[ -f "${ROOT_DIR}/models/${p}" ]]; then
-        printf "%s" "${ROOT_DIR}/models/${p}"
-    elif [[ -f "${DATA_DIR}/models/${p}" ]]; then
-        printf "%s" "${DATA_DIR}/models/${p}"
-    else
-        printf "%s" "$p"
-    fi
-}
 
 MAIN_MODEL_PATH="$(resolve_model_path "$CFG_MAIN_MODEL")"
 DRAFT_MODEL_PATH="$(resolve_model_path "$CFG_DRAFT_MODEL")"

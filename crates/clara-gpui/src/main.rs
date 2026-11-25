@@ -22,6 +22,30 @@ fn main() -> ExitCode {
         )
         .init();
 
+    if std::env::args().any(|argument| argument == "--throughput-bench") {
+        let paths = match clara_core::ClaraPaths::resolve() {
+            Ok(paths) => paths,
+            Err(error) => {
+                eprintln!("failed to resolve ClaraOS paths: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let loaded = match load_settings_preserving_malformed(paths) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                eprintln!("failed to load ClaraOS settings: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match backend::run_headless_throughput_benchmark(loaded.paths, loaded.core_config) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("throughput benchmark failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if std::env::args().any(|a| a == "--headless-check") {
         match clara_core::ClaraPaths::resolve().and_then(|p| {
             load_settings_preserving_malformed(p).map_err(clara_core::ClaraError::InvalidConfig)
