@@ -6,10 +6,14 @@ use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use clara_core::temporal::Actor;
 use clara_core::{ClaraConfig, ClaraPaths};
 use clara_inference::{
     ChatMessage, GenerateRequest, InferenceError, InferencePriority, LlamaCppBackend,
     LlamaCppConfig,
+};
+use clara_memory::{
+    AccessClass, LexicalHashEmbedder, MemoryClass, MemoryEngine, NewMemory, VerificationStatus,
 };
 use clara_supervisor::{LifecycleState, SupervisorStore};
 use tokio::sync::{mpsc, watch, Mutex, Notify};
@@ -114,83 +118,142 @@ pub fn run_headless_throughput_benchmark(
         .build()
         .map_err(|error| error.to_string())?;
     runtime.block_on(async move {
-        let (cmd_tx, cmd_rx) = mpsc::channel(16);
-        let (evt_tx, mut evt_rx) = mpsc::channel(128);
-        let worker = tokio::spawn(run_backend_loop(paths, config, cmd_rx, evt_tx));
-        let mut lines = Vec::with_capacity(BENCH_RUNS);
-        for run in 0..BENCH_RUNS {
-            let request_id = u64::try_from(run + 1).unwrap_or(u64::MAX);
-            let started = Instant::now();
-            cmd_tx
-                .send(BackendCommand::SendChat {
-                    request_id,
-                    model: "default".to_string(),
-                    messages: vec![ChatMessage::user(BENCH_PROMPT)],
-                    max_tokens: BENCH_OUTPUT_TOKENS,
-                    temperature: 0.0,
-                })
+        let max_ctx = config.inference.max_context_tokens.max(512);
+        let external_reachable = match std::env::var("LLAMA_SERVER_URL") {
+            Ok(url) if !url.trim().is_empty() => {
+                let probe = LlamaCppBackend::connect_existing(url, max_ctx);
+                tokio::time::timeout(Duration::from_secs(2), probe.health())
+                    .await
+                    .is_ok_and(|res| res.is_ok())
+            }
+            _ => false,
+        };
+
+        let spawned_backend = if external_reachable {
+            None
+        } else {
+            let model_path = config
+                .inference
+                .default_model
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+                .map(PathBuf::from);
+            let mut lc_cfg = LlamaCppConfig::isolated(&paths.state_dir, model_path, max_ctx)
+                .map_err(|error| error.to_string())?;
+            lc_cfg.draft_model = config
+                .inference
+                .draft_model
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+                .map(PathBuf::from);
+            lc_cfg.spec_enabled = config.inference.spec_enabled;
+            lc_cfg.spec_depth = config.inference.spec_depth;
+            let backend = Arc::new(LlamaCppBackend::new(lc_cfg));
+            backend
+                .start()
                 .await
-                .map_err(|error| error.to_string())?;
-            let mut first_visible_ms = None;
-            let (completion_tokens, error) = loop {
-                match evt_rx.recv().await {
-                    Some(BackendEvent::StreamDelta {
-                        request_id: event_id,
-                        text_delta,
-                        ..
-                    }) if event_id == request_id => {
-                        if first_visible_ms.is_none() && !text_delta.is_empty() {
-                            first_visible_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
-                        }
-                    }
-                    Some(BackendEvent::StreamCompleted {
-                        request_id: event_id,
-                        tokens_generated,
-                        ..
-                    }) if event_id == request_id => break (tokens_generated, None),
-                    Some(BackendEvent::StreamFailed {
-                        request_id: event_id,
-                        error,
-                        ..
-                    }) if event_id == request_id => break (0, Some(error)),
-                    Some(_) => {}
-                    None => break (0, Some("backend event channel closed".to_string())),
-                }
-            };
-            let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let ttft_ms = first_visible_ms.unwrap_or(total_ms);
-            let decode_ms = (total_ms - ttft_ms).max(0.001);
-            let decode_tps = if completion_tokens > 1 {
-                f64::from(u32::try_from(completion_tokens - 1).unwrap_or(u32::MAX))
-                    / (decode_ms / 1000.0)
-            } else {
-                0.0
-            };
-            let line = serde_json::json!({
-                "path": "claraos_gpui_plus_dreadnought",
-                "run": run,
-                "warmup": run == 0,
-                "ttft_ms": ttft_ms,
-                "total_ms": total_ms,
-                "completion_tokens": completion_tokens,
-                "decode_tps": decode_tps,
-                "error": error,
-                "prompt": BENCH_PROMPT,
-                "output_ceiling": BENCH_OUTPUT_TOKENS,
-                "temperature": 0.0,
-            })
-            .to_string();
-            println!("{line}");
-            lines.push(line);
+                .map_err(|error| format!("Failed to start isolated llama-server: {error}"))?;
+            Some(backend)
+        };
+
+        let bench_result =
+            run_headless_benchmark_loop(paths, config, spawned_backend.clone()).await;
+
+        if let Some(backend) = spawned_backend {
+            let _ = backend.unload().await;
         }
-        let _ = cmd_tx.send(BackendCommand::Shutdown).await;
-        let _ = worker.await;
-        if let Ok(path) = std::env::var("CLARA_BENCH_OUTPUT") {
-            std::fs::write(path, format!("{}\n", lines.join("\n")))
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(())
+
+        bench_result
     })
+}
+
+async fn run_headless_benchmark_loop(
+    paths: ClaraPaths,
+    config: ClaraConfig,
+    prestarted_backend: Option<Arc<LlamaCppBackend>>,
+) -> Result<(), String> {
+    let (cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (evt_tx, mut evt_rx) = mpsc::channel(128);
+    let worker = tokio::spawn(run_backend_loop_with_backend(
+        paths,
+        config,
+        cmd_rx,
+        evt_tx,
+        prestarted_backend,
+    ));
+    let mut lines = Vec::with_capacity(BENCH_RUNS);
+    for run in 0..BENCH_RUNS {
+        let request_id = u64::try_from(run + 1).unwrap_or(u64::MAX);
+        let started = Instant::now();
+        cmd_tx
+            .send(BackendCommand::SendChat {
+                request_id,
+                model: "default".to_string(),
+                messages: vec![ChatMessage::user(BENCH_PROMPT)],
+                max_tokens: BENCH_OUTPUT_TOKENS,
+                temperature: 0.0,
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut first_visible_ms = None;
+        let (completion_tokens, error) = loop {
+            match evt_rx.recv().await {
+                Some(BackendEvent::StreamDelta {
+                    request_id: event_id,
+                    text_delta,
+                    ..
+                }) if event_id == request_id => {
+                    if first_visible_ms.is_none() && !text_delta.is_empty() {
+                        first_visible_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                Some(BackendEvent::StreamCompleted {
+                    request_id: event_id,
+                    tokens_generated,
+                    ..
+                }) if event_id == request_id => break (tokens_generated, None),
+                Some(BackendEvent::StreamFailed {
+                    request_id: event_id,
+                    error,
+                    ..
+                }) if event_id == request_id => break (0, Some(error)),
+                Some(_) => {}
+                None => break (0, Some("backend event channel closed".to_string())),
+            }
+        };
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let ttft_ms = first_visible_ms.unwrap_or(total_ms);
+        let decode_ms = (total_ms - ttft_ms).max(0.001);
+        let decode_tps = if completion_tokens > 1 {
+            f64::from(u32::try_from(completion_tokens - 1).unwrap_or(u32::MAX))
+                / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let line = serde_json::json!({
+            "path": "claraos_gpui_plus_dreadnought",
+            "run": run,
+            "warmup": run == 0,
+            "ttft_ms": ttft_ms,
+            "total_ms": total_ms,
+            "completion_tokens": completion_tokens,
+            "decode_tps": decode_tps,
+            "error": error,
+            "prompt": BENCH_PROMPT,
+            "output_ceiling": BENCH_OUTPUT_TOKENS,
+            "temperature": 0.0,
+        })
+        .to_string();
+        println!("{line}");
+        lines.push(line);
+    }
+    let _ = cmd_tx.send(BackendCommand::Shutdown).await;
+    let _ = worker.await;
+    if let Ok(path) = std::env::var("CLARA_BENCH_OUTPUT") {
+        std::fs::write(path, format!("{}\n", lines.join("\n")))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn build_backend_from_config(paths: &ClaraPaths, cfg: &ClaraConfig) -> LlamaCppBackend {
@@ -311,17 +374,70 @@ async fn fit_chat_context(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+fn persist_chat_turn(memory: &MemoryEngine, user_text: Option<&str>, assistant_text: &str) {
+    let now = Utc::now();
+    let entries = [
+        user_text
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| (Actor::User, format!("User: {text}"))),
+        (!assistant_text.trim().is_empty())
+            .then(|| (Actor::Clara, format!("Clara: {assistant_text}"))),
+    ];
+    for (actor, content) in entries.into_iter().flatten() {
+        if let Err(err) = memory.write_record(NewMemory {
+            memory_class: MemoryClass::Episodic,
+            content,
+            subject_key: None,
+            actor,
+            source_provenance: "gpui_chat".into(),
+            untrusted_source: false,
+            observed_at: now,
+            valid_from: None,
+            valid_until: None,
+            confidence: 1.0,
+            verification_status: VerificationStatus::Verified,
+            access_class: AccessClass::Internal,
+            project_id: None,
+            event_id: None,
+            idempotency_key: None,
+        }) {
+            tracing::warn!(%err, "failed to persist chat turn to memory");
+        }
+    }
+}
+
 async fn run_backend_loop(
+    paths: ClaraPaths,
+    core_config: ClaraConfig,
+    cmd_rx: mpsc::Receiver<BackendCommand>,
+    evt_tx: mpsc::Sender<BackendEvent>,
+) {
+    run_backend_loop_with_backend(paths, core_config, cmd_rx, evt_tx, None).await;
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_backend_loop_with_backend(
     paths: ClaraPaths,
     mut core_config: ClaraConfig,
     mut cmd_rx: mpsc::Receiver<BackendCommand>,
     evt_tx: mpsc::Sender<BackendEvent>,
+    prestarted_backend: Option<Arc<LlamaCppBackend>>,
 ) {
     let supervisor = SupervisorStore::open(&paths.data_dir.join("supervisor.sqlite3"))
         .ok()
         .map(Arc::new);
-    let mut backend = Arc::new(build_backend_from_config(&paths, &core_config));
+    let memory = match MemoryEngine::open(
+        &paths.data_dir.join("memory.sqlite3"),
+        Arc::new(LexicalHashEmbedder::default()),
+    ) {
+        Ok(engine) => Some(Arc::new(engine)),
+        Err(err) => {
+            tracing::warn!(%err, "failed to open memory store");
+            None
+        }
+    };
+    let mut backend = prestarted_backend
+        .unwrap_or_else(|| Arc::new(build_backend_from_config(&paths, &core_config)));
     let active_stream: Arc<Mutex<Option<ActiveStreamHandle>>> = Arc::new(Mutex::new(None));
 
     // Initial probes on startup.
@@ -451,6 +567,12 @@ async fn run_backend_loop(
                 let backend_clone = Arc::clone(&backend);
                 let evt_clone = evt_tx.clone();
                 let active_clone = Arc::clone(&active_stream);
+                let memory_clone = memory.clone();
+                let user_turn = messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == "user")
+                    .map(|m| m.content.clone());
 
                 tokio::spawn(async move {
                     let (messages, max_tokens) =
@@ -566,6 +688,9 @@ async fn run_backend_loop(
 
                     match stream_res {
                         Ok(resp) => {
+                            if let Some(ref mem) = memory_clone {
+                                persist_chat_turn(mem, user_turn.as_deref(), &resp.content);
+                            }
                             let ttft = if resp.ttft_ms > 0.0 {
                                 Some(resp.ttft_ms)
                             } else {
@@ -1057,5 +1182,102 @@ mod tests {
         let _ = cmd_tx.send(BackendCommand::Shutdown).await;
         worker.abort();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn completed_chat_persists_user_and_assistant_turns_to_memory() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let n = socket.read(&mut request).await.unwrap_or(0);
+                    let path = String::from_utf8_lossy(&request[..n]);
+                    if path.contains("GET /health") {
+                        let body = "{\"status\":\"ok\"}";
+                        let headers = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(headers.as_bytes()).await;
+                        let _ = socket.write_all(body.as_bytes()).await;
+                    } else if path.contains("POST /v1/chat/completions") {
+                        let body = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Remembered reply.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let headers = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(headers.as_bytes()).await;
+                        let _ = socket.write_all(body.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ClaraPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            cache_dir: tmp.path().join("cache"),
+            config_file: tmp.path().join("config/clara.toml"),
+        };
+        paths.ensure_dirs().unwrap();
+        let mut config = ClaraConfig::default();
+        config.inference.endpoint = Some(endpoint);
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (evt_tx, mut evt_rx) = mpsc::channel(8);
+        let worker = tokio::spawn(run_backend_loop(paths.clone(), config, cmd_rx, evt_tx));
+
+        cmd_tx
+            .send(BackendCommand::SendChat {
+                request_id: 9,
+                model: "test".to_string(),
+                messages: vec![ChatMessage::user("Remember my favorite color is cobalt.")],
+                max_tokens: 32,
+                temperature: 0.0,
+            })
+            .await
+            .unwrap();
+
+        let completed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(
+                    evt_rx.recv().await,
+                    Some(BackendEvent::StreamCompleted { request_id: 9, .. })
+                ) {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(completed.is_ok(), "chat did not complete in time");
+
+        let _ = cmd_tx.send(BackendCommand::Shutdown).await;
+        let _ = worker.await;
+        server.abort();
+
+        let mem = MemoryEngine::open(
+            &paths.data_dir.join("memory.sqlite3"),
+            Arc::new(LexicalHashEmbedder::default()),
+        )
+        .unwrap();
+        let hits = mem
+            .search_semantic(
+                "Remember",
+                10,
+                clara_memory::AccessClass::PrivateUser,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        let contents: Vec<&str> = hits.iter().map(|h| h.record.content.as_str()).collect();
+        assert!(contents.contains(&"User: Remember my favorite color is cobalt."));
+        assert!(contents.contains(&"Clara: Remembered reply."));
     }
 }

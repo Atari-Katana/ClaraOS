@@ -241,8 +241,8 @@ ok "State dir:      ${STATE_DIR}"
 
 if [[ ! -f "$CONFIG_FILE" ]]; then
     warn "No config found at ${CONFIG_FILE}; generating default clara.toml..."
-    DEFAULT_MAIN="${ROOT_DIR}/models/Qwen3.8-27B-IQ3_XXS.gguf"
-    DEFAULT_DRAFT="${ROOT_DIR}/models/Qwen3.5-0.8B-Qwen3.8-27B-Draft-Q8_0.gguf"
+    DEFAULT_MAIN="unsloth/Qwen3.5-9B-GGUF"
+    DEFAULT_DRAFT="unsloth/Qwen3.5-2B-GGUF"
     cat > "$CONFIG_FILE" <<EOF
 persona_name = "Clara Pennington"
 

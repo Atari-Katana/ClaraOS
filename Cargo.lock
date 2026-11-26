@@ -1187,8 +1187,14 @@ name = "clara-daemon"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "clara-cognition",
  "clara-core",
+ "clara-inference",
+ "clara-memory",
+ "clara-observatory",
  "clara-supervisor",
+ "clara-uto",
+ "reqwest",
  "serde_json",
  "tempfile",
  "tokio",

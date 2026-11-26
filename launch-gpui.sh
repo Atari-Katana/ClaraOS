@@ -83,9 +83,9 @@ if [[ -z "${LLAMA_SERVER_URL:-}" ]]; then
             mkdir -p "$STATE_DIR"
             echo "• Starting llama-server at http://${LLAMA_BIND_ADDR} (log: ${LLAMA_LOG})..."
             TARGET_MODEL="${CLARA_MODEL:-$(awk -F'=' '/^[[:space:]]*default_model[[:space:]]*=/{v=$2; sub(/^[[:space:]]*"/,"",v); sub(/"[[:space:]]*$/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)}"
-            TARGET_MODEL="$(resolve_model_path "${TARGET_MODEL:-Qwen3.8-27B-IQ3_XXS.gguf}")"
+            TARGET_MODEL="${TARGET_MODEL:-unsloth/Qwen3.5-9B-GGUF}"
             DRAFT_MODEL="$(awk -F'=' '/^[[:space:]]*draft_model[[:space:]]*=/{v=$2; sub(/^[[:space:]]*"/,"",v); sub(/"[[:space:]]*$/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
-            DRAFT_MODEL="$(resolve_model_path "$DRAFT_MODEL")"
+            DRAFT_MODEL="${DRAFT_MODEL:-unsloth/Qwen3.5-2B-GGUF}"
             SPEC_ENABLED="$(awk -F'=' '/^[[:space:]]*spec_enabled[[:space:]]*=/{v=$2; gsub(/[[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
             SPEC_DEPTH="$(awk -F'=' '/^[[:space:]]*spec_depth[[:space:]]*=/{v=$2; gsub(/[[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
             MAX_CTX="$(awk -F'=' '/^[[:space:]]*max_context_tokens[[:space:]]*=/{v=$2; gsub(/[[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
@@ -101,11 +101,29 @@ if [[ -z "${LLAMA_SERVER_URL:-}" ]]; then
             if [[ "$PARALLEL" -gt 1 ]]; then
                 ARGS+=(--kv-unified)
             fi
-            [[ -n "$TARGET_MODEL" ]] && ARGS+=(--model "$TARGET_MODEL")
-            if [[ "$SPEC_ENABLED" == "true" && -n "$DRAFT_MODEL" && -f "$DRAFT_MODEL" ]]; then
-                ARGS+=(--spec-draft-model "$DRAFT_MODEL" --spec-draft-n-max "${SPEC_DEPTH:-2}")
+            if [[ "$TARGET_MODEL" =~ ^https?://huggingface\.co/(.+)$ ]]; then
+                ARGS+=(--hf-repo "${BASH_REMATCH[1]%/}")
+            elif [[ ! -f "$TARGET_MODEL" && ! "$TARGET_MODEL" =~ ^(/|\.) && ! "$TARGET_MODEL" =~ \.gguf$ && "$TARGET_MODEL" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]]; then
+                ARGS+=(--hf-repo "$TARGET_MODEL")
+            else
+                TARGET_MODEL="$(resolve_model_path "$TARGET_MODEL")"
+                [[ -n "$TARGET_MODEL" ]] && ARGS+=(--model "$TARGET_MODEL")
             fi
-            GGML_CUDA_GRAPH_OPT=1 "$LLAMA_SERVER_BIN" "${ARGS[@]}" >"$LLAMA_LOG" 2>&1 &
+            if [[ "$SPEC_ENABLED" == "true" && -n "$DRAFT_MODEL" ]]; then
+                if [[ "$DRAFT_MODEL" =~ ^https?://huggingface\.co/(.+)$ ]]; then
+                    ARGS+=(--hf-repo-draft "${BASH_REMATCH[1]%/}" --spec-draft-n-max "${SPEC_DEPTH:-2}")
+                elif [[ ! -f "$DRAFT_MODEL" && ! "$DRAFT_MODEL" =~ ^(/|\.) && ! "$DRAFT_MODEL" =~ \.gguf$ && "$DRAFT_MODEL" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]]; then
+                    ARGS+=(--hf-repo-draft "$DRAFT_MODEL" --spec-draft-n-max "${SPEC_DEPTH:-2}")
+                else
+                    DRAFT_MODEL="$(resolve_model_path "$DRAFT_MODEL")"
+                    if [[ -f "$DRAFT_MODEL" ]]; then
+                        ARGS+=(--spec-draft-model "$DRAFT_MODEL" --spec-draft-n-max "${SPEC_DEPTH:-2}")
+                    fi
+                fi
+            fi
+            LLAMA_BIN_DIR="$(dirname "$LLAMA_SERVER_BIN")"
+            LD_LIBRARY_PATH="${LLAMA_BIN_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+                GGML_CUDA_GRAPH_OPT=1 "$LLAMA_SERVER_BIN" "${ARGS[@]}" >"$LLAMA_LOG" 2>&1 &
             LLAMA_PID=$!
             MAX_WAIT=180
             BAR_WIDTH=24

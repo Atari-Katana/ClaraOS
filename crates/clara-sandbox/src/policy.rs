@@ -21,6 +21,15 @@ pub struct SandboxPolicy {
     pub max_wall_time: Duration,
     /// Maximum captured stdout/stderr bytes.
     pub max_output_bytes: usize,
+    /// Maximum virtual memory (address space) in bytes, if limited.
+    #[serde(default)]
+    pub max_memory_bytes: Option<u64>,
+    /// Maximum CPU time in seconds, if limited.
+    #[serde(default)]
+    pub max_cpu_seconds: Option<u64>,
+    /// Maximum number of processes/threads (`RLIMIT_NPROC`), if limited.
+    #[serde(default)]
+    pub max_pids: Option<u64>,
 }
 
 impl SandboxPolicy {
@@ -37,6 +46,9 @@ impl SandboxPolicy {
             allow_network: false,
             max_wall_time: Duration::from_secs(10),
             max_output_bytes: 64 * 1024,
+            max_memory_bytes: Some(512 * 1024 * 1024),
+            max_cpu_seconds: Some(30),
+            max_pids: Some(64),
         }
     }
 

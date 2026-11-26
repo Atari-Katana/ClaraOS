@@ -56,7 +56,10 @@ impl SandboxRunner {
             .arg("--new-session")
             .arg("--unshare-pid")
             .arg("--unshare-ipc")
-            .arg("--unshare-uts");
+            .arg("--unshare-uts")
+            .arg("--unshare-cgroup-try")
+            .arg("--cap-drop")
+            .arg("ALL");
 
         if !self.policy.allow_network {
             cmd.arg("--unshare-net");
@@ -86,8 +89,26 @@ impl SandboxRunner {
             .arg("--setenv")
             .arg("HOME")
             .arg("/workspace")
-            .arg("--")
-            .arg(program)
+            .arg("--");
+
+        let has_limits = self.policy.max_memory_bytes.is_some()
+            || self.policy.max_cpu_seconds.is_some()
+            || self.policy.max_pids.is_some();
+        if has_limits && Path::new("/usr/bin/prlimit").exists() {
+            cmd.arg("/usr/bin/prlimit");
+            if let Some(mem) = self.policy.max_memory_bytes {
+                cmd.arg(format!("--as={mem}"));
+            }
+            if let Some(cpu) = self.policy.max_cpu_seconds {
+                cmd.arg(format!("--cpu={cpu}"));
+            }
+            if let Some(pids) = self.policy.max_pids {
+                cmd.arg(format!("--nproc={pids}"));
+            }
+            cmd.arg("--");
+        }
+
+        cmd.arg(program)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -162,5 +183,45 @@ mod tests {
         // Attempting to read host /etc/passwd fails inside bwrap (not mounted!)
         let esc_out = runner.run("cat", &["/etc/passwd"], rx).await.unwrap();
         assert_ne!(esc_out.exit_code, 0);
+    }
+
+    #[tokio::test]
+    async fn sandbox_enforces_resource_limits() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("hello.txt"), "limit-check\n").unwrap();
+
+        let mut policy = SandboxPolicy::strict(ws);
+        assert_eq!(policy.max_memory_bytes, Some(512 * 1024 * 1024));
+        assert_eq!(policy.max_cpu_seconds, Some(30));
+        assert_eq!(policy.max_pids, Some(64));
+
+        if !Path::new("/usr/bin/bwrap").exists() || !Path::new("/usr/bin/prlimit").exists() {
+            return;
+        }
+
+        policy.max_memory_bytes = Some(256 * 1024 * 1024);
+        policy.max_cpu_seconds = Some(15);
+        policy.max_pids = Some(32);
+
+        let runner = SandboxRunner::new(policy.clone());
+        let (_tx, rx) = watch::channel(false);
+
+        let limits_out = runner
+            .run("cat", &["/proc/self/limits"], rx.clone())
+            .await
+            .unwrap();
+        assert_eq!(limits_out.exit_code, 0, "stderr: {}", limits_out.stderr);
+        assert!(limits_out.stdout.contains("268435456"));
+        assert!(limits_out.stdout.contains("15"));
+        assert!(limits_out.stdout.contains("32"));
+
+        // Enforcing an impossibly small address space limit causes child failure.
+        let mut tight_policy = policy;
+        tight_policy.max_memory_bytes = Some(1024);
+        let tight_runner = SandboxRunner::new(tight_policy);
+        let fail_out = tight_runner.run("cat", &["hello.txt"], rx).await.unwrap();
+        assert_ne!(fail_out.exit_code, 0);
     }
 }

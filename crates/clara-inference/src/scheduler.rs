@@ -9,7 +9,7 @@ use tokio::sync::{oneshot, watch, Mutex, Notify};
 
 use crate::error::{InferenceError, Result};
 use crate::llamacpp::LlamaCppBackend;
-use crate::types::{GenerateRequest, GenerateResponse, InferencePriority};
+use crate::types::{GenerateRequest, GenerateResponse, InferenceBackend, InferencePriority};
 
 struct QueuedJob {
     priority: InferencePriority,
@@ -38,9 +38,10 @@ impl Ord for QueuedJob {
     }
 }
 
-/// Shared bounded inference scheduler ensuring agents and Clara share one `llama.cpp` instance.
+/// Shared bounded inference scheduler ensuring agents and Clara share one inference backend.
 pub struct InferenceScheduler {
-    backend: Arc<LlamaCppBackend>,
+    backend: Arc<dyn InferenceBackend>,
+    llamacpp_backend: Option<Arc<LlamaCppBackend>>,
     max_queued: usize,
     queue: Mutex<BinaryHeap<QueuedJob>>,
     seq_gen: AtomicU64,
@@ -50,11 +51,28 @@ pub struct InferenceScheduler {
 }
 
 impl InferenceScheduler {
-    /// Create a new bounded inference scheduler.
+    /// Create a new bounded inference scheduler backed by `LlamaCppBackend`.
     #[must_use]
     pub fn new(backend: Arc<LlamaCppBackend>, max_queued: usize) -> Self {
+        let dyn_backend: Arc<dyn InferenceBackend> = Arc::<LlamaCppBackend>::clone(&backend);
+        Self {
+            backend: dyn_backend,
+            llamacpp_backend: Some(backend),
+            max_queued: max_queued.max(1),
+            queue: Mutex::new(BinaryHeap::new()),
+            seq_gen: AtomicU64::new(0),
+            notify: Notify::new(),
+            total_prompt_tokens: AtomicU64::new(0),
+            total_completion_tokens: AtomicU64::new(0),
+        }
+    }
+
+    /// Create a new bounded inference scheduler from any [`InferenceBackend`] implementation.
+    #[must_use]
+    pub fn from_backend(backend: Arc<dyn InferenceBackend>, max_queued: usize) -> Self {
         Self {
             backend,
+            llamacpp_backend: None,
             max_queued: max_queued.max(1),
             queue: Mutex::new(BinaryHeap::new()),
             seq_gen: AtomicU64::new(0),
@@ -119,9 +137,15 @@ impl InferenceScheduler {
         )
     }
 
-    /// Access the underlying `llama.cpp` backend.
+    /// Access the underlying `llama.cpp` backend, if constructed with [`InferenceScheduler::new`].
     #[must_use]
-    pub const fn backend(&self) -> &Arc<LlamaCppBackend> {
+    pub fn backend(&self) -> Option<&Arc<LlamaCppBackend>> {
+        self.llamacpp_backend.as_ref()
+    }
+
+    /// Access the underlying trait-object inference backend.
+    #[must_use]
+    pub fn dyn_backend(&self) -> &Arc<dyn InferenceBackend> {
         &self.backend
     }
 
@@ -215,5 +239,56 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, InferenceError::QueueFull(2)));
+    }
+
+    struct MockBackend;
+
+    impl InferenceBackend for MockBackend {
+        fn generate<'a>(
+            &'a self,
+            _req: &'a GenerateRequest,
+            _cancel_rx: watch::Receiver<bool>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<GenerateResponse>> + Send + 'a>,
+        > {
+            Box::pin(async {
+                Ok(GenerateResponse {
+                    content: "ok".to_string(),
+                    finish_reason: Some("stop".to_string()),
+                    usage: crate::types::TokenUsage {
+                        prompt_tokens: 3,
+                        completion_tokens: 2,
+                        total_tokens: 5,
+                    },
+                    ttft_ms: 1.0,
+                    total_ms: 2.0,
+                    decode_tps: 100.0,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn from_backend_executes_and_accounts_tokens() {
+        let backend: Arc<dyn InferenceBackend> = Arc::new(MockBackend);
+        let sched = Arc::new(InferenceScheduler::from_backend(backend, 4));
+        assert!(sched.backend().is_none());
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let worker_sched = Arc::clone(&sched);
+        let worker = tokio::spawn(async move {
+            worker_sched.run_worker(shutdown_rx).await;
+        });
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let resp = sched
+            .submit(GenerateRequest::default(), cancel_rx)
+            .await
+            .unwrap();
+        assert_eq!(resp.content, "ok");
+        assert_eq!(sched.token_totals(), (3, 2));
+
+        let _ = shutdown_tx.send(true);
+        let _ = worker.await;
     }
 }

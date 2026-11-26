@@ -138,7 +138,7 @@ async fn main() {
     let bureau_exec = Arc::new(DreadnoughtBureauExecutor::new(
         Arc::clone(&sched),
         "qwen3.5-0.8b",
-        Duration::from_secs(30),
+        Duration::from_secs(120),
     ));
     let bureau = Arc::new(BureauRuntime::new(
         bureau_store,
@@ -239,7 +239,7 @@ async fn main() {
     let chat_resp = Arc::new(DreadnoughtChatResponder::new(
         Arc::clone(&sched),
         "qwen3.5-0.8b",
-        Duration::from_secs(30),
+        Duration::from_secs(120),
     ));
     let conv = ConversationCoordinator::new(Arc::clone(&sup), Arc::clone(&mem), chat_resp);
     conv.set_active_work(proj.id, &proj.title, 1).await;

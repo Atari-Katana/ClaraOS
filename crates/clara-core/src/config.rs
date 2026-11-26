@@ -158,9 +158,9 @@ impl Default for InferenceConfig {
         Self {
             engine: "llama.cpp".to_string(),
             endpoint: None,
-            default_model: Some("Qwen3.8-27B-IQ3_XXS.gguf".to_string()),
+            default_model: Some("unsloth/Qwen3.5-9B-GGUF".to_string()),
             max_context_tokens: default_max_context_tokens(),
-            draft_model: Some("Qwen3.5-0.8B-Qwen3.8-27B-Draft-Q8_0.gguf".to_string()),
+            draft_model: Some("unsloth/Qwen3.5-2B-GGUF".to_string()),
             spec_enabled: true,
             spec_depth: default_spec_depth(),
             max_queued_requests: 16,

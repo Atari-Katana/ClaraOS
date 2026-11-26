@@ -120,7 +120,7 @@ impl PreferencesFormState {
                 cx,
             ),
             model_input: Self::new_input(
-                "Path to target GGUF model (e.g. Qwen3.8-27B-IQ3_XXS.gguf)",
+                "Path or HF repo to target GGUF model (e.g. unsloth/Qwen3.5-9B-GGUF)",
                 core_config
                     .inference
                     .default_model

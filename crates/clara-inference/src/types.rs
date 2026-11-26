@@ -1,8 +1,13 @@
 //! Backend-neutral inference request, response, telemetry, and priority types.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use crate::error::Result;
 
 /// Priority levels for shared inference scheduling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -135,4 +140,14 @@ pub struct MemoryTelemetry {
     pub process_rss_kib: Option<u64>,
     pub gpu_vram_used_mib: Option<u64>,
     pub gpu_vram_total_mib: Option<u64>,
+}
+
+/// Backend-neutral asynchronous inference engine interface.
+pub trait InferenceBackend: Send + Sync {
+    /// Execute a non-streaming completion with cancellation and timeout.
+    fn generate<'a>(
+        &'a self,
+        req: &'a GenerateRequest,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = Result<GenerateResponse>> + Send + 'a>>;
 }

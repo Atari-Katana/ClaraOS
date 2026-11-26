@@ -4,8 +4,10 @@
 //! health/telemetry queries, real SSE token streaming, cancellation, timeouts,
 //! token accounting, and GPU VRAM cleanup on unload/drop.
 
+use std::future::Future;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -18,7 +20,7 @@ use tracing::{info, warn};
 use crate::error::{InferenceError, Result};
 use crate::types::{
     ChatMessage, ChatTokenCount, EngineHealth, EngineTelemetry, GenerateRequest, GenerateResponse,
-    MemoryTelemetry, TokenDelta, TokenUsage,
+    InferenceBackend, MemoryTelemetry, TokenDelta, TokenUsage,
 };
 
 /// Configuration for launching or connecting to Dreadnought.
@@ -670,4 +672,14 @@ async fn query_nvidia_vram() -> (Option<u64>, Option<u64>) {
     let used = parts.next().flatten();
     let total = parts.next().flatten();
     (used, total)
+}
+
+impl InferenceBackend for DreadnoughtBackend {
+    fn generate<'a>(
+        &'a self,
+        req: &'a GenerateRequest,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = Result<GenerateResponse>> + Send + 'a>> {
+        Box::pin(self.generate(req, cancel_rx))
+    }
 }

@@ -4,8 +4,11 @@
 //! exact Jinja chat-template + tokenizer token counting, real SSE token
 //! streaming, cancellation, timeouts, and GPU VRAM cleanup on unload/drop.
 
+use std::ffi::{OsStr, OsString};
+use std::future::Future;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -18,7 +21,7 @@ use tracing::{info, warn};
 use crate::error::{InferenceError, Result};
 use crate::types::{
     ChatMessage, ChatTokenCount, EngineHealth, EngineTelemetry, GenerateRequest, GenerateResponse,
-    MemoryTelemetry, TokenDelta, TokenUsage,
+    InferenceBackend, MemoryTelemetry, TokenDelta, TokenUsage,
 };
 
 /// Configuration for launching or connecting to `llama-server`.
@@ -93,6 +96,29 @@ pub fn resolve_llama_server_bin() -> PathBuf {
         }
     }
     PathBuf::from("llama-server")
+}
+
+fn parse_hf_repo(model: &Path) -> Option<String> {
+    let raw = model.to_string_lossy();
+    let trimmed = raw.trim().trim_end_matches('/');
+    for prefix in ["https://huggingface.co/", "http://huggingface.co/"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    if !model.exists()
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with('.')
+        && !Path::new(trimmed)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        && trimmed.split('/').count() == 2
+    {
+        return Some(trimmed.to_string());
+    }
+    None
 }
 
 fn resolve_model_path(model: &Path) -> PathBuf {
@@ -194,9 +220,24 @@ struct LlamaHealthRaw {
 }
 
 #[derive(Deserialize)]
+struct LlamaSlotNextTokenRaw {
+    #[serde(default)]
+    n_past: Option<usize>,
+}
+
+#[derive(Deserialize)]
 struct LlamaSlotRaw {
     #[serde(default)]
     is_processing: bool,
+    #[serde(default)]
+    n_ctx: Option<usize>,
+    #[serde(default)]
+    n_past: Option<usize>,
+    #[serde(default)]
+    next_token: Option<Vec<LlamaSlotNextTokenRaw>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    id_task: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -287,6 +328,12 @@ impl LlamaCppBackend {
 
         let (host, port) = split_host_port(&cfg.bind_addr);
         let mut cmd = Command::new(&cfg.binary_path);
+        if let Some(ld_path) = build_ld_library_path(
+            &cfg.binary_path,
+            std::env::var_os("LD_LIBRARY_PATH").as_deref(),
+        ) {
+            cmd.env("LD_LIBRARY_PATH", ld_path);
+        }
         cmd.env("GGML_CUDA_GRAPH_OPT", "1")
             .arg("--host")
             .arg(host)
@@ -317,17 +364,28 @@ impl LlamaCppBackend {
         }
 
         if let Some(ref model) = cfg.model {
-            let resolved = resolve_model_path(model);
-            cmd.arg("--model").arg(resolved);
+            if let Some(hf_repo) = parse_hf_repo(model) {
+                cmd.arg("--hf-repo").arg(hf_repo);
+            } else {
+                let resolved = resolve_model_path(model);
+                cmd.arg("--model").arg(resolved);
+            }
         }
         if cfg.spec_enabled {
             if let Some(ref draft) = cfg.draft_model {
-                let resolved_draft = resolve_model_path(draft);
-                if resolved_draft.exists() {
-                    cmd.arg("--spec-draft-model")
-                        .arg(resolved_draft)
+                if let Some(hf_draft) = parse_hf_repo(draft) {
+                    cmd.arg("--hf-repo-draft")
+                        .arg(hf_draft)
                         .arg("--spec-draft-n-max")
                         .arg(cfg.spec_depth.clamp(1, 16).to_string());
+                } else {
+                    let resolved_draft = resolve_model_path(draft);
+                    if resolved_draft.exists() {
+                        cmd.arg("--spec-draft-model")
+                            .arg(resolved_draft)
+                            .arg("--spec-draft-n-max")
+                            .arg(cfg.spec_depth.clamp(1, 16).to_string());
+                    }
                 }
             }
         }
@@ -508,18 +566,7 @@ impl LlamaCppBackend {
             });
         }
         let slots: Vec<LlamaSlotRaw> = resp.json().await.unwrap_or_default();
-        let busy = slots.iter().filter(|s| s.is_processing).count();
-        let total = slots.len().max(1);
-        #[allow(clippy::cast_precision_loss)]
-        let util = busy as f64 / total as f64;
-        Ok(EngineTelemetry {
-            in_flight_requests: busy,
-            kv_free_pages: total.saturating_sub(busy),
-            kv_utilization_ratio: util,
-            radix_cached_pages: 0,
-            radix_hit_rate: 0.0,
-            speculative_mean_tokens_per_step: 1.0,
-        })
+        Ok(telemetry_from_slots(&slots))
     }
 
     /// Read child process RSS (from `/proc/<pid>/status`) and optional GPU VRAM
@@ -869,4 +916,124 @@ async fn query_nvidia_vram() -> (Option<u64>, Option<u64>) {
     let used = parts.next().flatten();
     let total = parts.next().flatten();
     (used, total)
+}
+
+impl InferenceBackend for LlamaCppBackend {
+    fn generate<'a>(
+        &'a self,
+        req: &'a GenerateRequest,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = Result<GenerateResponse>> + Send + 'a>> {
+        Box::pin(self.generate(req, cancel_rx))
+    }
+}
+
+fn build_ld_library_path(binary_path: &Path, existing: Option<&OsStr>) -> Option<OsString> {
+    let bin_dir = binary_path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let mut paths = vec![bin_dir.to_path_buf()];
+    if let Some(existing) = existing {
+        paths.extend(std::env::split_paths(existing).filter(|p| !p.as_os_str().is_empty()));
+    }
+    std::env::join_paths(paths).ok()
+}
+
+fn slot_n_past(slot: &LlamaSlotRaw) -> Option<usize> {
+    slot.n_past.or_else(|| {
+        slot.next_token
+            .as_ref()
+            .and_then(|tokens| tokens.first())
+            .and_then(|t| t.n_past)
+    })
+}
+
+fn telemetry_from_slots(slots: &[LlamaSlotRaw]) -> EngineTelemetry {
+    let busy = slots.iter().filter(|s| s.is_processing).count();
+    let total_ctx: usize = slots.iter().filter_map(|s| s.n_ctx).sum();
+
+    let (kv_free_pages, kv_utilization_ratio, radix_cached_pages) = if total_ctx > 0 {
+        let mut total_used = 0usize;
+        let mut cached = 0usize;
+        for slot in slots {
+            let ctx = slot.n_ctx.unwrap_or(0);
+            let used = slot_n_past(slot).unwrap_or(0).min(ctx);
+            total_used = total_used.saturating_add(used);
+            if !slot.is_processing {
+                cached = cached.saturating_add(used);
+            }
+        }
+        let free = total_ctx.saturating_sub(total_used);
+        #[allow(clippy::cast_precision_loss)]
+        let util = total_used as f64 / total_ctx as f64;
+        (free, util, cached)
+    } else {
+        let total = slots.len().max(1);
+        #[allow(clippy::cast_precision_loss)]
+        let util = busy as f64 / total as f64;
+        (total.saturating_sub(busy), util, 0)
+    };
+
+    EngineTelemetry {
+        in_flight_requests: busy,
+        kv_free_pages,
+        kv_utilization_ratio,
+        radix_cached_pages,
+        radix_hit_rate: 0.0,
+        speculative_mean_tokens_per_step: 1.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ld_library_path_prepends_binary_parent_and_preserves_existing() {
+        let bin = Path::new("/opt/llama/bin/llama-server");
+        assert_eq!(
+            build_ld_library_path(bin, None),
+            Some(OsString::from("/opt/llama/bin"))
+        );
+        assert_eq!(
+            build_ld_library_path(bin, Some(OsStr::new(""))),
+            Some(OsString::from("/opt/llama/bin"))
+        );
+        assert_eq!(
+            build_ld_library_path(bin, Some(OsStr::new("/usr/local/cuda/lib64:/usr/lib"))),
+            Some(OsString::from(
+                "/opt/llama/bin:/usr/local/cuda/lib64:/usr/lib"
+            ))
+        );
+        assert_eq!(
+            build_ld_library_path(Path::new("llama-server"), Some(OsStr::new("/usr/lib"))),
+            None
+        );
+    }
+
+    #[test]
+    fn telemetry_parses_real_slot_ctx_and_cached_pages() {
+        let json = r#"[
+            { "id": 0, "id_task": 7, "n_ctx": 4096, "is_processing": true, "next_token": [{"n_past": 1024}] },
+            { "id": 1, "id_task": -1, "n_ctx": 4096, "is_processing": false, "n_past": 512 }
+        ]"#;
+        let slots: Vec<LlamaSlotRaw> = serde_json::from_str(json).unwrap();
+        let telem = telemetry_from_slots(&slots);
+        assert_eq!(telem.in_flight_requests, 1);
+        assert_eq!(telem.radix_cached_pages, 512);
+        assert_eq!(telem.kv_free_pages, 8192 - 1536);
+        assert!((telem.kv_utilization_ratio - (1536.0 / 8192.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn telemetry_falls_back_to_slot_count_when_n_ctx_absent() {
+        let json = r#"[
+            { "is_processing": true },
+            { "is_processing": false }
+        ]"#;
+        let slots: Vec<LlamaSlotRaw> = serde_json::from_str(json).unwrap();
+        let telem = telemetry_from_slots(&slots);
+        assert_eq!(telem.in_flight_requests, 1);
+        assert_eq!(telem.kv_free_pages, 1);
+        assert_eq!(telem.radix_cached_pages, 0);
+        assert!((telem.kv_utilization_ratio - 0.5).abs() < 1e-9);
+    }
 }
