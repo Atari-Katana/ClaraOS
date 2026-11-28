@@ -3,9 +3,11 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 use clara_core::{ClaraConfig, ClaraPaths};
+use clara_governor::AutonomyControlState;
 use clara_inference::ChatMessage;
 use clara_supervisor::LifecycleState;
 use serde::{Deserialize, Serialize};
@@ -87,6 +89,31 @@ pub struct TranscriptMessage {
     pub tokens_generated: Option<usize>,
 }
 
+/// Compact summary of an autonomous or requested project for the Autonomy tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutonomyProjectSummary {
+    pub id: String,
+    pub title: String,
+    pub goal: String,
+    pub ownership_label: String,
+    pub status: String,
+    pub next_action: String,
+    pub last_verified_result: Option<String>,
+    pub artifact_paths: Vec<String>,
+    pub evidence_summary: Option<String>,
+}
+
+/// Summary of a pending Governor approval (`COST` / `DELETE`) for the Autonomy tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApprovalSummary {
+    pub id: String,
+    pub categories: Vec<String>,
+    pub action_kind: String,
+    pub purpose: String,
+    pub proposed_effects: Vec<String>,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Events sent from the background `DreadnoughtAdapter` to the GPUI UI thread.
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
@@ -129,6 +156,16 @@ pub enum BackendEvent {
         lifecycle_state: LifecycleState,
         error: Option<String>,
     },
+    AutonomySnapshot {
+        control_state: AutonomyControlState,
+        projects: Vec<AutonomyProjectSummary>,
+        pending_approvals: Vec<PendingApprovalSummary>,
+        last_activity_summary: String,
+        runtime_mode: String,
+    },
+    LibraryIngested {
+        summary: String,
+    },
 }
 
 /// Measured host RAM and GPU VRAM telemetry (never fabricated or inferred).
@@ -150,6 +187,9 @@ pub enum SendRejected {
     RequestAlreadyInFlight,
     EmergencyStopped,
 }
+
+/// Maximum number of transcript messages retained in a `ConversationState` session.
+pub const MAX_CONVERSATION_MESSAGES: usize = 500;
 
 /// Session-only conversation state with request-ID isolation and bounded rendering.
 #[derive(Debug)]
@@ -246,7 +286,16 @@ impl ConversationState {
             tokens_generated: Some(0),
         });
 
+        self.trim_oldest_messages();
+
         Ok((req_id, prompt_messages))
+    }
+
+    fn trim_oldest_messages(&mut self) {
+        if self.messages.len() > MAX_CONVERSATION_MESSAGES {
+            let excess = self.messages.len() - MAX_CONVERSATION_MESSAGES;
+            self.messages.drain(..excess);
+        }
     }
 
     /// Apply a backend stream event, strictly ignoring stale events from superseded requests.
@@ -631,6 +680,8 @@ pub fn load_settings_preserving_malformed(paths: ClaraPaths) -> Result<LoadedSet
 
 /// Atomically write UTF-8 contents to `target` using a temp file in the same directory + rename.
 pub fn atomic_write_file(target: &Path, contents: &str) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let parent = target
         .parent()
         .ok_or_else(|| format!("Target path has no parent directory: {}", target.display()))?;
@@ -641,7 +692,8 @@ pub fn atomic_write_file(target: &Path, contents: &str) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("config.toml");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
     {
         let mut file = fs::File::create(&tmp_path)

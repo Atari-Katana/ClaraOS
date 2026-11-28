@@ -158,7 +158,7 @@ else
 fi
 
 if command -v nvidia-smi >/dev/null 2>&1; then
-    GPU_INFO="$(nvidia-smi --query-gpu=name,memory.used,memory.free,memory.total,driver_version --format=csv,noheader,nounits | head -n1 || true)"
+    GPU_INFO="$(timeout 5 nvidia-smi --query-gpu=name,memory.used,memory.free,memory.total,driver_version --format=csv,noheader,nounits | head -n1 || true)"
     if [[ -n "$GPU_INFO" ]]; then
         IFS=',' read -r GPU_NAME VRAM_USED VRAM_FREE VRAM_TOTAL DRV_VER <<< "$GPU_INFO"
         GPU_NAME="$(echo "$GPU_NAME" | xargs)"
@@ -283,16 +283,35 @@ if [[ -n "$OVERRIDE_SPEC" ]]; then
     export CLARA_SPEC_ENABLED="$OVERRIDE_SPEC"
 fi
 
+is_hf_repo_spec() {
+    local spec="$1"
+    [[ -z "$spec" ]] && return 1
+    if [[ "$spec" =~ ^https?://huggingface\.co/.+$ ]]; then
+        return 0
+    fi
+    if [[ ! -f "$spec" && ! "$spec" =~ ^(/|\.) && ! "$spec" =~ \.gguf$ && "$spec" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]]; then
+        return 0
+    fi
+    return 1
+}
+
 MAIN_MODEL_PATH="$(resolve_model_path "$CFG_MAIN_MODEL")"
 DRAFT_MODEL_PATH="$(resolve_model_path "$CFG_DRAFT_MODEL")"
 
-[[ -n "$MAIN_MODEL_PATH" && -f "$MAIN_MODEL_PATH" ]] \
-    || fail "Main GGUF model not found: '${CFG_MAIN_MODEL}' (resolved: '${MAIN_MODEL_PATH}')"
-ok "Main model:     ${MAIN_MODEL_PATH} (${C_MAGENTA}$(human_size "$MAIN_MODEL_PATH")${C_RESET})"
+if [[ -n "$MAIN_MODEL_PATH" && -f "$MAIN_MODEL_PATH" ]]; then
+    ok "Main model:     ${MAIN_MODEL_PATH} (${C_MAGENTA}$(human_size "$MAIN_MODEL_PATH")${C_RESET})"
+elif is_hf_repo_spec "$CFG_MAIN_MODEL"; then
+    ok "Main model:     ${CFG_MAIN_MODEL} (Hugging Face repo)"
+else
+    fail "Main GGUF model not found: '${CFG_MAIN_MODEL}' (resolved: '${MAIN_MODEL_PATH}')"
+fi
 
 if [[ "$CFG_SPEC_ENABLED" == "true" ]]; then
     if [[ -n "$DRAFT_MODEL_PATH" && -f "$DRAFT_MODEL_PATH" ]]; then
         ok "Draft model:    ${DRAFT_MODEL_PATH} (${C_MAGENTA}$(human_size "$DRAFT_MODEL_PATH")${C_RESET})"
+        ok "Speculative:    ${C_GREEN}ENABLED${C_RESET} (spec_depth=${CFG_SPEC_DEPTH})"
+    elif is_hf_repo_spec "$CFG_DRAFT_MODEL"; then
+        ok "Draft model:    ${CFG_DRAFT_MODEL} (Hugging Face repo)"
         ok "Speculative:    ${C_GREEN}ENABLED${C_RESET} (spec_depth=${CFG_SPEC_DEPTH})"
     else
         warn "spec_enabled=true but draft model was not found ('${CFG_DRAFT_MODEL}'). Dreadnought will run target-only."
@@ -301,6 +320,8 @@ else
     info "Speculative:    DISABLED (target-only mode)"
     if [[ -n "$DRAFT_MODEL_PATH" && -f "$DRAFT_MODEL_PATH" ]]; then
         info "Draft on disk:  ${DRAFT_MODEL_PATH} ($(human_size "$DRAFT_MODEL_PATH"))"
+    elif is_hf_repo_spec "$CFG_DRAFT_MODEL"; then
+        info "Draft repo:     ${CFG_DRAFT_MODEL} (Hugging Face repo)"
     fi
 fi
 
@@ -321,17 +342,29 @@ fi
 
 DAEMON_PID=""
 DREADNOUGHT_PID=""
+stop_pid() {
+    local pid="$1"
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 1 50); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+}
 cleanup() {
     if [[ -n "$DAEMON_PID" ]] && kill -0 "$DAEMON_PID" 2>/dev/null; then
         printf "\n%sStopping clara-os daemon (PID %s)...%s\n" "${C_DIM}" "$DAEMON_PID" "${C_RESET}"
-        kill "$DAEMON_PID" 2>/dev/null || true
-        wait "$DAEMON_PID" 2>/dev/null || true
+        stop_pid "$DAEMON_PID"
         rm -f "${PID_DIR}/clara-os.pid"
     fi
     if [[ -n "$DREADNOUGHT_PID" ]] && kill -0 "$DREADNOUGHT_PID" 2>/dev/null; then
         printf "%sStopping dreadnought (PID %s)...%s\n" "${C_DIM}" "$DREADNOUGHT_PID" "${C_RESET}"
-        kill "$DREADNOUGHT_PID" 2>/dev/null || true
-        wait "$DREADNOUGHT_PID" 2>/dev/null || true
+        stop_pid "$DREADNOUGHT_PID"
         rm -f "${PID_DIR}/dreadnought.pid"
     fi
 }
@@ -343,7 +376,7 @@ if [[ "$MODE" == "daemon-only" ]]; then
 fi
 
 if [[ -z "${DREADNOUGHT_URL:-}" ]]; then
-    if command -v curl >/dev/null 2>&1 && curl -sf "http://${DREADNOUGHT_BIND_ADDR}/health" >/dev/null 2>&1; then
+    if command -v curl >/dev/null 2>&1 && curl -sf --connect-timeout 2 --max-time 5 "http://${DREADNOUGHT_BIND_ADDR}/health" >/dev/null 2>&1; then
         ok "Dreadnought already healthy at http://${DREADNOUGHT_BIND_ADDR}"
         export DREADNOUGHT_URL="http://${DREADNOUGHT_BIND_ADDR}"
     else
@@ -357,7 +390,7 @@ if [[ -z "${DREADNOUGHT_URL:-}" ]]; then
             export DREADNOUGHT_DATA_DIR="${STATE_DIR}/dreadnought-state"
             export DREADNOUGHT_MAX_CTX="${DREADNOUGHT_MAX_CTX:-4096}"
             export DREADNOUGHT_TARGET_MODEL="$MAIN_MODEL_PATH"
-            if [[ -n "$DRAFT_MODEL_PATH" && -f "$DRAFT_MODEL_PATH" ]]; then
+            if [[ "$CFG_SPEC_ENABLED" == "true" && -n "$DRAFT_MODEL_PATH" ]] && { [[ -f "$DRAFT_MODEL_PATH" ]] || is_hf_repo_spec "$CFG_DRAFT_MODEL"; }; then
                 export DREADNOUGHT_DRAFT_MODEL="$DRAFT_MODEL_PATH"
                 export DREADNOUGHT_SPEC_ENABLED="$SPEC_FLAG"
                 export DREADNOUGHT_SPEC_DEPTH="$CFG_SPEC_DEPTH"
@@ -373,7 +406,7 @@ if [[ -z "${DREADNOUGHT_URL:-}" ]]; then
             if ! kill -0 "$DREADNOUGHT_PID" 2>/dev/null; then
                 fail "Dreadnought exited during startup. Check ${DREADNOUGHT_LOG}"
             fi
-            if command -v curl >/dev/null 2>&1 && curl -sf "http://${DREADNOUGHT_BIND_ADDR}/health" >/dev/null 2>&1; then
+            if command -v curl >/dev/null 2>&1 && curl -sf --connect-timeout 2 --max-time 5 "http://${DREADNOUGHT_BIND_ADDR}/health" >/dev/null 2>&1; then
                 READY=1
                 break
             fi

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use chrono::{
-    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveTime, TimeZone, Utc, Weekday,
+    DateTime, Datelike, Days, Duration, LocalResult, NaiveDate, NaiveTime, TimeZone, Utc, Weekday,
 };
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
@@ -69,6 +69,8 @@ pub fn expand_occurrences<S: std::hash::BuildHasher>(
     to_utc: DateTime<Utc>,
     exceptions: &HashSet<NaiveDate, S>,
 ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
+    const MAX_OCCURRENCE_ITERATIONS: usize = 100_000;
+
     if to_utc < from_utc {
         return Err(UtoError::Validation("to_utc must be >= from_utc".into()));
     }
@@ -76,13 +78,26 @@ pub fn expand_occurrences<S: std::hash::BuildHasher>(
         .parse()
         .map_err(|_| UtoError::InvalidTimezone(tz_name.to_string()))?;
 
-    let start_date = from_utc.with_timezone(&tz).date_naive() - Duration::days(1);
-    let end_date = to_utc.with_timezone(&tz).date_naive() + Duration::days(1);
+    let start_date = from_utc
+        .with_timezone(&tz)
+        .date_naive()
+        .checked_sub_days(Days::new(1))
+        .unwrap_or(NaiveDate::MIN);
+    let end_date = to_utc
+        .with_timezone(&tz)
+        .date_naive()
+        .checked_add_days(Days::new(1))
+        .unwrap_or(NaiveDate::MAX);
     let dur = Duration::minutes(i64::from(duration_minutes));
 
     let mut out = Vec::new();
     let mut cur = start_date;
-    while cur <= end_date {
+    let mut iterations = 0usize;
+    while cur <= end_date
+        && iterations < MAX_OCCURRENCE_ITERATIONS
+        && out.len() < MAX_OCCURRENCE_ITERATIONS
+    {
+        iterations += 1;
         if pattern.matches_date(cur) && !exceptions.contains(&cur) {
             let naive_dt = cur.and_time(local_time);
             let start_utc = match tz.from_local_datetime(&naive_dt) {
@@ -95,18 +110,26 @@ pub fn expand_occurrences<S: std::hash::BuildHasher>(
                         LocalResult::Single(dt) => dt.with_timezone(&Utc),
                         LocalResult::Ambiguous(earliest, _) => earliest.with_timezone(&Utc),
                         LocalResult::None => {
-                            cur += Duration::days(1);
+                            let Some(next) = cur.checked_add_days(Days::new(1)) else {
+                                break;
+                            };
+                            cur = next;
                             continue;
                         }
                     }
                 }
             };
-            let end_utc = start_utc + dur;
+            let end_utc = start_utc
+                .checked_add_signed(dur)
+                .unwrap_or(DateTime::<Utc>::MAX_UTC);
             if start_utc >= from_utc && start_utc <= to_utc {
                 out.push((start_utc, end_utc));
             }
         }
-        cur += Duration::days(1);
+        let Some(next) = cur.checked_add_days(Days::new(1)) else {
+            break;
+        };
+        cur = next;
     }
     Ok(out)
 }

@@ -80,7 +80,10 @@ impl NotificationDispatcher {
         body: &str,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        let conn = self.conn.lock().expect("notifications conn poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO notifications (id, idempotency_key, title, body, created_at, delivered_at)
              VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
@@ -100,7 +103,10 @@ impl NotificationDispatcher {
         if self.quiet_hours.is_quiet(now) {
             return Ok(None);
         }
-        let mut conn = self.conn.lock().expect("notifications conn poisoned");
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let last_delivered: Option<String> = conn
             .query_row(
                 "SELECT delivered_at FROM notifications WHERE delivered_at IS NOT NULL ORDER BY delivered_at DESC LIMIT 1",

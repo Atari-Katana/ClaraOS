@@ -154,33 +154,31 @@ impl DreadnoughtBackend {
         messages: &[ChatMessage],
         timeout: Duration,
     ) -> Result<ChatTokenCount> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         let base = self.base_url.lock().await.clone();
         let request = self
             .http
             .post(format!("{base}/v1/dreadnought/count-chat-tokens"))
             .json(&serde_json::json!({ "messages": messages }))
             .send();
-        let response = tokio::time::timeout(timeout, request).await.map_err(|_| {
-            InferenceError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
-        })??;
+        let response = tokio::time::timeout_at(deadline, request)
+            .await
+            .map_err(|_| InferenceError::Timeout(timeout_ms))??;
         let status = response.status();
         if !status.is_success() {
-            let message = tokio::time::timeout(timeout, response.text())
+            let message = tokio::time::timeout_at(deadline, response.text())
                 .await
-                .map_err(|_| {
-                    InferenceError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
-                })?
+                .map_err(|_| InferenceError::Timeout(timeout_ms))?
                 .unwrap_or_default();
             return Err(InferenceError::Engine {
                 status: status.as_u16(),
                 message,
             });
         }
-        tokio::time::timeout(timeout, response.json::<ChatTokenCount>())
+        tokio::time::timeout_at(deadline, response.json::<ChatTokenCount>())
             .await
-            .map_err(|_| {
-                InferenceError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
-            })?
+            .map_err(|_| InferenceError::Timeout(timeout_ms))?
             .map_err(InferenceError::from)
     }
     /// Create a backend handle without starting the engine yet.
@@ -190,7 +188,7 @@ impl DreadnoughtBackend {
         Self {
             config: Mutex::new(config),
             child: Mutex::new(None),
-            http: reqwest::Client::new(),
+            http: build_http_client(),
             base_url: Mutex::new(base_url),
             external: false,
         }
@@ -218,7 +216,7 @@ impl DreadnoughtBackend {
         Self {
             config: Mutex::new(cfg),
             child: Mutex::new(None),
-            http: reqwest::Client::new(),
+            http: build_http_client(),
             base_url: Mutex::new(url),
             external: true,
         }
@@ -274,7 +272,10 @@ impl DreadnoughtBackend {
                     u64::try_from(cfg.startup_timeout.as_millis()).unwrap_or(u64::MAX),
                 ));
             }
-            if let Ok(resp) = self.http.get(&health_url).send().await {
+            if let Ok(Ok(resp)) =
+                tokio::time::timeout(Duration::from_secs(2), self.http.get(&health_url).send())
+                    .await
+            {
                 if resp.status().is_success() {
                     let load_ms = started.elapsed().as_secs_f64() * 1000.0;
                     info!(load_ms = format_args!("{load_ms:.1}"), "dreadnought ready");
@@ -282,11 +283,15 @@ impl DreadnoughtBackend {
                 }
             }
             // Check if child exited prematurely
-            if let Some(ref mut ch) = *self.child.lock().await {
-                if let Ok(Some(status)) = ch.try_wait() {
-                    return Err(InferenceError::Process(format!(
-                        "dreadnought exited prematurely with {status}"
-                    )));
+            {
+                let mut guard = self.child.lock().await;
+                if let Some(ref mut ch) = *guard {
+                    if let Ok(Some(status)) = ch.try_wait() {
+                        *guard = None;
+                        return Err(InferenceError::Process(format!(
+                            "dreadnought exited prematurely with {status}"
+                        )));
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -310,15 +315,20 @@ impl DreadnoughtBackend {
             return Err(InferenceError::NotLoaded);
         }
         let base = self.base_url.lock().await.clone();
-        let resp = self.http.get(format!("{base}/health")).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(InferenceError::Engine {
-                status: status.as_u16(),
-                message: resp.text().await.unwrap_or_default(),
-            });
-        }
-        Ok(resp.json::<EngineHealth>().await?)
+        let url = format!("{base}/health");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let resp = self.http.get(&url).send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(InferenceError::Engine {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                });
+            }
+            Ok(resp.json::<EngineHealth>().await?)
+        })
+        .await
+        .map_err(|_| InferenceError::Timeout(5_000))?
     }
 
     /// Query `/v1/dreadnought/telemetry`.
@@ -327,19 +337,20 @@ impl DreadnoughtBackend {
             return Err(InferenceError::NotLoaded);
         }
         let base = self.base_url.lock().await.clone();
-        let resp = self
-            .http
-            .get(format!("{base}/v1/dreadnought/telemetry"))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(InferenceError::Engine {
-                status: status.as_u16(),
-                message: resp.text().await.unwrap_or_default(),
-            });
-        }
-        Ok(resp.json::<EngineTelemetry>().await?)
+        let url = format!("{base}/v1/dreadnought/telemetry");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let resp = self.http.get(&url).send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(InferenceError::Engine {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                });
+            }
+            Ok(resp.json::<EngineTelemetry>().await?)
+        })
+        .await
+        .map_err(|_| InferenceError::Timeout(5_000))?
     }
 
     /// Read Dreadnought child process RSS (from `/proc/<pid>/status`) and optional GPU VRAM
@@ -386,36 +397,46 @@ impl DreadnoughtBackend {
         };
 
         let started = Instant::now();
-        let send_fut = self
-            .http
-            .post(format!("{base}/v1/chat/completions"))
-            .json(&body)
-            .send();
-
-        let resp = tokio::select! {
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
-                    return Err(InferenceError::Cancelled);
-                }
-                return Err(InferenceError::Cancelled);
-            }
-            () = tokio::time::sleep(req.timeout) => {
-                return Err(InferenceError::Timeout(
-                    u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
-                ));
-            }
-            res = send_fut => res?,
-        };
+        let mut cancel_closed = false;
+        let timeout_sleep = tokio::time::sleep(req.timeout);
+        tokio::pin!(timeout_sleep);
+        let resp = crate::llamacpp::await_with_cancel_and_timeout(
+            self.http
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&body)
+                .send(),
+            &mut cancel_rx,
+            &mut cancel_closed,
+            timeout_sleep.as_mut(),
+            req.timeout,
+        )
+        .await??;
 
         let status = resp.status();
         if !status.is_success() {
+            let message = crate::llamacpp::await_with_cancel_and_timeout(
+                resp.text(),
+                &mut cancel_rx,
+                &mut cancel_closed,
+                timeout_sleep.as_mut(),
+                req.timeout,
+            )
+            .await?
+            .unwrap_or_default();
             return Err(InferenceError::Engine {
                 status: status.as_u16(),
-                message: resp.text().await.unwrap_or_default(),
+                message,
             });
         }
 
-        let parsed: OpenAiResponse = resp.json().await?;
+        let parsed: OpenAiResponse = crate::llamacpp::await_with_cancel_and_timeout(
+            resp.json::<OpenAiResponse>(),
+            &mut cancel_rx,
+            &mut cancel_closed,
+            timeout_sleep.as_mut(),
+            req.timeout,
+        )
+        .await??;
         let total_ms = started.elapsed().as_secs_f64() * 1000.0;
         let choice = parsed
             .choices
@@ -479,30 +500,32 @@ impl DreadnoughtBackend {
         };
 
         let started = Instant::now();
+        let mut cancel_closed = false;
         let timeout_sleep = tokio::time::sleep(req.timeout);
         tokio::pin!(timeout_sleep);
-        let send_fut = self
-            .http
-            .post(format!("{base}/v1/chat/completions"))
-            .json(&body)
-            .send();
-        let resp = tokio::select! {
-            _ = cancel_rx.changed() => return Err(InferenceError::Cancelled),
-            () = &mut timeout_sleep => return Err(InferenceError::Timeout(
-                u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
-            )),
-            result = send_fut => result?,
-        };
+        let resp = crate::llamacpp::await_with_cancel_and_timeout(
+            self.http
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&body)
+                .send(),
+            &mut cancel_rx,
+            &mut cancel_closed,
+            timeout_sleep.as_mut(),
+            req.timeout,
+        )
+        .await??;
 
         let status = resp.status();
         if !status.is_success() {
-            let message = tokio::select! {
-                _ = cancel_rx.changed() => return Err(InferenceError::Cancelled),
-                () = &mut timeout_sleep => return Err(InferenceError::Timeout(
-                    u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
-                )),
-                result = resp.text() => result.unwrap_or_default(),
-            };
+            let message = crate::llamacpp::await_with_cancel_and_timeout(
+                resp.text(),
+                &mut cancel_rx,
+                &mut cancel_closed,
+                timeout_sleep.as_mut(),
+                req.timeout,
+            )
+            .await?
+            .unwrap_or_default();
             return Err(InferenceError::Engine {
                 status: status.as_u16(),
                 message,
@@ -512,35 +535,35 @@ impl DreadnoughtBackend {
         let mut stream = resp.bytes_stream();
         let mut buf = Vec::new();
         let mut state = StreamState::default();
-        loop {
-            let next_bytes = tokio::select! {
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        warn!("streaming inference cancelled");
-                        return Err(InferenceError::Cancelled);
-                    }
-                    continue;
+        'stream: loop {
+            let next_bytes = crate::llamacpp::await_with_cancel_and_timeout(
+                stream.next(),
+                &mut cancel_rx,
+                &mut cancel_closed,
+                timeout_sleep.as_mut(),
+                req.timeout,
+            )
+            .await
+            .inspect_err(|e| {
+                if matches!(e, InferenceError::Cancelled) {
+                    warn!("streaming inference cancelled");
                 }
-                () = &mut timeout_sleep => {
-                    return Err(InferenceError::Timeout(
-                        u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
-                    ));
-                }
-                item = stream.next() => item,
-            };
+            })?;
 
             let Some(chunk_res) = next_bytes else {
-                break;
+                if !buf.is_empty() {
+                    let line = String::from_utf8_lossy(&buf).trim().to_string();
+                    let _ = process_sse_line(&line, started, &mut state, &mut on_delta);
+                    check_stream_limit(state.full_text.len(), MAX_STREAM_TEXT_BYTES)?;
+                }
+                break 'stream;
             };
             let bytes = chunk_res?;
             buf.extend_from_slice(&bytes);
+            check_stream_limit(buf.len(), MAX_STREAM_BUF_BYTES)?;
 
-            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                let line = String::from_utf8_lossy(&buf[..pos]).trim().to_string();
-                buf.drain(..=pos);
-                if process_sse_line(&line, started, &mut state, &mut on_delta) {
-                    break;
-                }
+            if drain_sse_lines(&mut buf, started, &mut state, &mut on_delta)? {
+                break 'stream;
             }
         }
 
@@ -621,7 +644,7 @@ where
                     state.ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
                 }
                 state.content_chunks += 1;
-                if parsed.completion_tokens == 0 {
+                if state.completion_tokens < state.content_chunks {
                     state.completion_tokens = state.content_chunks;
                 }
                 state.full_text.push_str(&txt);
@@ -650,15 +673,55 @@ fn read_proc_rss_kib(pid: u32) -> Option<u64> {
     None
 }
 
+const MAX_STREAM_BUF_BYTES: usize = 1024 * 1024;
+const MAX_STREAM_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
+fn check_stream_limit(len: usize, limit: usize) -> Result<()> {
+    if len > limit {
+        return Err(InferenceError::Engine {
+            status: 500,
+            message: "stream buffer limit exceeded".into(),
+        });
+    }
+    Ok(())
+}
+
+fn drain_sse_lines<F>(
+    buf: &mut Vec<u8>,
+    started: Instant,
+    state: &mut StreamState,
+    on_delta: &mut F,
+) -> Result<bool>
+where
+    F: FnMut(&TokenDelta),
+{
+    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+        let line = String::from_utf8_lossy(&buf[..pos]).trim().to_string();
+        buf.drain(..=pos);
+        let done = process_sse_line(&line, started, state, on_delta);
+        check_stream_limit(state.full_text.len(), MAX_STREAM_TEXT_BYTES)?;
+        if done {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 async fn query_nvidia_vram() -> (Option<u64>, Option<u64>) {
-    let out = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=memory.used,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .await;
-    let Ok(out) = out else {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=memory.used,memory.total",
+        "--format=csv,noheader,nounits",
+    ])
+    .kill_on_drop(true);
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
         return (None, None);
     };
     if !out.status.success() {

@@ -65,14 +65,23 @@ fi
 LLAMA_PID=""
 cleanup() {
     if [[ -n "$LLAMA_PID" ]] && kill -0 "$LLAMA_PID" 2>/dev/null; then
-        kill "$LLAMA_PID" 2>/dev/null || true
+        kill -TERM "$LLAMA_PID" 2>/dev/null || true
+        for _ in $(seq 1 50); do
+            if ! kill -0 "$LLAMA_PID" 2>/dev/null; then
+                break
+            fi
+            sleep 0.1
+        done
+        if kill -0 "$LLAMA_PID" 2>/dev/null; then
+            kill -KILL "$LLAMA_PID" 2>/dev/null || true
+        fi
         wait "$LLAMA_PID" 2>/dev/null || true
     fi
 }
 trap cleanup EXIT INT TERM
 
 if [[ -z "${LLAMA_SERVER_URL:-}" ]]; then
-    if command -v curl >/dev/null 2>&1 && curl -sf "http://${LLAMA_BIND_ADDR}/health" >/dev/null 2>&1; then
+    if command -v curl >/dev/null 2>&1 && curl -sf --connect-timeout 2 --max-time 5 "http://${LLAMA_BIND_ADDR}/health" >/dev/null 2>&1; then
         export LLAMA_SERVER_URL="http://${LLAMA_BIND_ADDR}"
         echo "• Connected to existing llama-server at ${LLAMA_SERVER_URL}"
     else
@@ -80,18 +89,27 @@ if [[ -z "${LLAMA_SERVER_URL:-}" ]]; then
             LLAMA_SERVER_BIN="$(command -v llama-server)"
         fi
         if [[ -x "$LLAMA_SERVER_BIN" ]]; then
+            if ! command -v curl >/dev/null 2>&1; then
+                echo "✗ Missing required 'curl' command for llama-server health check." >&2
+                exit 1
+            fi
             mkdir -p "$STATE_DIR"
             echo "• Starting llama-server at http://${LLAMA_BIND_ADDR} (log: ${LLAMA_LOG})..."
-            TARGET_MODEL="${CLARA_MODEL:-$(awk -F'=' '/^[[:space:]]*default_model[[:space:]]*=/{v=$2; sub(/^[[:space:]]*"/,"",v); sub(/"[[:space:]]*$/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)}"
+            TARGET_MODEL="${CLARA_MODEL:-$(awk -F'=' '/^[[:space:]]*default_model[[:space:]]*=/{v=$2; sub(/#.*/,"",v); sub(/^[[:space:]]*"/,"",v); sub(/"[[:space:]]*$/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)}"
             TARGET_MODEL="${TARGET_MODEL:-unsloth/Qwen3.5-9B-GGUF}"
-            DRAFT_MODEL="$(awk -F'=' '/^[[:space:]]*draft_model[[:space:]]*=/{v=$2; sub(/^[[:space:]]*"/,"",v); sub(/"[[:space:]]*$/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
+            DRAFT_MODEL="$(awk -F'=' '/^[[:space:]]*draft_model[[:space:]]*=/{v=$2; sub(/#.*/,"",v); sub(/^[[:space:]]*"/,"",v); sub(/"[[:space:]]*$/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
             DRAFT_MODEL="${DRAFT_MODEL:-unsloth/Qwen3.5-2B-GGUF}"
-            SPEC_ENABLED="$(awk -F'=' '/^[[:space:]]*spec_enabled[[:space:]]*=/{v=$2; gsub(/[[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
-            SPEC_DEPTH="$(awk -F'=' '/^[[:space:]]*spec_depth[[:space:]]*=/{v=$2; gsub(/[[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
-            MAX_CTX="$(awk -F'=' '/^[[:space:]]*max_context_tokens[[:space:]]*=/{v=$2; gsub(/[[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
+            SPEC_ENABLED="$(awk -F'=' '/^[[:space:]]*spec_enabled[[:space:]]*=/{v=$2; sub(/#.*/,"",v); gsub(/[[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
+            SPEC_DEPTH="$(awk -F'=' '/^[[:space:]]*spec_depth[[:space:]]*=/{v=$2; sub(/#.*/,"",v); gsub(/[[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
+            MAX_CTX="$(awk -F'=' '/^[[:space:]]*max_context_tokens[[:space:]]*=/{v=$2; sub(/#.*/,"",v); gsub(/[[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
             MAX_CTX="${MAX_CTX:-4096}"
-            LLAMA_HOST="${LLAMA_BIND_ADDR%:*}"
-            LLAMA_PORT="${LLAMA_BIND_ADDR##*:}"
+            if [[ "$LLAMA_BIND_ADDR" == *:* ]]; then
+                LLAMA_HOST="${LLAMA_BIND_ADDR%:*}"
+                LLAMA_PORT="${LLAMA_BIND_ADDR##*:}"
+            else
+                LLAMA_HOST="$LLAMA_BIND_ADDR"
+                LLAMA_PORT="8080"
+            fi
             PARALLEL="${LLAMA_PARALLEL:-1}"
             if [[ "${CLARA_LLAMA_CONCURRENT:-0}" == "1" ]]; then
                 PARALLEL="${LLAMA_PARALLEL:-4}"
@@ -107,7 +125,13 @@ if [[ -z "${LLAMA_SERVER_URL:-}" ]]; then
                 ARGS+=(--hf-repo "$TARGET_MODEL")
             else
                 TARGET_MODEL="$(resolve_model_path "$TARGET_MODEL")"
-                [[ -n "$TARGET_MODEL" ]] && ARGS+=(--model "$TARGET_MODEL")
+                if [[ -n "$TARGET_MODEL" ]]; then
+                    if [[ ! -f "$TARGET_MODEL" ]]; then
+                        echo "✗ Target model file not found: ${TARGET_MODEL}" >&2
+                        exit 1
+                    fi
+                    ARGS+=(--model "$TARGET_MODEL")
+                fi
             fi
             if [[ "$SPEC_ENABLED" == "true" && -n "$DRAFT_MODEL" ]]; then
                 if [[ "$DRAFT_MODEL" =~ ^https?://huggingface\.co/(.+)$ ]]; then
@@ -134,7 +158,7 @@ if [[ -z "${LLAMA_SERVER_URL:-}" ]]; then
                     echo "✗ llama-server exited during startup. Check ${LLAMA_LOG}" >&2
                     exit 1
                 fi
-                if curl -sf "http://${LLAMA_BIND_ADDR}/health" >/dev/null 2>&1; then
+                if curl -sf --connect-timeout 2 --max-time 5 "http://${LLAMA_BIND_ADDR}/health" >/dev/null 2>&1; then
                     export LLAMA_SERVER_URL="http://${LLAMA_BIND_ADDR}"
                     READY=1
                     filled_str="$(printf '%*s' "$BAR_WIDTH" '' | tr ' ' '#')"
@@ -160,6 +184,11 @@ fi
 
 if [[ "$BACKEND" == "x11" ]]; then
     unset WAYLAND_DISPLAY
+elif [[ "$BACKEND" == "wayland" ]]; then
+    if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+        echo "✗ --wayland requested, but WAYLAND_DISPLAY is not set." >&2
+        exit 1
+    fi
 fi
 
 echo "• Launching clara-gpui (${BACKEND})..."

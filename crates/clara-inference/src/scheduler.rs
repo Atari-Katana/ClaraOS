@@ -86,9 +86,13 @@ impl InferenceScheduler {
     pub async fn submit(
         &self,
         req: GenerateRequest,
-        cancel_rx: watch::Receiver<bool>,
+        mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<GenerateResponse> {
-        let (resp_tx, resp_rx) = oneshot::channel();
+        if *cancel_rx.borrow() {
+            return Err(InferenceError::Cancelled);
+        }
+        let timeout = req.timeout;
+        let (resp_tx, mut resp_rx) = oneshot::channel();
         {
             let mut q = self.queue.lock().await;
             if q.len() >= self.max_queued {
@@ -99,12 +103,40 @@ impl InferenceScheduler {
                 priority: req.priority,
                 seq,
                 req,
-                cancel_rx,
+                cancel_rx: cancel_rx.clone(),
                 resp_tx,
             });
         }
         self.notify.notify_one();
-        resp_rx.await.map_err(|_| InferenceError::Cancelled)?
+
+        let timeout_sleep = tokio::time::sleep(timeout);
+        tokio::pin!(timeout_sleep);
+        let mut cancel_closed = false;
+
+        loop {
+            tokio::select! {
+                res = &mut resp_rx => {
+                    return res.map_err(|_| InferenceError::Cancelled)?;
+                }
+                res = cancel_rx.changed(), if !cancel_closed => {
+                    match res {
+                        Ok(()) => {
+                            if *cancel_rx.borrow() {
+                                return Err(InferenceError::Cancelled);
+                            }
+                        }
+                        Err(_) => {
+                            cancel_closed = true;
+                        }
+                    }
+                }
+                () = &mut timeout_sleep => {
+                    return Err(InferenceError::Timeout(
+                        u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    ));
+                }
+            }
+        }
     }
 
     /// Drain one highest-priority request from the queue and execute it against Dreadnought.
@@ -116,6 +148,11 @@ impl InferenceScheduler {
         let Some(job) = job else {
             return false;
         };
+
+        if job.resp_tx.is_closed() || *job.cancel_rx.borrow() {
+            let _ = job.resp_tx.send(Err(InferenceError::Cancelled));
+            return true;
+        }
 
         let res = self.backend.generate(&job.req, job.cancel_rx).await;
         if let Ok(ref ok) = res {
@@ -156,6 +193,9 @@ impl InferenceScheduler {
                 if *shutdown_rx.borrow() {
                     return;
                 }
+            }
+            if *shutdown_rx.borrow() {
+                return;
             }
             tokio::select! {
                 () = self.notify.notified() => {}

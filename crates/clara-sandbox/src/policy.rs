@@ -78,8 +78,9 @@ impl SandboxPolicy {
         let canon_root = std::fs::canonicalize(&self.workspace_root)
             .map_err(|e| SandboxError::Execution(format!("canonicalize workspace failed: {e}")))?;
         let candidate = canon_root.join(rel);
-        // Check parent if file does not yet exist
-        let check_target = if candidate.exists() {
+        // Check symlink_metadata so broken symlinks are canonicalized (and rejected) rather than
+        // falling through to the non-existent-file parent check.
+        let check_target = if candidate.symlink_metadata().is_ok() {
             std::fs::canonicalize(&candidate)
         } else if let Some(parent) = candidate.parent() {
             std::fs::canonicalize(parent)
@@ -122,5 +123,30 @@ impl SandboxPolicy {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn broken_symlink_escape_is_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let broken_link = ws.join("dangling_escape");
+        std::os::unix::fs::symlink("/etc/nonexistent_clara_target", &broken_link).unwrap();
+
+        let policy = SandboxPolicy::strict(ws);
+        let err = policy
+            .resolve_workspace_path(Path::new("dangling_escape"))
+            .unwrap_err();
+        assert!(
+            matches!(err, SandboxError::PathEscape(_)),
+            "expected PathEscape for broken symlink, got: {err:?}"
+        );
     }
 }

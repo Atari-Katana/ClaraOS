@@ -1,13 +1,15 @@
 //! GPUI desktop prototype window and UI components for Clara OS.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::Duration as ChronoDuration;
 use clara_core::{ClaraConfig, ClaraPaths};
+use clara_governor::AutonomyControlState;
 use clara_supervisor::LifecycleState;
-use clara_ui::{ClaraUiModel, PermissionsSubTab, UiTab};
+use clara_ui::{ClaraUiModel, PermissionsSubTab};
 use gpui::{
     div, img, prelude::FluentBuilder as _, px, svg, AnyElement, App, AppContext, ClipboardItem,
     Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, ObjectFit,
@@ -27,11 +29,58 @@ use gpui_component::{IndexPath, Sizable as _};
 use crate::backend::{BackendBridge, BackendCommand};
 use crate::state::{
     default_portrait_candidate, load_settings_preserving_malformed, save_preferences_atomic,
-    BackendEvent, ConnectionState, ConversationState, HostResources, MessageRole, MessageStatus,
-    ReasoningEffort, SendRejected, TranscriptMessage, UiPreferences, MAX_FONT_SIZE_PX,
-    MIN_FONT_SIZE_PX,
+    AutonomyProjectSummary, BackendEvent, ConnectionState, ConversationState, HostResources,
+    MessageRole, MessageStatus, PendingApprovalSummary, ReasoningEffort, SendRejected,
+    TranscriptMessage, UiPreferences, MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX,
 };
 use crate::theme::{VictorianPalette, GILDED_SERIF_FAMILY, VICTORIAN_TITLE_FAMILY};
+
+fn refresh_ui_model_stores(
+    model: &mut ClaraUiModel,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    model.refresh_stores_only()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopTab {
+    Chat,
+    Autonomy,
+    Todo,
+    Calendar,
+    DailyRoutine,
+    Projects,
+    Memory,
+    Observatory,
+    Permissions,
+}
+
+impl DesktopTab {
+    const ALL: [Self; 9] = [
+        Self::Chat,
+        Self::Autonomy,
+        Self::Todo,
+        Self::Calendar,
+        Self::DailyRoutine,
+        Self::Projects,
+        Self::Memory,
+        Self::Observatory,
+        Self::Permissions,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "Chat",
+            Self::Autonomy => "Autonomy",
+            Self::Todo => "TODO",
+            Self::Calendar => "Calendar",
+            Self::DailyRoutine => "Daily Routine",
+            Self::Projects => "Projects",
+            Self::Memory => "Memory",
+            Self::Observatory => "Observatory",
+            Self::Permissions => "Permissions",
+        }
+    }
+}
 
 struct PreferencesFormState {
     persona_name_input: Entity<InputState>,
@@ -244,7 +293,7 @@ pub struct ClaraGpuiApp {
     ui_prefs_malformed: bool,
     config_diagnostic: Option<String>,
 
-    backend: BackendBridge,
+    backend: Option<BackendBridge>,
     conversation: ConversationState,
     connection: ConnectionState,
     active_model_id: Option<String>,
@@ -268,8 +317,14 @@ pub struct ClaraGpuiApp {
     prefs_form: PreferencesFormState,
 
     ui_model: Option<ClaraUiModel>,
-    active_tab: UiTab,
+    active_tab: DesktopTab,
     permissions_subtab: PermissionsSubTab,
+    autonomy_control_state: AutonomyControlState,
+    autonomy_projects: Vec<AutonomyProjectSummary>,
+    autonomy_pending_approvals: Vec<PendingApprovalSummary>,
+    autonomy_last_activity: String,
+    autonomy_runtime_mode: String,
+    expanded_project_details: HashSet<String>,
     todo_input: Entity<InputState>,
     event_input: Entity<InputState>,
     routine_input: Entity<InputState>,
@@ -292,7 +347,21 @@ impl ClaraGpuiApp {
     /// Construct the root GPUI view, load XDG config safely, and start the off-thread runtime.
     #[allow(clippy::too_many_lines)]
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let paths = ClaraPaths::resolve().expect("failed to resolve ClaraPaths");
+        let mut startup_error: Option<String> = None;
+        let paths = match ClaraPaths::resolve() {
+            Ok(paths) => paths,
+            Err(err) => {
+                startup_error = Some(format!("Failed to resolve ClaraPaths: {err}"));
+                let root = std::env::temp_dir().join("clara-os-fallback");
+                ClaraPaths {
+                    config_dir: root.join("config"),
+                    data_dir: root.join("data"),
+                    state_dir: root.join("state"),
+                    cache_dir: root.join("cache"),
+                    config_file: root.join("config").join("clara.toml"),
+                }
+            }
+        };
         let loaded = load_settings_preserving_malformed(paths.clone()).unwrap_or_else(|err| {
             let fallback = ClaraConfig {
                 paths: Some(paths.clone()),
@@ -308,8 +377,17 @@ impl ClaraGpuiApp {
             }
         });
 
-        let backend = BackendBridge::spawn(loaded.paths.clone(), loaded.core_config.clone())
-            .expect("failed to spawn Dreadnought backend thread");
+        let (backend, connection) =
+            match BackendBridge::spawn(loaded.paths.clone(), loaded.core_config.clone()) {
+                Ok(bridge) => (Some(bridge), ConnectionState::Connecting),
+                Err(err) => {
+                    let msg = format!("Failed to start backend: {err}");
+                    if startup_error.is_none() {
+                        startup_error = Some(msg.clone());
+                    }
+                    (None, ConnectionState::Error(msg))
+                }
+            };
 
         let composer_state = cx.new(|cx| {
             let mut s = TextareaState::new(window, cx).rows(3).placeholder(
@@ -351,8 +429,8 @@ impl ClaraGpuiApp {
                         app.poll_backend_events(cx);
                         // Refresh health & host RAM/VRAM every ~4s when idle.
                         if tick_count % 160 == 0 {
-                            app.backend.send(BackendCommand::RefreshHealth);
-                            app.backend.send(BackendCommand::RefreshResources);
+                            app.send_backend(BackendCommand::RefreshHealth);
+                            app.send_backend(BackendCommand::RefreshResources);
                         }
                     })
                     .is_ok();
@@ -362,7 +440,14 @@ impl ClaraGpuiApp {
             }
         });
 
-        let ui_model = ClaraUiModel::open(&loaded.paths).ok();
+        let (ui_model, ui_model_error) = match ClaraUiModel::open(&loaded.paths) {
+            Ok(model) => (Some(model), None),
+            Err(err) => (None, Some(format!("Failed to open UI model store: {err}"))),
+        };
+        let initial_notice = match (startup_error.clone(), ui_model_error) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (a, b) => a.or(b),
+        };
         let todo_input =
             PreferencesFormState::new_input("New task title...", String::new(), window, cx);
         let event_input = PreferencesFormState::new_input(
@@ -397,10 +482,10 @@ impl ClaraGpuiApp {
             ui_prefs: loaded.ui_prefs,
             core_config_malformed: loaded.core_config_malformed,
             ui_prefs_malformed: loaded.ui_prefs_malformed,
-            config_diagnostic: loaded.diagnostic,
+            config_diagnostic: loaded.diagnostic.or_else(|| startup_error.clone()),
             backend,
             conversation: ConversationState::new(),
-            connection: ConnectionState::Connecting,
+            connection,
             radix_hit_rate: None,
             kv_free_pages: None,
             kv_utilization_ratio: None,
@@ -412,12 +497,18 @@ impl ClaraGpuiApp {
             transcript_scroll: ScrollHandle::new(),
             pinned_to_bottom: true,
             show_preferences: false,
-            status_notice: None,
+            status_notice: initial_notice,
             last_copy_id: None,
             prefs_form,
             ui_model,
-            active_tab: UiTab::Chat,
+            active_tab: DesktopTab::Chat,
             permissions_subtab: PermissionsSubTab::Resources,
+            autonomy_control_state: AutonomyControlState::Paused,
+            autonomy_projects: Vec::new(),
+            autonomy_pending_approvals: Vec::new(),
+            autonomy_last_activity: "Autonomy standing by while ClaraOS is open.".to_string(),
+            autonomy_runtime_mode: "Runs while ClaraOS is open".to_string(),
+            expanded_project_details: HashSet::new(),
             todo_input,
             event_input,
             routine_input,
@@ -454,17 +545,23 @@ impl ClaraGpuiApp {
                     let effort = ReasoningEffort::from_label(label);
                     if this.ui_prefs.reasoning_effort != effort {
                         this.ui_prefs.reasoning_effort = effort;
+                        let mut notice = format!("Reasoning effort: {}", effort.label());
                         if !this.core_config_malformed && !this.ui_prefs_malformed {
-                            let _ = save_preferences_atomic(
+                            if let Err(err) = save_preferences_atomic(
                                 &this.paths,
                                 &this.core_config,
                                 &this.ui_prefs,
                                 false,
                                 false,
                                 false,
-                            );
+                            ) {
+                                notice = format!(
+                                    "Reasoning effort: {} (failed to save preferences: {err})",
+                                    effort.label()
+                                );
+                            }
                         }
-                        this.status_notice = Some(format!("Reasoning effort: {}", effort.label()));
+                        this.status_notice = Some(notice);
                         cx.notify();
                     }
                 }
@@ -473,8 +570,16 @@ impl ClaraGpuiApp {
         (reasoning_select, sub_reasoning)
     }
 
+    fn send_backend(&self, cmd: BackendCommand) -> bool {
+        self.backend.as_ref().is_some_and(|b| b.send(cmd))
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn poll_backend_events(&mut self, cx: &mut Context<Self>) {
-        let events = self.backend.drain_events();
+        let Some(ref backend) = self.backend else {
+            return;
+        };
+        let events = backend.drain_events();
         if events.is_empty() {
             return;
         }
@@ -558,10 +663,35 @@ impl ClaraGpuiApp {
                 }
                 BackendEvent::StreamFailed { error, .. } => {
                     if self.conversation.apply_event(&ev) {
-                        self.connection = ConnectionState::Error(error.clone());
+                        self.connection = if is_connection_failure(error) {
+                            ConnectionState::Error(error.clone())
+                        } else {
+                            ConnectionState::Ready
+                        };
                         self.status_notice = Some(format!("Inference error: {error}"));
                         changed = true;
                     }
+                }
+                BackendEvent::AutonomySnapshot {
+                    control_state,
+                    projects,
+                    pending_approvals,
+                    last_activity_summary,
+                    runtime_mode,
+                } => {
+                    self.autonomy_control_state = *control_state;
+                    self.autonomy_projects.clone_from(projects);
+                    self.autonomy_pending_approvals
+                        .clone_from(pending_approvals);
+                    self.autonomy_last_activity
+                        .clone_from(last_activity_summary);
+                    self.autonomy_runtime_mode.clone_from(runtime_mode);
+                    changed = true;
+                }
+                BackendEvent::LibraryIngested { summary } => {
+                    self.status_notice = Some(summary.clone());
+                    self.autonomy_last_activity.clone_from(summary);
+                    changed = true;
                 }
             }
         }
@@ -587,14 +717,11 @@ impl ClaraGpuiApp {
     fn submit_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Restore any pending draft first if composer was empty? No, user just hit Send.
         let draft = self.composer_state.read(cx).value().to_string();
-        if matches!(
-            self.connection,
-            ConnectionState::Disconnected | ConnectionState::Error(_)
-        ) {
+        if matches!(self.connection, ConnectionState::Disconnected) {
             // Preserve unsent draft on recoverable connection failure!
             self.status_notice =
                 Some("Dreadnought is disconnected; unsent draft preserved.".to_string());
-            self.backend.send(BackendCommand::RefreshHealth);
+            self.send_backend(BackendCommand::RefreshHealth);
             cx.notify();
             return;
         }
@@ -625,7 +752,7 @@ impl ClaraGpuiApp {
                     .or_else(|| self.core_config.inference.default_model.clone())
                     .unwrap_or_else(|| "default".to_string());
 
-                if !self.backend.send(BackendCommand::SendChat {
+                if !self.send_backend(BackendCommand::SendChat {
                     request_id,
                     model,
                     messages,
@@ -658,7 +785,7 @@ impl ClaraGpuiApp {
     fn stop_response(&mut self, cx: &mut Context<Self>) {
         if let Some(request_id) = self.conversation.active_request_id {
             self.connection = ConnectionState::Cancelling;
-            self.backend.send(BackendCommand::CancelChat { request_id });
+            self.send_backend(BackendCommand::CancelChat { request_id });
             cx.notify();
         }
     }
@@ -806,7 +933,7 @@ impl ClaraGpuiApp {
                 self.config_diagnostic = None;
                 self.status_notice =
                     Some("Preferences saved atomically to XDG config.".to_string());
-                self.backend.send(BackendCommand::Configure {
+                self.send_backend(BackendCommand::Configure {
                     core_config: Box::new(next_core),
                 });
             }
@@ -835,7 +962,7 @@ impl ClaraGpuiApp {
                     );
                 });
                 self.status_notice = Some("Reloaded configuration from disk.".to_string());
-                self.backend.send(BackendCommand::Configure {
+                self.send_backend(BackendCommand::Configure {
                     core_config: Box::new(loaded.core_config),
                 });
             }
@@ -957,13 +1084,14 @@ impl ClaraGpuiApp {
                     .label(stop_label)
                     .danger()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.backend.send(BackendCommand::ToggleEmergencyStop);
+                        this.send_backend(BackendCommand::ToggleEmergencyStop);
                         cx.notify();
                     })),
             )
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_message_bubble(
         &self,
         msg: &TranscriptMessage,
@@ -1012,6 +1140,11 @@ impl ClaraGpuiApp {
             "Copy"
         };
 
+        let role_label = if is_user {
+            msg.role.label()
+        } else {
+            &self.core_config.persona_name
+        };
         let header_row = div()
             .flex()
             .items_center()
@@ -1022,7 +1155,7 @@ impl ClaraGpuiApp {
                     .text_xs()
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(p.deep_green)
-                    .child(format!("{}  ·  {meta}", msg.role.label())),
+                    .child(format!("{role_label}  ·  {meta}")),
             )
             .child(
                 Button::new(("copy-msg", copy_id))
@@ -1339,10 +1472,10 @@ impl ClaraGpuiApp {
                     .gap_2()
                     .child(Button::new("refresh-health-btn").label("Refresh").on_click(
                         cx.listener(|this, _, _, cx| {
-                            this.backend.send(BackendCommand::RefreshHealth);
-                            this.backend.send(BackendCommand::RefreshResources);
+                            this.send_backend(BackendCommand::RefreshHealth);
+                            this.send_backend(BackendCommand::RefreshResources);
                             if let Some(ref mut model) = this.ui_model {
-                                if let Err(err) = model.refresh() {
+                                if let Err(err) = refresh_ui_model_stores(model) {
                                     this.status_notice = Some(format!("Refresh failed: {err}"));
                                 } else {
                                     this.status_notice = Some(model.status_banner.clone());
@@ -1388,19 +1521,475 @@ impl ClaraGpuiApp {
             .flex_wrap()
             .items_center()
             .gap_2();
-        for (idx, tab) in UiTab::ALL.into_iter().enumerate() {
+        for (idx, tab) in DesktopTab::ALL.into_iter().enumerate() {
             let active = self.active_tab == tab;
             let btn = Button::new(("nav-tab", idx)).small().label(tab.label());
             let btn = if active { btn.primary() } else { btn.ghost() };
             bar = bar.child(btn.on_click(cx.listener(move |this, _, _, cx| {
                 this.active_tab = tab;
+                if tab == DesktopTab::Autonomy {
+                    this.send_backend(BackendCommand::RefreshAutonomy);
+                }
+                if tab == DesktopTab::Permissions {
+                    this.send_backend(BackendCommand::RefreshResources);
+                }
                 if let Some(ref mut model) = this.ui_model {
-                    let _ = model.refresh();
+                    if let Err(err) = refresh_ui_model_stores(model) {
+                        this.status_notice = Some(format!("Failed to refresh UI stores: {err}"));
+                    }
                 }
                 cx.notify();
             })));
         }
         bar
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_autonomy_tab(&self, p: VictorianPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (status_label, status_color) = match self.autonomy_control_state {
+            AutonomyControlState::Enabled => ("Enabled", p.deep_green),
+            AutonomyControlState::Paused => ("Paused", p.warn_amber),
+            AutonomyControlState::Stopped => ("Stopped", p.error_crimson),
+        };
+        let is_enabled = self.autonomy_control_state == AutonomyControlState::Enabled;
+        let toggle_label = if is_enabled { "Pause" } else { "Resume" };
+        let toggle_target = if is_enabled {
+            AutonomyControlState::Paused
+        } else {
+            AutonomyControlState::Enabled
+        };
+
+        div()
+            .flex_1()
+            .w_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .p_4()
+                    .rounded_md()
+                    .bg(p.parchment)
+                    .border_1()
+                    .border_color(p.muted_green)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_family(VICTORIAN_TITLE_FAMILY)
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .child("Autonomy & Initiative"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .bg(p.cream)
+                                            .border_1()
+                                            .border_color(status_color)
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(status_color)
+                                            .child(status_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted_green)
+                                            .child(self.autonomy_runtime_mode.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("autonomy-toggle-btn")
+                                            .small()
+                                            .primary()
+                                            .label(toggle_label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.send_backend(
+                                                    BackendCommand::SetAutonomyState(toggle_target),
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("autonomy-stop-btn")
+                                            .small()
+                                            .danger()
+                                            .label("Stop")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.send_backend(
+                                                    BackendCommand::SetAutonomyState(
+                                                        AutonomyControlState::Stopped,
+                                                    ),
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("autonomy-refresh-btn")
+                                            .small()
+                                            .ghost()
+                                            .label("Refresh")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.send_backend(BackendCommand::RefreshAutonomy);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.deep_green)
+                            .child(self.autonomy_last_activity.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_family(VICTORIAN_TITLE_FAMILY)
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(format!(
+                                "Pending Approvals ({})",
+                                self.autonomy_pending_approvals.len()
+                            )),
+                    )
+                    .when(self.autonomy_pending_approvals.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(p.parchment)
+                                .border_1()
+                                .border_color(p.muted_green)
+                                .text_xs()
+                                .text_color(p.muted_green)
+                                .child("No pending approvals."),
+                        )
+                    })
+                    .children(self.autonomy_pending_approvals.iter().enumerate().map(
+                        |(idx, req)| {
+                            let approval_id = req.id.clone();
+                            let approval_id_decline = req.id.clone();
+                            let categories_text = if req.categories.is_empty() {
+                                "APPROVAL".to_string()
+                            } else {
+                                req.categories.join(" / ")
+                            };
+                            let effects_text = if req.proposed_effects.is_empty() {
+                                req.action_kind.clone()
+                            } else {
+                                req.proposed_effects.join("; ")
+                            };
+                            div()
+                                .px_3()
+                                .py_3()
+                                .rounded_md()
+                                .bg(p.parchment)
+                                .border_1()
+                                .border_color(p.warn_amber)
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_sm()
+                                                        .bg(p.cream)
+                                                        .border_1()
+                                                        .border_color(p.error_crimson)
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(p.error_crimson)
+                                                        .child(categories_text),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .child(req.purpose.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    Button::new(("approve-btn", idx))
+                                                        .xsmall()
+                                                        .primary()
+                                                        .label("Approve")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.send_backend(
+                                                                    BackendCommand::DecideApproval {
+                                                                        approval_id: approval_id
+                                                                            .clone(),
+                                                                        approve: true,
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("decline-btn", idx))
+                                                        .xsmall()
+                                                        .danger()
+                                                        .label("Decline")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.send_backend(
+                                                                    BackendCommand::DecideApproval {
+                                                                        approval_id:
+                                                                            approval_id_decline
+                                                                                .clone(),
+                                                                        approve: false,
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.deep_green)
+                                        .child(format!("Proposed effects: {effects_text}")),
+                                )
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_family(VICTORIAN_TITLE_FAMILY)
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(format!("Projects ({})", self.autonomy_projects.len())),
+                    )
+                    .when(self.autonomy_projects.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(p.parchment)
+                                .border_1()
+                                .border_color(p.muted_green)
+                                .text_xs()
+                                .text_color(p.muted_green)
+                                .child("No autonomous or requested projects yet."),
+                        )
+                    })
+                    .children(
+                        self.autonomy_projects
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, proj)| {
+                                let proj_id_toggle = proj.id.clone();
+                                let proj_id_stop = proj.id.clone();
+                                let is_expanded = self.expanded_project_details.contains(&proj.id);
+                                let can_stop = proj.status == "Active";
+                                let mut card = div()
+                                    .px_3()
+                                    .py_3()
+                                    .rounded_md()
+                                    .bg(p.parchment)
+                                    .border_1()
+                                    .border_color(p.muted_green)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .child(proj.title.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded_sm()
+                                                            .bg(p.cream)
+                                                            .border_1()
+                                                            .border_color(p.sage)
+                                                            .text_xs()
+                                                            .child(proj.ownership_label.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded_sm()
+                                                            .bg(p.cream)
+                                                            .border_1()
+                                                            .border_color(p.muted_green)
+                                                            .text_xs()
+                                                            .child(proj.status.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        Button::new(("proj-details-btn", idx))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label(if is_expanded {
+                                                                "Hide Details"
+                                                            } else {
+                                                                "Details / Evidence"
+                                                            })
+                                                            .on_click(
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if !this
+                                                                .expanded_project_details
+                                                                .remove(&proj_id_toggle)
+                                                            {
+                                                                this.expanded_project_details
+                                                                    .insert(proj_id_toggle.clone());
+                                                            }
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    )
+                                                    .when(can_stop, |el| {
+                                                        el.child(
+                                                            Button::new(("proj-stop-btn", idx))
+                                                                .xsmall()
+                                                                .danger()
+                                                                .label("Stop Project")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.send_backend(
+                                                                    BackendCommand::StopProject(
+                                                                        proj_id_stop.clone(),
+                                                                    ),
+                                                                );
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.deep_green)
+                                            .child(format!("Next action: {}", proj.next_action)),
+                                    );
+
+                                if let Some(ref res) = proj.last_verified_result {
+                                    card = card.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted_green)
+                                            .child(format!("Last verified result: {res}")),
+                                    );
+                                }
+                                if !proj.artifact_paths.is_empty() {
+                                    card = card.child(
+                                        div().text_xs().text_color(p.muted_green).child(format!(
+                                            "Artifacts: {}",
+                                            proj.artifact_paths.join(", ")
+                                        )),
+                                    );
+                                }
+                                if is_expanded {
+                                    card = card.child(
+                                        div()
+                                            .mt_1()
+                                            .p_2()
+                                            .rounded_sm()
+                                            .bg(p.cream)
+                                            .border_1()
+                                            .border_color(p.muted_green)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .child(format!("Goal: {}", proj.goal)),
+                                            )
+                                            .when_some(proj.evidence_summary.clone(), |el, ev| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.muted_green)
+                                                        .child(ev),
+                                                )
+                                            }),
+                                    );
+                                }
+                                card
+                            }),
+                    ),
+            )
     }
 
     fn render_todo_tab(&self, p: VictorianPalette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1579,11 +2168,14 @@ impl ClaraGpuiApp {
                         .gap_2()
                         .child(div().text_xs().child(summary))
                         .child(
-                            Button::new(("delete-event-btn", day_idx * 100 + idx))
-                                .xsmall()
-                                .danger()
-                                .label("Delete")
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            Button::new(SharedString::from(format!(
+                                "delete-event-btn-{day_idx}-{idx}"
+                            )))
+                            .xsmall()
+                            .danger()
+                            .label("Delete")
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     if let Some(ref mut model) = this.ui_model {
                                         match model.delete_event(ev_id) {
                                             Ok(()) => {
@@ -1597,7 +2189,8 @@ impl ClaraGpuiApp {
                                         }
                                     }
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         ),
                 );
             }
@@ -2053,7 +2646,20 @@ impl ClaraGpuiApp {
                         inf.spec_depth
                     )),
             )
-            .child(self.render_persona_prefs(p))
+            .child(if self.show_preferences {
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(p.parchment)
+                    .border_1()
+                    .border_color(p.muted_green)
+                    .text_sm()
+                    .text_color(p.deep_green)
+                    .child("Persona & System Prompts are currently open in the Preferences drawer.")
+                    .into_any_element()
+            } else {
+                self.render_persona_prefs(p).into_any_element()
+            })
             .child(
                 div()
                     .flex()
@@ -2243,7 +2849,7 @@ impl Render for ClaraGpuiApp {
             });
 
         main_col = match self.active_tab {
-            UiTab::Chat => main_col
+            DesktopTab::Chat => main_col
                 .child(
                     div()
                         .id("transcript-scroller")
@@ -2254,13 +2860,14 @@ impl Render for ClaraGpuiApp {
                         .child(transcript_col),
                 )
                 .child(composer),
-            UiTab::Todo => main_col.child(self.render_todo_tab(p, cx)),
-            UiTab::Calendar => main_col.child(self.render_calendar_tab(p, cx)),
-            UiTab::DailyRoutine => main_col.child(self.render_routines_tab(p, cx)),
-            UiTab::Projects => main_col.child(self.render_projects_tab(p, cx)),
-            UiTab::Memory => main_col.child(self.render_memory_tab(p, cx)),
-            UiTab::Observatory => main_col.child(self.render_observatory_tab(p)),
-            UiTab::Permissions => main_col.child(self.render_permissions_tab(p, cx)),
+            DesktopTab::Autonomy => main_col.child(self.render_autonomy_tab(p, cx)),
+            DesktopTab::Todo => main_col.child(self.render_todo_tab(p, cx)),
+            DesktopTab::Calendar => main_col.child(self.render_calendar_tab(p, cx)),
+            DesktopTab::DailyRoutine => main_col.child(self.render_routines_tab(p, cx)),
+            DesktopTab::Projects => main_col.child(self.render_projects_tab(p, cx)),
+            DesktopTab::Memory => main_col.child(self.render_memory_tab(p, cx)),
+            DesktopTab::Observatory => main_col.child(self.render_observatory_tab(p)),
+            DesktopTab::Permissions => main_col.child(self.render_permissions_tab(p, cx)),
         };
 
         div()
@@ -2287,4 +2894,17 @@ impl Render for ClaraGpuiApp {
                     }),
             )
     }
+}
+
+fn is_connection_failure(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("connect")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("unreachable")
+        || lower.contains("refused")
+        || lower.contains("broken pipe")
+        || lower.contains("reset by peer")
+        || lower.contains("transport")
+        || lower.contains("http")
 }

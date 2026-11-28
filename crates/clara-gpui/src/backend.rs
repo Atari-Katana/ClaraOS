@@ -1,24 +1,38 @@
 //! Off-UI-thread Dreadnought & Supervisor adapter with bounded channels and batched streaming.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use clara_core::temporal::Actor;
+use clara_bureau::{
+    AgentResult, BureauExecutor, BureauRole, BureauRuntime, BureauStore, StoredBureauTask,
+};
+use clara_core::temporal::{Actor, Ownership, Project, RecordId, RecordMeta, RecordStatus};
 use clara_core::{ClaraConfig, ClaraPaths};
+use clara_curiosity::{CuriosityEngine, CuriosityPolicy};
+use clara_governor::{
+    ActionInitiator, ActionOperation, ApprovalCategory, AutonomyControlState, AutonomyGovernor,
+    EffectfulAction, ExecutionEvidence, GovernorDecision, GovernorStore, ProvenanceKind,
+    WorkStatus,
+};
 use clara_inference::{
     ChatMessage, GenerateRequest, InferenceError, InferencePriority, LlamaCppBackend,
     LlamaCppConfig,
 };
 use clara_memory::{
-    AccessClass, LexicalHashEmbedder, MemoryClass, MemoryEngine, NewMemory, VerificationStatus,
+    default_library_dir, AccessClass, LexicalHashEmbedder, LibraryAutoChecker, MemoryClass,
+    MemoryEngine, NewMemory, VerificationStatus,
 };
+use clara_observatory::{BehaviorOrigin, NewObservation, ObservationCategory, ObservatoryStore};
+use clara_projects::{ProjectManager, ProjectTaskNode};
 use clara_supervisor::{LifecycleState, SupervisorStore};
+use clara_uto::TemporalStore;
 use tokio::sync::{mpsc, watch, Mutex, Notify};
 
-use crate::state::{BackendEvent, HostResources};
+use crate::state::{AutonomyProjectSummary, BackendEvent, HostResources, PendingApprovalSummary};
 
 const BENCH_PROMPT: &str =
     "Write exactly 50 words explaining why Rust is useful for systems programming.";
@@ -44,6 +58,13 @@ pub enum BackendCommand {
         request_id: u64,
     },
     ToggleEmergencyStop,
+    SetAutonomyState(AutonomyControlState),
+    DecideApproval {
+        approval_id: String,
+        approve: bool,
+    },
+    StopProject(String),
+    RefreshAutonomy,
     Shutdown,
 }
 
@@ -51,6 +72,7 @@ pub enum BackendCommand {
 pub struct BackendBridge {
     cmd_tx: mpsc::Sender<BackendCommand>,
     evt_rx: Arc<Mutex<mpsc::Receiver<BackendEvent>>>,
+    shutdown_tx: watch::Sender<bool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -59,6 +81,7 @@ impl BackendBridge {
     pub fn spawn(paths: ClaraPaths, core_config: ClaraConfig) -> Result<Self, String> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<BackendCommand>(128);
         let (evt_tx, evt_rx) = mpsc::channel::<BackendEvent>(128);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -69,13 +92,20 @@ impl BackendBridge {
         let worker = std::thread::Builder::new()
             .name("clara-gpui-backend".to_string())
             .spawn(move || {
-                rt.block_on(run_backend_loop(paths, core_config, cmd_rx, evt_tx));
+                rt.block_on(run_backend_loop(
+                    paths,
+                    core_config,
+                    cmd_rx,
+                    evt_tx,
+                    shutdown_rx,
+                ));
             })
             .map_err(|e| format!("Failed to spawn backend thread: {e}"))?;
 
         Ok(Self {
             cmd_tx,
             evt_rx: Arc::new(Mutex::new(evt_rx)),
+            shutdown_tx,
             worker: Some(worker),
         })
     }
@@ -100,9 +130,18 @@ impl BackendBridge {
 
 impl Drop for BackendBridge {
     fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
         let _ = self.cmd_tx.try_send(BackendCommand::Shutdown);
         if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !handle.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                tracing::warn!("backend worker thread did not exit within 2s on drop; detaching");
+            }
         }
     }
 }
@@ -174,11 +213,13 @@ async fn run_headless_benchmark_loop(
 ) -> Result<(), String> {
     let (cmd_tx, cmd_rx) = mpsc::channel(16);
     let (evt_tx, mut evt_rx) = mpsc::channel(128);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker = tokio::spawn(run_backend_loop_with_backend(
         paths,
         config,
         cmd_rx,
         evt_tx,
+        shutdown_rx,
         prestarted_backend,
     ));
     let mut lines = Vec::with_capacity(BENCH_RUNS);
@@ -374,6 +415,67 @@ async fn fit_chat_context(
     }
 }
 
+const LIBRARY_SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct InFlightGuard(Arc<AtomicBool>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_library_scan(
+    checker: Arc<LibraryAutoChecker>,
+    mem: Arc<MemoryEngine>,
+    evt_tx: mpsc::Sender<BackendEvent>,
+    in_flight: &Arc<AtomicBool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    let guard = InFlightGuard(Arc::clone(in_flight));
+    Some(tokio::spawn(async move {
+        let _guard = guard;
+        run_library_scan_and_ingest(checker, mem, evt_tx).await;
+    }))
+}
+
+async fn run_library_scan_and_ingest(
+    checker: Arc<LibraryAutoChecker>,
+    mem: Arc<MemoryEngine>,
+    evt_tx: mpsc::Sender<BackendEvent>,
+) {
+    match tokio::time::timeout(
+        LIBRARY_SCAN_TIMEOUT,
+        tokio::task::spawn_blocking(move || checker.scan_and_ingest(&mem, Utc::now())),
+    )
+    .await
+    {
+        Ok(Ok(Ok(report))) => {
+            if let Some(summary) = report.summary_message() {
+                tracing::info!(summary = %summary, "library autochecker committed documents");
+                let _ = evt_tx.send(BackendEvent::LibraryIngested { summary }).await;
+            }
+        }
+        Ok(Ok(Err(err))) => {
+            tracing::warn!(%err, "library autochecker scan failed");
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(%err, "library autochecker task panicked or was cancelled");
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_secs = LIBRARY_SCAN_TIMEOUT.as_secs(),
+                "library autochecker scan timed out"
+            );
+        }
+    }
+}
+
 fn persist_chat_turn(memory: &MemoryEngine, user_text: Option<&str>, assistant_text: &str) {
     let now = Utc::now();
     let entries = [
@@ -406,13 +508,659 @@ fn persist_chat_turn(memory: &MemoryEngine, user_text: Option<&str>, assistant_t
     }
 }
 
+const RUNTIME_MODE_LABEL: &str = "Runs while ClaraOS is open";
+
+struct LlamaCppBureauExecutor {
+    backend: Arc<LlamaCppBackend>,
+    model_name: String,
+    timeout: Duration,
+}
+
+impl LlamaCppBureauExecutor {
+    fn new(
+        backend: Arc<LlamaCppBackend>,
+        model_name: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            backend,
+            model_name: model_name.into(),
+            timeout,
+        }
+    }
+}
+
+impl BureauExecutor for LlamaCppBureauExecutor {
+    fn execute_task<'a>(
+        &'a self,
+        task: &'a StoredBureauTask,
+        tool_context: String,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = clara_bureau::Result<AgentResult>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let req = GenerateRequest {
+                model: self.model_name.clone(),
+                messages: vec![
+                    ChatMessage::system(format!(
+                        "You are a Bureau {:?} execution context for Clara OS. Produce concise factual findings.",
+                        task.spec.role
+                    )),
+                    ChatMessage::user(format!(
+                        "Goal: {}\nContext:\n{}",
+                        task.spec.goal, tool_context
+                    )),
+                ],
+                max_tokens: task.spec.max_tokens.min(512),
+                temperature: 0.2,
+                stop_token_ids: Vec::new(),
+                priority: InferencePriority::Background,
+                timeout: self.timeout,
+            };
+            let resp = self
+                .backend
+                .generate(&req, cancel_rx)
+                .await
+                .map_err(|e| clara_bureau::BureauError::PolicyViolation(e.to_string()))?;
+            Ok(AgentResult {
+                task_id: task.spec.id,
+                role: task.spec.role,
+                summary: resp.content.clone(),
+                findings: vec![resp.content],
+                suggested_subtasks: Vec::new(),
+                tokens_used: resp.usage.total_tokens,
+                verified: false,
+                critic_notes: None,
+            })
+        })
+    }
+
+    fn verify_result<'a>(
+        &'a self,
+        _task: &'a StoredBureauTask,
+        draft: &'a AgentResult,
+        _cancel_rx: watch::Receiver<bool>,
+    ) -> clara_bureau::bureau::VerifyFuture<'a> {
+        Box::pin(async move {
+            if draft.summary.trim().is_empty() {
+                return Ok((false, Some("empty summary".to_string())));
+            }
+            Ok((true, Some("Verified non-empty output".to_string())))
+        })
+    }
+}
+
+fn build_bureau_and_projects(
+    paths: &ClaraPaths,
+    core_config: &ClaraConfig,
+    backend: &Arc<LlamaCppBackend>,
+    bureau_store: Option<&Arc<BureauStore>>,
+    memory: Option<&Arc<MemoryEngine>>,
+    governor: Option<&Arc<AutonomyGovernor>>,
+    uto: Option<&Arc<TemporalStore>>,
+) -> Option<Arc<ProjectManager>> {
+    let bureau = match (bureau_store, memory) {
+        (Some(bs), Some(mem)) => {
+            let model_name = core_config
+                .inference
+                .default_model
+                .clone()
+                .unwrap_or_else(|| "default".to_string());
+            let exec = Arc::new(LlamaCppBureauExecutor::new(
+                Arc::clone(backend),
+                model_name,
+                Duration::from_secs(core_config.autonomy.per_item_timeout_secs.max(30)),
+            ));
+            let mut rt = BureauRuntime::new(Arc::clone(bs), Arc::clone(mem), exec);
+            if let Some(gov) = governor {
+                rt = rt.with_governor(Arc::clone(gov));
+            }
+            Some(Arc::new(rt))
+        }
+        _ => None,
+    };
+    match (uto, bureau.as_ref()) {
+        (Some(u), Some(b)) => ProjectManager::open(
+            &paths.data_dir.join("projects.sqlite3"),
+            paths.data_dir.join("artifacts"),
+            Arc::clone(u),
+            Arc::clone(b),
+        )
+        .ok()
+        .map(Arc::new),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct AutonomyRuntimeContext {
+    paths: ClaraPaths,
+    governor: Option<Arc<AutonomyGovernor>>,
+    uto: Option<Arc<TemporalStore>>,
+    curiosity: Option<Arc<CuriosityEngine>>,
+    projects: Option<Arc<ProjectManager>>,
+    observatory: Option<Arc<ObservatoryStore>>,
+    last_activity_summary: Arc<StdMutex<String>>,
+}
+
+impl AutonomyRuntimeContext {
+    fn set_summary(&self, summary: impl Into<String>) {
+        if let Ok(mut guard) = self.last_activity_summary.lock() {
+            *guard = summary.into();
+        }
+    }
+
+    fn summary(&self) -> String {
+        self.last_activity_summary
+            .lock()
+            .map_or_else(|_| "Autonomy idle".to_string(), |g| g.clone())
+    }
+}
+
+fn collect_project_artifacts(
+    paths: &ClaraPaths,
+    projects: Option<&ProjectManager>,
+    project_id: RecordId,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(mgr) = projects {
+        if let Ok(list) = mgr.list_artifacts(project_id) {
+            for p in list {
+                let s = p.display().to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    let dir = paths
+        .data_dir
+        .join("artifacts")
+        .join(project_id.to_string());
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let s = p.display().to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn build_autonomy_snapshot(ctx: &AutonomyRuntimeContext) -> BackendEvent {
+    let control_state = ctx
+        .governor
+        .as_deref()
+        .and_then(|g| g.control_state().ok())
+        .unwrap_or(AutonomyControlState::Paused);
+
+    let pending_approvals = ctx
+        .governor
+        .as_deref()
+        .and_then(|g| g.pending_approvals().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|rec| PendingApprovalSummary {
+            id: rec.id,
+            categories: rec
+                .categories
+                .into_iter()
+                .map(|c| match c {
+                    ApprovalCategory::Cost => "COST".to_string(),
+                    ApprovalCategory::Delete => "DELETE".to_string(),
+                })
+                .collect(),
+            action_kind: rec.action_kind,
+            purpose: rec.purpose,
+            proposed_effects: rec.proposed_effects,
+            created_at: rec.created_at,
+        })
+        .collect();
+
+    let projects = ctx
+        .uto
+        .as_deref()
+        .and_then(|u| u.list_projects().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|proj| {
+            let pid = proj.meta.id;
+            let artifacts = collect_project_artifacts(&ctx.paths, ctx.projects.as_deref(), pid);
+            let ownership_label = match proj.meta.ownership {
+                Ownership::ClaraOwned => "Self-selected".to_string(),
+                Ownership::ProtectedUser | Ownership::Shared => "Requested".to_string(),
+            };
+            let status = if proj.meta.status == RecordStatus::Cancelled {
+                "Stopped".to_string()
+            } else if proj.meta.status == RecordStatus::Completed {
+                "Completed".to_string()
+            } else {
+                "Active".to_string()
+            };
+            let next_action = if status == "Completed" {
+                "Completed".to_string()
+            } else {
+                "Advance next milestone".to_string()
+            };
+            let last_verified_result = artifacts.last().map(|a| format!("Artifact saved: {a}"));
+            let evidence_summary = Some(format!("Versioned artifacts: {}", artifacts.len()));
+            AutonomyProjectSummary {
+                id: pid.to_string(),
+                title: proj.title,
+                goal: proj.goal,
+                ownership_label,
+                status,
+                next_action,
+                last_verified_result,
+                artifact_paths: artifacts,
+                evidence_summary,
+            }
+        })
+        .collect();
+
+    BackendEvent::AutonomySnapshot {
+        control_state,
+        projects,
+        pending_approvals,
+        last_activity_summary: ctx.summary(),
+        runtime_mode: RUNTIME_MODE_LABEL.to_string(),
+    }
+}
+
+async fn emit_autonomy_snapshot(ctx: &AutonomyRuntimeContext, evt_tx: &mpsc::Sender<BackendEvent>) {
+    let _ = evt_tx.send(build_autonomy_snapshot(ctx)).await;
+}
+
+fn write_governed_project_artifact(
+    ctx: &AutonomyRuntimeContext,
+    project_id: RecordId,
+    filename: &str,
+    content: &str,
+) -> Result<Option<PathBuf>, String> {
+    let Some(ref gov) = ctx.governor else {
+        return Err("AutonomyGovernor unavailable".to_string());
+    };
+    let dir = ctx
+        .paths
+        .data_dir
+        .join("artifacts")
+        .join(project_id.to_string());
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let target = dir.join(filename);
+    let now = Utc::now();
+    let action = EffectfulAction {
+        tool_name: "write_governed_artifact".to_string(),
+        operation: ActionOperation::VersionedEdit {
+            target_id: target.display().to_string(),
+            prior_hash: None,
+        },
+        initiator: ActionInitiator::BackgroundAutonomy,
+        capability_available: true,
+        explicit_grant: None,
+    };
+    match gov.evaluate(&action, now).map_err(|e| e.to_string())? {
+        GovernorDecision::Allow { .. } => {
+            gov.versioned_write(&target, content.as_bytes(), now)
+                .map_err(|e| e.to_string())?;
+            Ok(Some(target))
+        }
+        GovernorDecision::ApprovalRequired { reason, .. } => {
+            ctx.set_summary(format!(
+                "Approval required before writing artifact: {reason}"
+            ));
+            Ok(None)
+        }
+        GovernorDecision::EvidenceRequired { reason, .. }
+        | GovernorDecision::Unavailable { reason, .. } => Err(reason),
+    }
+}
+
+fn stop_project_by_id(ctx: &AutonomyRuntimeContext, project_id: &str) {
+    let Some(ref uto) = ctx.uto else {
+        return;
+    };
+    let projects = match uto.list_projects() {
+        Ok(projects) => projects,
+        Err(err) => {
+            ctx.set_summary(format!("Warning: failed to list projects: {err}"));
+            return;
+        }
+    };
+    let Some(proj) = projects
+        .into_iter()
+        .find(|p| p.meta.id.to_string() == project_id)
+    else {
+        return;
+    };
+    let pid = proj.meta.id;
+    let actor = match proj.meta.ownership {
+        Ownership::ClaraOwned => Actor::Clara,
+        Ownership::ProtectedUser | Ownership::Shared => Actor::User,
+    };
+    let delete_result = match uto.delete_project(pid, &actor) {
+        Ok(()) => Ok(()),
+        Err(_) if actor != Actor::User => uto.delete_project(pid, &Actor::User),
+        Err(err) => Err(err),
+    };
+    match delete_result {
+        Ok(()) => {
+            if let Some(ref mgr) = ctx.projects {
+                if let Err(err) = mgr.stop_project(pid, Utc::now()) {
+                    if !matches!(err, clara_projects::ProjectError::NotFound(_)) {
+                        ctx.set_summary(format!(
+                            "Stopped project '{}' in UTO, but ProjectManager stop failed: {err}",
+                            proj.title
+                        ));
+                        return;
+                    }
+                }
+            }
+            ctx.set_summary(format!("Stopped project: {}", proj.title));
+        }
+        Err(err) => ctx.set_summary(format!(
+            "Warning: failed to stop project '{}': {err}",
+            proj.title
+        )),
+    }
+}
+
+fn parse_proposed_project(raw: &str) -> Option<(String, String)> {
+    let mut title = None;
+    let mut goal = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("Title:")
+            .or_else(|| trimmed.strip_prefix("TITLE:"))
+        {
+            let t = rest.trim().trim_matches('"').to_string();
+            if !t.is_empty() {
+                title = Some(t);
+            }
+        } else if let Some(rest) = trimmed
+            .strip_prefix("Goal:")
+            .or_else(|| trimmed.strip_prefix("GOAL:"))
+        {
+            let g = rest.trim().trim_matches('"').to_string();
+            if !g.is_empty() {
+                goal = Some(g);
+            }
+        }
+    }
+    match (title, goal) {
+        (Some(t), Some(g)) => Some((t, g)),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_autonomy_cycle(
+    ctx: AutonomyRuntimeContext,
+    backend: Arc<LlamaCppBackend>,
+    core_config: ClaraConfig,
+    cancel_rx: watch::Receiver<bool>,
+    evt_tx: mpsc::Sender<BackendEvent>,
+) {
+    let now = Utc::now();
+    let Some(ref gov) = ctx.governor else {
+        return;
+    };
+    let Some(ref uto) = ctx.uto else {
+        return;
+    };
+
+    let model = core_config
+        .inference
+        .default_model
+        .clone()
+        .unwrap_or_else(|| "default".to_string());
+    let policy_section =
+        clara_core::config::authoritative_autonomy_policy_section(&core_config.autonomy);
+    let max_tokens = core_config.autonomy.per_item_max_tokens.clamp(128, 512);
+    let timeout = Duration::from_secs(core_config.autonomy.per_item_timeout_secs.max(30));
+
+    let existing_projects = uto.list_projects().unwrap_or_default();
+    let active_projects: Vec<Project> = existing_projects
+        .into_iter()
+        .filter(|p| {
+            !matches!(
+                p.meta.status,
+                RecordStatus::Completed | RecordStatus::Cancelled | RecordStatus::Deleted
+            )
+        })
+        .collect();
+
+    // Prefer advancing an existing active project (ClaraOwned first).
+    let target_project = active_projects
+        .iter()
+        .find(|p| p.meta.ownership == Ownership::ClaraOwned)
+        .or_else(|| active_projects.first())
+        .cloned();
+
+    if let Some(proj) = target_project {
+        let step_desc = format!("Advance milestone for {}", proj.title);
+        let req = GenerateRequest {
+            model,
+            messages: vec![
+                ChatMessage::system(format!(
+                    "{policy_section}\n\nProduce a concise, factual progress note and concrete findings for the active project."
+                )),
+                ChatMessage::user(format!(
+                    "Project: {}\nGoal: {}\nCurrent step: {}\nWrite a short, verifiable progress summary in Markdown.",
+                    proj.title, proj.goal, step_desc
+                )),
+            ],
+            max_tokens,
+            temperature: 0.2,
+            stop_token_ids: Vec::new(),
+            priority: InferencePriority::Background,
+            timeout,
+        };
+        match backend.generate(&req, cancel_rx).await {
+            Ok(resp) if !resp.content.trim().is_empty() => {
+                let body = format!(
+                    "# {}\n\nStep: {}\nRecorded: {}\n\n{}\n",
+                    proj.title,
+                    step_desc,
+                    now.to_rfc3339(),
+                    resp.content.trim()
+                );
+                match write_governed_project_artifact(&ctx, proj.meta.id, "progress.md", &body) {
+                    Ok(Some(path)) => {
+                        if let Ok(work) = gov.create_work_record(
+                            &proj.meta.id.to_string(),
+                            &step_desc,
+                            WorkStatus::Attempted,
+                            ProvenanceKind::Factual,
+                            now,
+                        ) {
+                            let _ = gov.verify_completion(
+                                &work.id,
+                                &ExecutionEvidence {
+                                    execution_id: format!("auto-{}", now.timestamp()),
+                                    tool_name: "write_governed_artifact".to_string(),
+                                    observed_outcome: format!("Wrote {}", path.display()),
+                                    artifact_ref: Some(path.display().to_string()),
+                                    source_ref: Some(proj.title.clone()),
+                                    verified: true,
+                                    timestamp: Utc::now(),
+                                },
+                            );
+                        }
+                        if let Some(ref obs) = ctx.observatory {
+                            let _ = obs.record(NewObservation {
+                                recorded_at: Utc::now(),
+                                origin: BehaviorOrigin::AutonomousChoice,
+                                category: ObservationCategory::ProjectOutcome,
+                                actor: Actor::Clara,
+                                summary: format!("Advanced '{}': {}", proj.title, step_desc),
+                                tokens_cost: resp.usage.total_tokens as u64,
+                            });
+                        }
+                        let _ = gov.store().record_background_cycle(Utc::now(), true);
+                        ctx.set_summary(format!("Advanced '{}' ({})", proj.title, step_desc));
+                    }
+                    Ok(None) => {
+                        let _ = gov.store().record_background_cycle(Utc::now(), false);
+                    }
+                    Err(err) => {
+                        let _ = gov.store().record_background_cycle(Utc::now(), false);
+                        ctx.set_summary(format!("Autonomy artifact skipped: {err}"));
+                    }
+                }
+            }
+            Ok(_) => {
+                let _ = gov.store().record_background_cycle(Utc::now(), false);
+                ctx.set_summary("Background cycle produced empty output; no work recorded.");
+            }
+            Err(InferenceError::Cancelled) => {
+                let _ = gov.store().record_background_cycle(Utc::now(), false);
+                ctx.set_summary("Background autonomy preempted by user chat.");
+            }
+            Err(err) => {
+                let _ = gov.store().record_background_cycle(Utc::now(), false);
+                ctx.set_summary(format!("Background cycle skipped: {err}"));
+            }
+        }
+        emit_autonomy_snapshot(&ctx, &evt_tx).await;
+        return;
+    }
+
+    // No active project yet: respect max_active_projects cap before proposing a new self-selected one.
+    if active_projects.len() >= core_config.autonomy.max_active_projects.max(1) {
+        let _ = gov.store().record_background_cycle(Utc::now(), false);
+        ctx.set_summary("Active project limit reached; waiting for completion.");
+        emit_autonomy_snapshot(&ctx, &evt_tx).await;
+        return;
+    }
+
+    if let Some(ref cur) = ctx.curiosity {
+        let _ = cur.form_interests_from_memory_gaps(now);
+    }
+
+    let req = GenerateRequest {
+        model,
+        messages: vec![
+            ChatMessage::system(format!(
+                "{policy_section}\n\nPropose one concrete, local, zero-cost research or engineering project you can pursue independently."
+            )),
+            ChatMessage::user(
+                "Reply with exactly two lines:\nTitle: <concise project title>\nGoal: <one-sentence verifiable goal>",
+            ),
+        ],
+        max_tokens: max_tokens.min(256),
+        temperature: 0.3,
+        stop_token_ids: Vec::new(),
+        priority: InferencePriority::Background,
+        timeout,
+    };
+
+    match backend.generate(&req, cancel_rx).await {
+        Ok(resp) => {
+            if let Some((title, goal)) = parse_proposed_project(&resp.content) {
+                let proj_id = if let (Some(ref cur), Some(ref mgr)) =
+                    (&ctx.curiosity, &ctx.projects)
+                {
+                    match cur.propose_candidate(
+                        &title,
+                        &goal,
+                        vec!["autonomous".into(), "self-selected".into()],
+                        0.8,
+                        now,
+                    ) {
+                        Ok(interest) => match mgr.propose_from_interest(
+                            cur,
+                            &interest,
+                            &[ProjectTaskNode {
+                                title: format!("Initial investigation: {title}"),
+                                role: BureauRole::Researcher,
+                                estimated_minutes: 20,
+                                depends_on_indices: Vec::new(),
+                            }],
+                            1000,
+                            now,
+                        ) {
+                            Ok(p) => Some(p.id),
+                            Err(err) => {
+                                ctx.set_summary(format!(
+                                    "Autonomy proposal '{title}' skipped: {err}"
+                                ));
+                                None
+                            }
+                        },
+                        Err(err) => {
+                            ctx.set_summary(format!(
+                                "Autonomy proposal '{title}' rejected by curiosity: {err}"
+                            ));
+                            None
+                        }
+                    }
+                } else {
+                    let mut meta = RecordMeta::new(Ownership::ClaraOwned, Actor::Clara, now);
+                    let id = meta.id;
+                    meta.project_id = Some(id);
+                    let _ = uto.create_project(&Project {
+                        meta,
+                        title: title.clone(),
+                        goal: goal.clone(),
+                        termination_condition: Some("Initial milestone artifact written".into()),
+                    });
+                    Some(id)
+                };
+
+                if let Some(proj_id) = proj_id {
+                    let brief = format!(
+                        "# {title}\n\nGoal: {goal}\n\nProposed: {}\n",
+                        now.to_rfc3339()
+                    );
+                    let _ = write_governed_project_artifact(&ctx, proj_id, "brief.md", &brief);
+                    if let Some(ref obs) = ctx.observatory {
+                        let _ = obs.record(NewObservation {
+                            recorded_at: Utc::now(),
+                            origin: BehaviorOrigin::AutonomousChoice,
+                            category: ObservationCategory::InterestFormation,
+                            actor: Actor::Clara,
+                            summary: format!("Started self-selected project: {title}"),
+                            tokens_cost: resp.usage.total_tokens as u64,
+                        });
+                    }
+                    let _ = gov.store().record_background_cycle(Utc::now(), true);
+                    ctx.set_summary(format!("Started self-selected project: {title}"));
+                } else {
+                    let _ = gov.store().record_background_cycle(Utc::now(), false);
+                }
+            } else {
+                let _ = gov.store().record_background_cycle(Utc::now(), false);
+                ctx.set_summary("Background cycle idle: no new project proposed.");
+            }
+        }
+        Err(InferenceError::Cancelled) => {
+            let _ = gov.store().record_background_cycle(Utc::now(), false);
+            ctx.set_summary("Background autonomy preempted by user chat.");
+        }
+        Err(err) => {
+            let _ = gov.store().record_background_cycle(Utc::now(), false);
+            ctx.set_summary(format!("Background cycle skipped: {err}"));
+        }
+    }
+
+    emit_autonomy_snapshot(&ctx, &evt_tx).await;
+}
+
 async fn run_backend_loop(
     paths: ClaraPaths,
     core_config: ClaraConfig,
     cmd_rx: mpsc::Receiver<BackendCommand>,
     evt_tx: mpsc::Sender<BackendEvent>,
+    shutdown_rx: watch::Receiver<bool>,
 ) {
-    run_backend_loop_with_backend(paths, core_config, cmd_rx, evt_tx, None).await;
+    run_backend_loop_with_backend(paths, core_config, cmd_rx, evt_tx, shutdown_rx, None).await;
 }
 
 #[allow(clippy::too_many_lines)]
@@ -421,6 +1169,7 @@ async fn run_backend_loop_with_backend(
     mut core_config: ClaraConfig,
     mut cmd_rx: mpsc::Receiver<BackendCommand>,
     evt_tx: mpsc::Sender<BackendEvent>,
+    mut shutdown_rx: watch::Receiver<bool>,
     prestarted_backend: Option<Arc<LlamaCppBackend>>,
 ) {
     let supervisor = SupervisorStore::open(&paths.data_dir.join("supervisor.sqlite3"))
@@ -430,7 +1179,12 @@ async fn run_backend_loop_with_backend(
         &paths.data_dir.join("memory.sqlite3"),
         Arc::new(LexicalHashEmbedder::default()),
     ) {
-        Ok(engine) => Some(Arc::new(engine)),
+        Ok(engine) => {
+            if let Err(err) = engine.supersede_obsolete_permission_denials(Utc::now()) {
+                tracing::warn!(%err, "failed to supersede obsolete permission denials");
+            }
+            Some(Arc::new(engine))
+        }
         Err(err) => {
             tracing::warn!(%err, "failed to open memory store");
             None
@@ -440,6 +1194,73 @@ async fn run_backend_loop_with_backend(
         .unwrap_or_else(|| Arc::new(build_backend_from_config(&paths, &core_config)));
     let active_stream: Arc<Mutex<Option<ActiveStreamHandle>>> = Arc::new(Mutex::new(None));
 
+    let governor_store = GovernorStore::open(&paths.data_dir.join("governor.sqlite3"))
+        .ok()
+        .map(Arc::new);
+    let governor = governor_store
+        .as_ref()
+        .map(|s| Arc::new(AutonomyGovernor::new(Arc::clone(s))));
+    let uto = TemporalStore::open(&paths.data_dir.join("uto.sqlite3"))
+        .ok()
+        .map(Arc::new);
+    let bureau_store = BureauStore::open(&paths.data_dir.join("bureau.sqlite3"))
+        .ok()
+        .map(Arc::new);
+    let observatory = ObservatoryStore::open(&paths.data_dir.join("observatory.sqlite3"))
+        .ok()
+        .map(Arc::new);
+    let library_checker = LibraryAutoChecker::open(
+        &paths.data_dir.join("library_checker.sqlite3"),
+        default_library_dir(),
+    )
+    .ok()
+    .map(Arc::new);
+    let library_scan_in_flight = Arc::new(AtomicBool::new(false));
+    let mut library_scan_task =
+        if let (Some(ref checker), Some(ref mem)) = (&library_checker, &memory) {
+            spawn_library_scan(
+                Arc::clone(checker),
+                Arc::clone(mem),
+                evt_tx.clone(),
+                &library_scan_in_flight,
+            )
+        } else {
+            None
+        };
+    let curiosity = memory.as_ref().and_then(|mem| {
+        CuriosityEngine::open(
+            &paths.data_dir.join("curiosity.sqlite3"),
+            Arc::clone(mem),
+            CuriosityPolicy::default(),
+        )
+        .ok()
+        .map(Arc::new)
+    });
+    let projects = build_bureau_and_projects(
+        &paths,
+        &core_config,
+        &backend,
+        bureau_store.as_ref(),
+        memory.as_ref(),
+        governor.as_ref(),
+        uto.as_ref(),
+    );
+
+    let mut autonomy_ctx = AutonomyRuntimeContext {
+        paths: paths.clone(),
+        governor: governor.clone(),
+        uto: uto.clone(),
+        curiosity: curiosity.clone(),
+        projects: projects.clone(),
+        observatory: observatory.clone(),
+        last_activity_summary: Arc::new(StdMutex::new(
+            "Autonomy standing by while ClaraOS is open.".to_string(),
+        )),
+    };
+    let active_autonomy_cancel: Arc<Mutex<Option<watch::Sender<bool>>>> =
+        Arc::new(Mutex::new(None));
+    let mut autonomy_task: Option<tokio::task::JoinHandle<()>> = None;
+
     // Initial probes on startup.
     let mut health_probe = Some(spawn_health_probe(
         Arc::clone(&backend),
@@ -448,19 +1269,110 @@ async fn run_backend_loop_with_backend(
         evt_tx.clone(),
     ));
     let mut resource_probe = Some(spawn_resource_probe(evt_tx.clone()));
+    emit_autonomy_snapshot(&autonomy_ctx, &evt_tx).await;
 
-    while let Some(cmd) = cmd_rx.recv().await {
+    let mut autonomy_tick = tokio::time::interval(Duration::from_secs(10));
+    autonomy_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so startup tests don't trigger a cycle at t=0.
+    autonomy_tick.tick().await;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let cmd = tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    break;
+                };
+                cmd
+            }
+            _ = autonomy_tick.tick() => {
+                if let (Some(ref checker), Some(ref mem)) = (&library_checker, &memory) {
+                    if library_scan_task
+                        .as_ref()
+                        .is_none_or(tokio::task::JoinHandle::is_finished)
+                    {
+                        if let Some(handle) = spawn_library_scan(
+                            Arc::clone(checker),
+                            Arc::clone(mem),
+                            evt_tx.clone(),
+                            &library_scan_in_flight,
+                        ) {
+                            library_scan_task = Some(handle);
+                        }
+                    }
+                }
+                let emergency_stopped = supervisor
+                    .as_deref()
+                    .and_then(|s| s.is_emergency_stopped().ok())
+                    .unwrap_or(false);
+                let chat_active = active_stream.lock().await.is_some();
+                let cycle_running = autonomy_task
+                    .as_ref()
+                    .is_some_and(|t| !t.is_finished());
+
+                if !emergency_stopped
+                    && !chat_active
+                    && !cycle_running
+                    && core_config.autonomy.enabled
+                {
+                    if let Some(ref gov) = governor {
+                        let enabled = gov
+                            .control_state()
+                            .is_ok_and(|s| s == AutonomyControlState::Enabled);
+                        if enabled {
+                            if let Ok((last_user, last_cycle, _)) = gov.store().timing_state() {
+                                let now = Utc::now();
+                                let min_inactivity = i64::try_from(
+                                    core_config.autonomy.inactivity_eligibility_secs,
+                                )
+                                .unwrap_or(60);
+                                let min_interval = i64::try_from(
+                                    core_config.autonomy.background_cycle_interval_secs,
+                                )
+                                .unwrap_or(300);
+                                let inactivity_ok = last_user
+                                    .is_none_or(|t| (now - t).num_seconds() >= min_inactivity);
+                                let cooldown_ok = last_cycle
+                                    .is_none_or(|t| (now - t).num_seconds() >= min_interval);
+                                if inactivity_ok && cooldown_ok {
+                                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                                    *active_autonomy_cancel.lock().await = Some(cancel_tx);
+                                    let ctx_clone = autonomy_ctx.clone();
+                                    let backend_clone = Arc::clone(&backend);
+                                    let cfg_clone = core_config.clone();
+                                    let evt_clone = evt_tx.clone();
+                                    let cancel_holder = Arc::clone(&active_autonomy_cancel);
+                                    autonomy_task = Some(tokio::spawn(async move {
+                                        run_autonomy_cycle(
+                                            ctx_clone,
+                                            backend_clone,
+                                            cfg_clone,
+                                            cancel_rx,
+                                            evt_clone,
+                                        )
+                                        .await;
+                                        *cancel_holder.lock().await = None;
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+
         match cmd {
             BackendCommand::Shutdown => {
-                if let Some(probe) = health_probe.take() {
-                    probe.abort();
-                }
-                if let Some(probe) = resource_probe.take() {
-                    probe.abort();
-                }
-                if let Some(active) = active_stream.lock().await.take() {
-                    let _ = active.cancel_tx.send(true);
-                }
                 break;
             }
             BackendCommand::RefreshHealth => {
@@ -489,6 +1401,15 @@ async fn run_backend_loop_with_backend(
             } => {
                 core_config = *new_cfg;
                 backend = Arc::new(build_backend_from_config(&paths, &core_config));
+                autonomy_ctx.projects = build_bureau_and_projects(
+                    &paths,
+                    &core_config,
+                    &backend,
+                    bureau_store.as_ref(),
+                    memory.as_ref(),
+                    governor.as_ref(),
+                    uto.as_ref(),
+                );
                 if let Some(probe) = health_probe.take() {
                     probe.abort();
                 }
@@ -498,18 +1419,93 @@ async fn run_backend_loop_with_backend(
                     core_config.clone(),
                     evt_tx.clone(),
                 ));
+                emit_autonomy_snapshot(&autonomy_ctx, &evt_tx).await;
+            }
+            BackendCommand::SetAutonomyState(state) => {
+                if let Some(ref gov) = governor {
+                    if let Err(err) = gov.set_control_state(state, Utc::now()) {
+                        autonomy_ctx.set_summary(format!("Failed to update autonomy state: {err}"));
+                    } else {
+                        autonomy_ctx.set_summary(match state {
+                            AutonomyControlState::Enabled => {
+                                "Autonomy enabled (runs while ClaraOS is open)."
+                            }
+                            AutonomyControlState::Paused => "Autonomy paused by user.",
+                            AutonomyControlState::Stopped => "Autonomy stopped by user.",
+                        });
+                    }
+                }
+                if state != AutonomyControlState::Enabled {
+                    if let Some(tx) = active_autonomy_cancel.lock().await.take() {
+                        let _ = tx.send(true);
+                    }
+                }
+                emit_autonomy_snapshot(&autonomy_ctx, &evt_tx).await;
+            }
+            BackendCommand::DecideApproval {
+                approval_id,
+                approve,
+            } => {
+                if let Some(ref gov) = governor {
+                    match gov.decide_approval(&approval_id, approve, "David", Utc::now()) {
+                        Ok(rec) => {
+                            let verb = if approve { "Approved" } else { "Declined" };
+                            autonomy_ctx.set_summary(format!("{verb} request: {}", rec.purpose));
+                        }
+                        Err(err) => {
+                            autonomy_ctx.set_summary(format!("Approval decision failed: {err}"));
+                        }
+                    }
+                }
+                emit_autonomy_snapshot(&autonomy_ctx, &evt_tx).await;
+            }
+            BackendCommand::StopProject(project_id) => {
+                stop_project_by_id(&autonomy_ctx, &project_id);
+                emit_autonomy_snapshot(&autonomy_ctx, &evt_tx).await;
+            }
+            BackendCommand::RefreshAutonomy => {
+                emit_autonomy_snapshot(&autonomy_ctx, &evt_tx).await;
             }
             BackendCommand::ToggleEmergencyStop => {
                 if let Some(ref sup) = supervisor {
                     let current = sup.is_emergency_stopped().unwrap_or(false);
+                    let current_lifecycle = sup
+                        .get_lifecycle_state()
+                        .ok()
+                        .flatten()
+                        .unwrap_or(LifecycleState::Idle);
                     let next = !current;
-                    let err = sup
-                        .set_emergency_stop(next, Utc::now())
+                    let now = Utc::now();
+                    let mut err = sup
+                        .set_emergency_stop(next, now)
                         .err()
                         .map(|e| e.to_string());
                     if next {
                         if let Some(active) = active_stream.lock().await.take() {
                             let _ = active.cancel_tx.send(true);
+                        }
+                        if let Some(tx) = active_autonomy_cancel.lock().await.take() {
+                            let _ = tx.send(true);
+                        }
+                        let _ = sup.cancel_all_active_events();
+                        if let Err(e) = sup.set_lifecycle_state(
+                            Some(current_lifecycle),
+                            LifecycleState::Suspended,
+                            Some("gpui emergency stop"),
+                            now,
+                        ) {
+                            if err.is_none() {
+                                err = Some(e.to_string());
+                            }
+                        }
+                    } else if let Err(e) = sup.set_lifecycle_state(
+                        Some(current_lifecycle),
+                        LifecycleState::Idle,
+                        Some("gpui emergency stop cleared"),
+                        now,
+                    ) {
+                        if err.is_none() {
+                            err = Some(e.to_string());
                         }
                     }
                     let lifecycle = sup
@@ -517,17 +1513,21 @@ async fn run_backend_loop_with_backend(
                         .ok()
                         .flatten()
                         .unwrap_or(LifecycleState::Idle);
-                    let _ = evt_tx.try_send(BackendEvent::EmergencyStopUpdated {
-                        active: sup.is_emergency_stopped().unwrap_or(next),
-                        lifecycle_state: lifecycle,
-                        error: err,
-                    });
+                    let _ = evt_tx
+                        .send(BackendEvent::EmergencyStopUpdated {
+                            active: sup.is_emergency_stopped().unwrap_or(next),
+                            lifecycle_state: lifecycle,
+                            error: err,
+                        })
+                        .await;
                 } else {
-                    let _ = evt_tx.try_send(BackendEvent::EmergencyStopUpdated {
-                        active: false,
-                        lifecycle_state: LifecycleState::Idle,
-                        error: Some("Supervisor store unavailable".to_string()),
-                    });
+                    let _ = evt_tx
+                        .send(BackendEvent::EmergencyStopUpdated {
+                            active: false,
+                            lifecycle_state: LifecycleState::Idle,
+                            error: Some("Supervisor store unavailable".to_string()),
+                        })
+                        .await;
                 }
             }
             BackendCommand::CancelChat { request_id } => {
@@ -545,6 +1545,14 @@ async fn run_backend_loop_with_backend(
                 max_tokens,
                 temperature,
             } => {
+                // Record user chat activity and immediately preempt any background autonomy inference.
+                if let Some(ref gov) = governor {
+                    let _ = gov.store().record_user_activity(Utc::now());
+                }
+                if let Some(tx) = active_autonomy_cancel.lock().await.take() {
+                    let _ = tx.send(true);
+                }
+
                 if let Some(ref sup) = supervisor {
                     if sup.is_emergency_stopped().unwrap_or(false) {
                         let _ = evt_tx
@@ -624,8 +1632,9 @@ async fn run_backend_loop_with_backend(
                                 _ = interval.tick() => {}
                             }
                             let (text, chunks, first_ttft, had_output, done) = {
-                                let mut pending =
-                                    batch_deltas.lock().expect("delta accumulator poisoned");
+                                let mut pending = batch_deltas
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 pending.pending_chunks = 0;
                                 (
                                     std::mem::take(&mut pending.text),
@@ -656,8 +1665,9 @@ async fn run_backend_loop_with_backend(
                         .generate_stream(&req, cancel_rx, |delta| {
                             let elapsed = started.elapsed().as_secs_f64() * 1000.0;
                             let should_notify = {
-                                let mut pending =
-                                    deltas.lock().expect("delta accumulator poisoned");
+                                let mut pending = deltas
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 pending.chunks += 1;
                                 pending.pending_chunks += 1;
                                 if !delta.text.is_empty() {
@@ -674,7 +1684,10 @@ async fn run_backend_loop_with_backend(
                             }
                         })
                         .await;
-                    deltas.lock().expect("delta accumulator poisoned").done = true;
+                    deltas
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .done = true;
                     delta_notify.notify_one();
                     let (had_output, last_tokens, first_ttft) =
                         batcher.await.unwrap_or((false, 0, None));
@@ -689,7 +1702,13 @@ async fn run_backend_loop_with_backend(
                     match stream_res {
                         Ok(resp) => {
                             if let Some(ref mem) = memory_clone {
-                                persist_chat_turn(mem, user_turn.as_deref(), &resp.content);
+                                let mem = Arc::clone(mem);
+                                let user_turn = user_turn.clone();
+                                let assistant_text = resp.content.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    persist_chat_turn(&mem, user_turn.as_deref(), &assistant_text);
+                                })
+                                .await;
                             }
                             let ttft = if resp.ttft_ms > 0.0 {
                                 Some(resp.ttft_ms)
@@ -726,6 +1745,25 @@ async fn run_backend_loop_with_backend(
                 });
             }
         }
+    }
+
+    if let Some(probe) = health_probe.take() {
+        probe.abort();
+    }
+    if let Some(probe) = resource_probe.take() {
+        probe.abort();
+    }
+    if let Some(active) = active_stream.lock().await.take() {
+        let _ = active.cancel_tx.send(true);
+    }
+    if let Some(tx) = active_autonomy_cancel.lock().await.take() {
+        let _ = tx.send(true);
+    }
+    if let Some(task) = library_scan_task.take() {
+        task.abort();
+    }
+    if let Some(task) = autonomy_task.take() {
+        task.abort();
     }
 }
 
@@ -767,7 +1805,7 @@ fn spawn_resource_probe(evt_tx: mpsc::Sender<BackendEvent>) -> tokio::task::Join
         if let Ok(resources) =
             tokio::time::timeout(Duration::from_secs(2), sample_host_resources()).await
         {
-            let _ = evt_tx.try_send(BackendEvent::ResourcesUpdated(resources));
+            let _ = evt_tx.send(BackendEvent::ResourcesUpdated(resources)).await;
         }
     })
 }
@@ -795,34 +1833,38 @@ async fn emit_health_snapshot(
                     .unwrap_or("")
                     .to_ascii_lowercase()
                     .contains("disabled");
-            let _ = evt_tx.try_send(BackendEvent::HealthUpdated {
-                connected: true,
-                model_id: health
-                    .target_model
-                    .or_else(|| core_config.inference.default_model.clone()),
-                speculative_enabled: spec_active,
-                spec_depth: core_config.inference.spec_depth,
-                radix_hit_rate: telem.as_ref().map(|t| t.radix_hit_rate),
-                kv_free_pages: telem.as_ref().map(|t| t.kv_free_pages),
-                kv_utilization_ratio: telem.as_ref().map(|t| t.kv_utilization_ratio),
-                emergency_stopped,
-                lifecycle_state,
-                error: None,
-            });
+            let _ = evt_tx
+                .send(BackendEvent::HealthUpdated {
+                    connected: true,
+                    model_id: health
+                        .target_model
+                        .or_else(|| core_config.inference.default_model.clone()),
+                    speculative_enabled: spec_active,
+                    spec_depth: core_config.inference.spec_depth,
+                    radix_hit_rate: telem.as_ref().map(|t| t.radix_hit_rate),
+                    kv_free_pages: telem.as_ref().map(|t| t.kv_free_pages),
+                    kv_utilization_ratio: telem.as_ref().map(|t| t.kv_utilization_ratio),
+                    emergency_stopped,
+                    lifecycle_state,
+                    error: None,
+                })
+                .await;
         }
         Err(err) => {
-            let _ = evt_tx.try_send(BackendEvent::HealthUpdated {
-                connected: false,
-                model_id: core_config.inference.default_model.clone(),
-                speculative_enabled: core_config.inference.spec_enabled,
-                spec_depth: core_config.inference.spec_depth,
-                radix_hit_rate: None,
-                kv_free_pages: None,
-                kv_utilization_ratio: None,
-                emergency_stopped,
-                lifecycle_state,
-                error: Some(err.to_string()),
-            });
+            let _ = evt_tx
+                .send(BackendEvent::HealthUpdated {
+                    connected: false,
+                    model_id: core_config.inference.default_model.clone(),
+                    speculative_enabled: core_config.inference.spec_enabled,
+                    spec_depth: core_config.inference.spec_depth,
+                    radix_hit_rate: None,
+                    kv_free_pages: None,
+                    kv_utilization_ratio: None,
+                    emergency_stopped,
+                    lifecycle_state,
+                    error: Some(err.to_string()),
+                })
+                .await;
         }
     }
 }
@@ -1076,7 +2118,8 @@ mod tests {
         config.inference.endpoint = Some(endpoint);
         let (cmd_tx, cmd_rx) = mpsc::channel(8);
         let (evt_tx, mut evt_rx) = mpsc::channel(8);
-        let worker = tokio::spawn(run_backend_loop(paths, config, cmd_rx, evt_tx));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let worker = tokio::spawn(run_backend_loop(paths, config, cmd_rx, evt_tx, shutdown_rx));
 
         cmd_tx
             .send(BackendCommand::SendChat {
@@ -1147,7 +2190,8 @@ mod tests {
         config.inference.endpoint = Some(endpoint);
         let (cmd_tx, cmd_rx) = mpsc::channel(8);
         let (evt_tx, mut evt_rx) = mpsc::channel(1);
-        let worker = tokio::spawn(run_backend_loop(paths, config, cmd_rx, evt_tx));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let worker = tokio::spawn(run_backend_loop(paths, config, cmd_rx, evt_tx, shutdown_rx));
         cmd_tx
             .send(BackendCommand::SendChat {
                 request_id: 7,
@@ -1231,7 +2275,14 @@ mod tests {
         config.inference.endpoint = Some(endpoint);
         let (cmd_tx, cmd_rx) = mpsc::channel(8);
         let (evt_tx, mut evt_rx) = mpsc::channel(8);
-        let worker = tokio::spawn(run_backend_loop(paths.clone(), config, cmd_rx, evt_tx));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let worker = tokio::spawn(run_backend_loop(
+            paths.clone(),
+            config,
+            cmd_rx,
+            evt_tx,
+            shutdown_rx,
+        ));
 
         cmd_tx
             .send(BackendCommand::SendChat {

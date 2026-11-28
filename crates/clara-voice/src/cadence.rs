@@ -58,6 +58,9 @@ impl ClauseChunker {
                     if !at_end && bytes[next_idx].is_ascii_digit() {
                         continue;
                     }
+                    if at_end && idx > 0 && bytes[idx - 1].is_ascii_digit() {
+                        continue;
+                    }
                     let prefix = &self.buf[..=idx];
                     if is_abbreviation(prefix) {
                         continue;
@@ -95,5 +98,13 @@ mod tests {
         let clauses = chunker.push_delta("Dr. Smith measured 3.14 ms. Next, ");
         assert_eq!(clauses, vec!["Dr. Smith measured 3.14 ms."]);
         assert_eq!(chunker.flush().as_deref(), Some("Next,"));
+    }
+
+    #[test]
+    fn does_not_split_trailing_digit_dot_across_deltas() {
+        let mut chunker = ClauseChunker::default();
+        assert!(chunker.push_delta("Pi is 3.").is_empty());
+        assert!(chunker.push_delta("14.").is_empty());
+        assert_eq!(chunker.flush().as_deref(), Some("Pi is 3.14."));
     }
 }

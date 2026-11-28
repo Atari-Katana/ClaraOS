@@ -24,6 +24,7 @@ fn bench_supervisor_dispatch_and_checkpoints(c: &mut Criterion) {
             rt.block_on(async {
                 let EnqueueOutcome::Enqueued(id) = sup
                     .submit_event("bench_ev", EventPriority::Normal, None, "{}", now)
+                    .await
                     .unwrap()
                 else {
                     unreachable!();

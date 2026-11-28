@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use chrono::{DateTime, Duration, Utc};
 use clara_core::temporal::{Actor, RecordId};
 use clara_core::ClaraError;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -26,7 +26,7 @@ pub struct ObservatoryStore {
 impl ObservatoryStore {
     /// Open or create a durable `ObservatoryStore` at `db_path`.
     pub fn open(db_path: &Path) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
+        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| ClaraError::Io {
                 path: parent.display().to_string(),
                 source,
@@ -73,8 +73,11 @@ impl ObservatoryStore {
 
     /// Append a new tamper-evident observation to the log.
     pub fn record(&self, obs: NewObservation) -> Result<ObservationRecord> {
-        let mut conn = self.conn.lock().expect("observatory conn poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let prev: Option<(i64, String)> = tx
             .query_row(
@@ -138,9 +141,13 @@ impl ObservatoryStore {
         })
     }
 
-    /// Verify the entire SHA-256 hash chain from `seq = 1` to the latest entry.
+    /// Verify the SHA-256 hash chain from `seq = 1` up to the bounded window.
     pub fn verify_chain(&self) -> Result<usize> {
         let records = self.list_all()?;
+        Self::verify_chain_records(&records)
+    }
+
+    fn verify_chain_records(records: &[ObservationRecord]) -> Result<usize> {
         let mut expected_prev = GENESIS_HASH.to_string();
 
         for (expected_seq, rec) in (1i64..).zip(records.iter()) {
@@ -187,12 +194,21 @@ impl ObservatoryStore {
         threshold: usize,
     ) -> Result<Vec<(String, usize)>> {
         let cutoff = now - window;
-        let records = self.list_all()?;
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT summary FROM observatory_log
+             WHERE recorded_at >= ?1 AND recorded_at <= ?2
+             ORDER BY seq DESC LIMIT 10000",
+        )?;
+        let rows = stmt.query_map(params![cutoff.to_rfc3339(), now.to_rfc3339()], |r| {
+            r.get::<_, String>(0)
+        })?;
         let mut counts: HashMap<String, usize> = HashMap::new();
-        for rec in records {
-            if rec.recorded_at >= cutoff {
-                *counts.entry(rec.summary).or_insert(0) += 1;
-            }
+        for row in rows {
+            *counts.entry(row?).or_insert(0) += 1;
         }
         Ok(counts
             .into_iter()
@@ -203,7 +219,7 @@ impl ObservatoryStore {
     /// Reconstruct a longitudinal summary from actual records and verify chain integrity.
     pub fn longitudinal_summary(&self) -> Result<LongitudinalSummary> {
         let records = self.list_all()?;
-        let chain_verified = self.verify_chain().is_ok();
+        let chain_verified = Self::verify_chain_records(&records).is_ok();
         let mut sum = LongitudinalSummary {
             total_records: records.len(),
             chain_verified,
@@ -226,7 +242,7 @@ impl ObservatoryStore {
         Ok(sum)
     }
 
-    /// Export all chronological records as JSON Lines (`.jsonl`).
+    /// Export chronological records as JSON Lines (`.jsonl`) atomically via a sibling temp file.
     pub fn export_jsonl(&self, dest_path: &Path) -> Result<usize> {
         let records = self.list_all()?;
         let mut out = String::new();
@@ -234,20 +250,39 @@ impl ObservatoryStore {
             out.push_str(&serde_json::to_string(r)?);
             out.push('\n');
         }
-        std::fs::write(dest_path, out).map_err(|source| ClaraError::Io {
-            path: dest_path.display().to_string(),
+        let parent = dest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("export.jsonl");
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}", Uuid::now_v7()));
+        std::fs::write(&tmp_path, out).map_err(|source| ClaraError::Io {
+            path: tmp_path.display().to_string(),
             source,
         })?;
+        if let Err(source) = std::fs::rename(&tmp_path, dest_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ObservatoryError::from(ClaraError::Io {
+                path: dest_path.display().to_string(),
+                source,
+            }));
+        }
         Ok(records.len())
     }
 
-    /// List all records in chronological `seq ASC` order.
+    /// List records in chronological `seq ASC` order (bounded to `10_000` entries).
     pub fn list_all(&self) -> Result<Vec<ObservationRecord>> {
-        let conn = self.conn.lock().expect("observatory conn poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT seq, id, recorded_at, origin, category, actor_json, summary,
                     tokens_cost, prev_hash, entry_hash
-             FROM observatory_log ORDER BY seq ASC",
+             FROM observatory_log ORDER BY seq ASC LIMIT 10000",
         )?;
         let rows = stmt.query_map([], |r| {
             let seq: i64 = r.get(0)?;

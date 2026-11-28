@@ -121,8 +121,10 @@ fn read_proc_meminfo_mib() -> (Option<u64>, Option<u64>, Option<u64>) {
 }
 
 fn query_nvidia_vram_mib() -> (Option<u64>, Option<u64>, Option<u64>) {
-    let Ok(out) = std::process::Command::new("nvidia-smi")
+    let Ok(out) = std::process::Command::new("timeout")
         .args([
+            "2",
+            "nvidia-smi",
             "--query-gpu=memory.used,memory.free,memory.total",
             "--format=csv,noheader,nounits",
         ])
@@ -143,6 +145,9 @@ fn query_nvidia_vram_mib() -> (Option<u64>, Option<u64>, Option<u64>) {
     let total = parts.next().flatten();
     (used, free, total)
 }
+
+/// Maximum number of entries retained in `ClaraUiModel::chat_log`.
+pub const MAX_CHAT_LOG_ENTRIES: usize = 500;
 
 /// Live synchronized UI model.
 pub struct ClaraUiModel {
@@ -244,12 +249,21 @@ impl ClaraUiModel {
             resources: ResourceTelemetry::default(),
             status_banner: "Synchronized".to_string(),
         };
-        model.refresh()?;
+        model.refresh_stores_only()?;
         Ok(model)
     }
 
-    /// Synchronize UI state from durable `SQLite` stores.
-    pub fn refresh(&mut self) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    /// Append a chat entry and trim the oldest entries beyond `MAX_CHAT_LOG_ENTRIES`.
+    pub fn push_chat_entry(&mut self, speaker: impl Into<String>, body: impl Into<String>) {
+        self.chat_log.push((speaker.into(), body.into()));
+        if self.chat_log.len() > MAX_CHAT_LOG_ENTRIES {
+            let excess = self.chat_log.len() - MAX_CHAT_LOG_ENTRIES;
+            self.chat_log.drain(..excess);
+        }
+    }
+
+    /// Synchronize UI state from durable `SQLite` stores without polling `nvidia-smi`.
+    pub fn refresh_stores_only(&mut self) -> std::result::Result<(), Box<dyn std::error::Error>> {
         self.lifecycle_state = self
             .supervisor_store
             .get_lifecycle_state()?
@@ -258,12 +272,24 @@ impl ClaraUiModel {
 
         let now = Utc::now();
         self.week_start = current_week_start(now);
+        self.tasks_snapshot = self
+            .temporal_store
+            .list_tasks(50)?
+            .into_iter()
+            .map(|t| t.title)
+            .collect();
         self.events_snapshot = self
             .temporal_store
             .query_events_in_range(self.week_start, self.week_start + Duration::days(7))?;
         self.routines_snapshot = self.temporal_store.list_routines()?;
         self.projects_snapshot = self.temporal_store.list_projects()?;
         self.observatory_summary = self.observatory_store.longitudinal_summary()?;
+        Ok(())
+    }
+
+    /// Synchronize UI state from durable `SQLite` stores and sample host/GPU telemetry.
+    pub fn refresh(&mut self) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.refresh_stores_only()?;
         self.resources = ResourceTelemetry::sample();
         Ok(())
     }
@@ -312,7 +338,7 @@ impl ClaraUiModel {
         };
         self.temporal_store.create_event(&event)?;
         self.new_event_title.clear();
-        self.refresh()?;
+        self.refresh_stores_only()?;
         self.status_banner = format!("Added calendar event {}", event.meta.id);
         Ok(())
     }
@@ -323,7 +349,7 @@ impl ClaraUiModel {
         id: RecordId,
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         self.temporal_store.delete_event(id, &Actor::User)?;
-        self.refresh()?;
+        self.refresh_stores_only()?;
         self.status_banner = format!("Deleted calendar event {id}");
         Ok(())
     }
@@ -355,7 +381,7 @@ impl ClaraUiModel {
             &std::collections::HashSet::new(),
         )?;
         self.new_routine_title.clear();
-        self.refresh()?;
+        self.refresh_stores_only()?;
         self.status_banner = format!("Added daily routine {}", routine.meta.id);
         Ok(())
     }
@@ -366,7 +392,7 @@ impl ClaraUiModel {
         id: RecordId,
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         self.temporal_store.delete_routine(id, &Actor::User)?;
-        self.refresh()?;
+        self.refresh_stores_only()?;
         self.status_banner = format!("Deleted daily routine {id}");
         Ok(())
     }
@@ -392,7 +418,7 @@ impl ClaraUiModel {
         self.temporal_store.create_project(&project)?;
         self.new_project_title.clear();
         self.new_project_goal.clear();
-        self.refresh()?;
+        self.refresh_stores_only()?;
         self.status_banner = format!("Added project {}", project.meta.id);
         Ok(())
     }
@@ -403,7 +429,7 @@ impl ClaraUiModel {
         id: RecordId,
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         self.temporal_store.delete_project(id, &Actor::User)?;
-        self.refresh()?;
+        self.refresh_stores_only()?;
         self.status_banner = format!("Deleted project {id}");
         Ok(())
     }
@@ -429,7 +455,7 @@ impl ClaraUiModel {
                 now,
             )?;
         }
-        self.refresh()?;
+        self.refresh_stores_only()?;
         self.status_banner = if next {
             "EMERGENCY STOP ACTIVE".to_string()
         } else {
@@ -540,6 +566,7 @@ mod tests {
         let paths = ClaraPaths::resolve_with_env(&env).unwrap();
         let mut model = ClaraUiModel::open(&paths).unwrap();
         assert!(!model.emergency_stopped);
+        model.refresh().unwrap();
         assert!(model.resources.ram_used_mib.is_some());
         assert!(model.resources.ram_available_mib.is_some());
 

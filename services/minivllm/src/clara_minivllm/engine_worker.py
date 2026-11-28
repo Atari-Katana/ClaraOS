@@ -47,16 +47,19 @@ def build_myvllm_config(
     hf_cfg = AutoConfig.from_pretrained(model_name_or_path)
     num_heads = int(getattr(hf_cfg, "num_attention_heads", 16))
     hidden_size = int(getattr(hf_cfg, "hidden_size", 1024))
-    head_dim = int(getattr(hf_cfg, "head_dim", hidden_size // num_heads))
+    head_dim = int(getattr(hf_cfg, "head_dim", None) or (hidden_size // max(1, num_heads)))
     eos_token_id = getattr(hf_cfg, "eos_token_id", 151645)
     if isinstance(eos_token_id, list):
-        eos_token_id = int(eos_token_id[0])
+        eos_token_id = int(eos_token_id[0]) if eos_token_id else 151645
+    elif eos_token_id is None:
+        eos_token_id = 151645
 
     block_size = 256
     # Ensure enough KV blocks for max_context_tokens + concurrency headroom
     min_blocks = max(64, (max_context_tokens // block_size + 2) * 4)
 
     return {
+        "max_num_seqs": 8,
         "max_num_sequences": 8,
         "max_num_batched_tokens": max(1024, max_context_tokens),
         "max_cached_blocks": min_blocks,
@@ -110,6 +113,9 @@ def apply_chat_template(tokenizer: Any, messages: list[dict[str, str]]) -> str:
     return "\n".join(parts)
 
 
+MAX_ACTIVE_REQUESTS = 256
+
+
 class EngineWorker:
     """Thread-safe driver for LLMEngine supporting concurrent async SSE streaming and cancellation."""
 
@@ -118,10 +124,12 @@ class EngineWorker:
         engine: EngineBackend,
         model_name: str,
         max_context_tokens: int,
+        max_active_requests: int = MAX_ACTIVE_REQUESTS,
     ) -> None:
         self.engine = engine
         self.model_name = model_name
         self.max_context_tokens = max_context_tokens
+        self.max_active_requests = max_active_requests
         self._lock = threading.Lock()
         self._wakeup = threading.Event()
         self._stop = threading.Event()
@@ -196,6 +204,10 @@ class EngineWorker:
         )
 
         with self._lock:
+            if len(self._active) >= self.max_active_requests:
+                raise RuntimeError(
+                    f"Too many active requests ({len(self._active)} >= {self.max_active_requests})"
+                )
             self._active[seq.seq_id] = req
             self.engine.scheduler.add_sequence(seq)
         self._wakeup.set()
@@ -246,7 +258,10 @@ class EngineWorker:
 
     def _emit(self, req: ActiveRequest, payload: dict[str, Any] | None) -> None:
         if not req.loop.is_closed():
-            req.loop.call_soon_threadsafe(req.queue.put_nowait, payload)
+            try:
+                req.loop.call_soon_threadsafe(req.queue.put_nowait, payload)
+            except RuntimeError:
+                pass
 
     def _run_loop(self) -> None:
         while not self._stop.is_set():
@@ -264,6 +279,15 @@ class EngineWorker:
                     finished_outputs, _num_tokens, _is_prefill = self.engine.step()
                 except Exception as exc:
                     logger.exception("LLMEngine step failed")
+                    from myvllm.engine.sequence import SequenceStatus
+
+                    sched = self.engine.scheduler
+                    for q in (sched.waiting, sched.running):
+                        for seq in list(q):
+                            if getattr(seq, "block_table", None):
+                                sched.block_manager.deallocate(seq)
+                            seq.status = SequenceStatus.FINISHED
+                        q.clear()
                     for seq_id, req in list(self._active.items()):
                         self._emit(req, {"error": str(exc)})
                         self._emit(req, None)

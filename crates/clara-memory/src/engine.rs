@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use clara_core::temporal::{Actor, RecordId, Revision};
-use rusqlite::{backup, params, Connection, OptionalExtension};
+use rusqlite::{backup, params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
 use crate::embedder::EmbeddingProvider;
@@ -30,10 +30,12 @@ impl MemoryEngine {
     /// Open or create a durable `MemoryEngine` at `db_path`.
     pub fn open(db_path: &Path, embedder: Arc<dyn EmbeddingProvider>) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| clara_core::ClaraError::Io {
-                path: parent.display().to_string(),
-                source,
-            })?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|source| clara_core::ClaraError::Io {
+                    path: parent.display().to_string(),
+                    source,
+                })?;
+            }
         }
         let conn = Connection::open(db_path)?;
         Self::init(conn, embedder)
@@ -118,15 +120,24 @@ impl MemoryEngine {
     }
 
     fn hydrate_graph_and_vectors(&self) -> Result<()> {
-        let records = self.list_all_records()?;
-        let mut graph = self.graph.lock().expect("graph mutex poisoned");
-        let vectors = self.vectors.lock().expect("vectors mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let records = list_all_records_in_conn(&conn)?;
+        let vectors = self
+            .vectors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut graph = self
+            .graph
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         for rec in &records {
             graph.ensure_node(rec.id);
         }
 
-        let conn = self.conn.lock().expect("conn mutex poisoned");
         let mut edge_stmt = conn.prepare("SELECT from_id, to_id, kind FROM memory_edges")?;
         let edges: Vec<(String, String, String)> = edge_stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -151,6 +162,7 @@ impl MemoryEngine {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         drop(vec_stmt);
+        drop(graph);
         drop(conn);
 
         for (vkey, content) in rows {
@@ -205,79 +217,19 @@ impl MemoryEngine {
         Self::enforce_write_policy(&input)?;
         let emb = self.embedder.embed(&input.content)?;
         let emb_ver = self.embedder.version().to_string();
-
-        let mut conn = self.conn.lock().expect("conn mutex poisoned");
-        let tx = conn.transaction()?;
-
-        if let Some(ref key) = input.idempotency_key {
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM memory_records WHERE idempotency_key = ?1",
-                    params![key],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(id_str) = existing {
-                drop(tx);
-                drop(conn);
-                let uuid = Uuid::parse_str(&id_str)
-                    .map_err(|e| MemoryError::NotFound(format!("invalid uuid '{id_str}': {e}")))?;
-                return self
-                    .get_record(RecordId(uuid))?
-                    .ok_or_else(|| MemoryError::NotFound(id_str));
-            }
-        }
-
-        let id = RecordId::new();
         let actor_json = serde_json::to_string(&input.actor)?;
+
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = Utc::now();
 
-        tx.execute(
-            "INSERT INTO memory_records (
-                id, memory_class, content, subject_key, actor_json, source_provenance,
-                untrusted_source, observed_at, valid_from, valid_until, confidence,
-                verification_status, access_class, revision, superseded_by, embedding_version,
-                project_id, event_id, idempotency_key
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, ?15, ?16, ?17, ?18)",
-            params![
-                id.to_string(),
-                input.memory_class.as_str(),
-                input.content,
-                input.subject_key,
-                actor_json,
-                input.source_provenance,
-                i32::from(input.untrusted_source),
-                input.observed_at.to_rfc3339(),
-                input.valid_from.map(|d| d.to_rfc3339()),
-                input.valid_until.map(|d| d.to_rfc3339()),
-                input.confidence,
-                input.verification_status.as_str(),
-                input.access_class.as_str(),
-                Revision::INITIAL.0,
-                emb_ver,
-                input.project_id.map(|p| p.to_string()),
-                input.event_id.map(|e| e.to_string()),
-                input.idempotency_key,
-            ],
-        )?;
-
-        tx.execute(
-            "INSERT INTO vector_mappings (memory_id) VALUES (?1)",
-            params![id.to_string()],
-        )?;
-        let vkey = tx.last_insert_rowid();
-
-        tx.execute(
-            "INSERT INTO memory_audit (memory_id, action, actor_json, before_content, after_content, reason, recorded_at)
-             VALUES (?1, 'create', ?2, NULL, ?3, ?4, ?5)",
-            params![
-                id.to_string(),
-                actor_json,
-                input.content,
-                input.source_provenance,
-                now.to_rfc3339(),
-            ],
-        )?;
+        let (rec, vkey) = write_or_get_idempotent_in_tx(&tx, input, &actor_json, emb_ver, now)?;
+        let Some(vk) = vkey else {
+            return Ok(rec);
+        };
 
         tx.commit()?;
         drop(conn);
@@ -285,30 +237,24 @@ impl MemoryEngine {
         #[allow(clippy::cast_sign_loss)]
         self.vectors
             .lock()
-            .expect("vectors mutex poisoned")
-            .upsert(vkey as u64, &emb)?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upsert(vk as u64, &emb)?;
+
         self.graph
             .lock()
-            .expect("graph mutex poisoned")
-            .ensure_node(id);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ensure_node(rec.id);
 
-        Ok(build_memory_record(id, input, emb_ver))
+        Ok(rec)
     }
 
     /// Retrieve a single memory record by ID.
     pub fn get_record(&self, id: RecordId) -> Result<Option<MemoryRecord>> {
-        let conn = self.conn.lock().expect("conn mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, memory_class, content, subject_key, actor_json, source_provenance,
-                    untrusted_source, observed_at, valid_from, valid_until, confidence,
-                    verification_status, access_class, revision, superseded_by, embedding_version,
-                    project_id, event_id, idempotency_key
-             FROM memory_records WHERE id = ?1",
-        )?;
-        let rec = stmt
-            .query_row(params![id.to_string()], row_to_record)
-            .optional()?;
-        Ok(rec)
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        get_record_in_conn(&conn, id)
     }
 
     /// Correct an existing record's content/confidence, incrementing revision and updating vector index.
@@ -325,23 +271,32 @@ impl MemoryEngine {
                 "corrected content cannot be empty".into(),
             ));
         }
-        let existing = self
-            .get_record(id)?
-            .ok_or_else(|| MemoryError::NotFound(id.to_string()))?;
+        if !new_confidence.is_finite() || !(0.0..=1.0).contains(&new_confidence) {
+            return Err(MemoryError::Validation(
+                "confidence must be finite and between 0.0 and 1.0".into(),
+            ));
+        }
+        let emb = self.embedder.embed(new_content)?;
+        let emb_ver = self.embedder.version().to_string();
+        let actor_json = serde_json::to_string(actor)?;
+
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing =
+            get_record_in_conn(&tx, id)?.ok_or_else(|| MemoryError::NotFound(id.to_string()))?;
         if existing.access_class == AccessClass::ImmutableFoundation && *actor != Actor::User {
             return Err(MemoryError::PolicyViolation(
                 "only User may alter ImmutableFoundation records".to_string(),
             ));
         }
 
-        let emb = self.embedder.embed(new_content)?;
-        let emb_ver = self.embedder.version().to_string();
         let next_rev = existing.revision.next();
-        let actor_json = serde_json::to_string(actor)?;
         let now = Utc::now();
 
-        let mut conn = self.conn.lock().expect("conn mutex poisoned");
-        let tx = conn.transaction()?;
         tx.execute(
             "UPDATE memory_records
              SET content = ?1, confidence = ?2, revision = ?3, embedding_version = ?4
@@ -373,6 +328,9 @@ impl MemoryEngine {
                 |r| r.get(0),
             )
             .optional()?;
+        let updated =
+            get_record_in_conn(&tx, id)?.ok_or_else(|| MemoryError::NotFound(id.to_string()))?;
+
         tx.commit()?;
         drop(conn);
 
@@ -380,12 +338,11 @@ impl MemoryEngine {
             #[allow(clippy::cast_sign_loss)]
             self.vectors
                 .lock()
-                .expect("vectors mutex poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .upsert(vk as u64, &emb)?;
         }
 
-        self.get_record(id)?
-            .ok_or_else(|| MemoryError::NotFound(id.to_string()))
+        Ok(updated)
     }
 
     /// Supersede an older record with a newer one (temporal contradiction/update handling).
@@ -395,15 +352,35 @@ impl MemoryEngine {
         replacement: NewMemory,
         reason: &str,
     ) -> Result<MemoryRecord> {
-        let old = self
-            .get_record(old_id)?
-            .ok_or_else(|| MemoryError::NotFound(old_id.to_string()))?;
-        let new_rec = self.write_record(replacement)?;
-        let now = Utc::now();
-        let actor_json = serde_json::to_string(&new_rec.actor)?;
+        Self::enforce_write_policy(&replacement)?;
+        let emb = self.embedder.embed(&replacement.content)?;
+        let emb_ver = self.embedder.version().to_string();
+        let actor_json = serde_json::to_string(&replacement.actor)?;
 
-        let mut conn = self.conn.lock().expect("conn mutex poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let old = get_record_in_conn(&tx, old_id)?
+            .ok_or_else(|| MemoryError::NotFound(old_id.to_string()))?;
+        if old.access_class == AccessClass::ImmutableFoundation
+            && !matches!(replacement.actor, Actor::User)
+        {
+            return Err(MemoryError::PolicyViolation(
+                "only User may supersede ImmutableFoundation records".to_string(),
+            ));
+        }
+
+        let now = Utc::now();
+        let (new_rec, new_vkey) =
+            write_or_get_idempotent_in_tx(&tx, replacement, &actor_json, emb_ver, now)?;
+        let Some(vk) = new_vkey else {
+            tx.commit()?;
+            return Ok(new_rec);
+        };
+
         tx.execute(
             "UPDATE memory_records
              SET verification_status = 'superseded', valid_until = ?1, superseded_by = ?2, revision = ?3
@@ -427,29 +404,189 @@ impl MemoryEngine {
                 now.to_rfc3339(),
             ],
         )?;
+        tx.execute(
+            "INSERT INTO memory_edges (from_id, to_id, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                new_rec.id.to_string(),
+                old_id.to_string(),
+                EdgeKind::Supersedes.as_str(),
+                now.to_rfc3339(),
+            ],
+        )?;
         tx.commit()?;
         drop(conn);
 
-        self.add_edge(new_rec.id, old_id, EdgeKind::Supersedes)?;
+        #[allow(clippy::cast_sign_loss)]
+        self.vectors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upsert(vk as u64, &emb)?;
+
+        let mut graph = self
+            .graph
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        graph.ensure_node(new_rec.id);
+        graph.add_edge(new_rec.id, old_id, EdgeKind::Supersedes);
         Ok(new_rec)
+    }
+
+    /// Supersede all active (`verification_status != 'superseded'`) records matching `subject_key`.
+    pub fn supersede_by_subject_key(&self, subject_key: &str, now: DateTime<Utc>) -> Result<usize> {
+        self.supersede_by_subject_key_excluding(subject_key, None, now)
+    }
+
+    /// Supersede all active (`verification_status != 'superseded'`) records matching `subject_key`,
+    /// excluding any records whose `idempotency_key` starts with `exclude_idempotency_prefix`.
+    pub fn supersede_by_subject_key_excluding(
+        &self,
+        subject_key: &str,
+        exclude_idempotency_prefix: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let matching: Vec<(String, String, String, u64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, content, actor_json, revision, idempotency_key
+                 FROM memory_records
+                 WHERE subject_key = ?1
+                   AND verification_status != 'superseded'
+                   AND access_class != 'immutable_foundation'
+                 LIMIT 10000",
+            )?;
+            let rows = stmt.query_map(params![subject_key], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, u64>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            let mut filtered = Vec::new();
+            for row in rows {
+                let (id_str, content, actor_json, rev, idem) = row?;
+                if let (Some(prefix), Some(key)) = (exclude_idempotency_prefix, idem.as_deref()) {
+                    if key.starts_with(prefix) {
+                        continue;
+                    }
+                }
+                filtered.push((id_str, content, actor_json, rev));
+            }
+            filtered
+        };
+
+        if matching.is_empty() {
+            return Ok(0);
+        }
+
+        let now_rfc3339 = now.to_rfc3339();
+        for (id_str, content, actor_json, rev) in &matching {
+            tx.execute(
+                "UPDATE memory_records
+                 SET verification_status = 'superseded', valid_until = ?1, revision = ?2
+                 WHERE id = ?3",
+                params![now_rfc3339, Revision(*rev).next().0, id_str],
+            )?;
+            tx.execute(
+                "INSERT INTO memory_audit (memory_id, action, actor_json, before_content, after_content, reason, recorded_at)
+                 VALUES (?1, 'supersede', ?2, ?3, NULL, 'superseded by subject_key update', ?4)",
+                params![id_str, actor_json, content, now_rfc3339],
+            )?;
+        }
+        tx.commit()?;
+        Ok(matching.len())
+    }
+
+    /// Scan active records (`verification_status != 'superseded'`) whose content mentions
+    /// lacking permission to pursue independent projects and mark them `Superseded`
+    /// while preserving full record and audit history.
+    pub fn supersede_obsolete_permission_denials(&self, now: DateTime<Utc>) -> Result<usize> {
+        const OBSOLETE_PHRASES: &[&str] = &[
+            "lack permission",
+            "lacks permission",
+            "not permitted to pursue",
+            "cannot pursue independent projects",
+            "without a fresh request",
+        ];
+
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let candidates: Vec<(String, String, String, u64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, content, actor_json, revision
+                 FROM memory_records
+                 WHERE verification_status != 'superseded'
+                   AND access_class != 'immutable_foundation'
+                 LIMIT 10000",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, u64>(3)?,
+                ))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        let mut matching = Vec::new();
+        for (id_str, content, actor_json, rev) in candidates {
+            let lower = content.to_ascii_lowercase();
+            if OBSOLETE_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+                matching.push((id_str, content, actor_json, rev));
+            }
+        }
+
+        if matching.is_empty() {
+            return Ok(0);
+        }
+
+        let now_rfc3339 = now.to_rfc3339();
+        for (id_str, content, actor_json, rev) in &matching {
+            tx.execute(
+                "UPDATE memory_records
+                 SET verification_status = 'superseded', valid_until = ?1, revision = ?2
+                 WHERE id = ?3",
+                params![now_rfc3339, Revision(*rev).next().0, id_str],
+            )?;
+            tx.execute(
+                "INSERT INTO memory_audit (memory_id, action, actor_json, before_content, after_content, reason, recorded_at)
+                 VALUES (?1, 'supersede', ?2, ?3, NULL, 'superseded obsolete permission denial', ?4)",
+                params![id_str, actor_json, content, now_rfc3339],
+            )?;
+        }
+        tx.commit()?;
+
+        Ok(matching.len())
     }
 
     /// Delete a memory record and propagate cleanup across `SQLite`, `USearch`, and `petgraph`.
     pub fn delete_record(&self, id: RecordId, actor: &Actor, reason: &str) -> Result<()> {
-        let existing = self
-            .get_record(id)?
-            .ok_or_else(|| MemoryError::NotFound(id.to_string()))?;
+        let actor_json = serde_json::to_string(actor)?;
+        let now = Utc::now();
+
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing =
+            get_record_in_conn(&tx, id)?.ok_or_else(|| MemoryError::NotFound(id.to_string()))?;
         if existing.access_class == AccessClass::ImmutableFoundation && *actor != Actor::User {
             return Err(MemoryError::PolicyViolation(
                 "only User may delete ImmutableFoundation records".to_string(),
             ));
         }
 
-        let actor_json = serde_json::to_string(actor)?;
-        let now = Utc::now();
-
-        let mut conn = self.conn.lock().expect("conn mutex poisoned");
-        let tx = conn.transaction()?;
         let vkey: Option<i64> = tx
             .query_row(
                 "SELECT vector_key FROM vector_mappings WHERE memory_id = ?1",
@@ -479,19 +616,23 @@ impl MemoryEngine {
             #[allow(clippy::cast_sign_loss)]
             self.vectors
                 .lock()
-                .expect("vectors mutex poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(vk as u64)?;
         }
+
         self.graph
             .lock()
-            .expect("graph mutex poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove_node(id);
         Ok(())
     }
 
     /// Add a durable relationship edge in `SQLite` and `petgraph`.
     pub fn add_edge(&self, from: RecordId, to: RecordId, kind: EdgeKind) -> Result<()> {
-        let conn = self.conn.lock().expect("conn mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO memory_edges (from_id, to_id, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -504,7 +645,7 @@ impl MemoryEngine {
         drop(conn);
         self.graph
             .lock()
-            .expect("graph mutex poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .add_edge(from, to, kind);
         Ok(())
     }
@@ -518,17 +659,60 @@ impl MemoryEngine {
         include_superseded: bool,
         at_time: Option<DateTime<Utc>>,
     ) -> Result<Vec<MemorySearchHit>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let q_vec = self.embedder.embed(query)?;
-        let raw_matches = self
-            .vectors
-            .lock()
-            .expect("vectors mutex poisoned")
-            .search(&q_vec, (limit * 4).max(16))?;
+        let k = limit.saturating_mul(8).max(32);
+        let (raw_matches, total_vectors) = {
+            let vectors = self
+                .vectors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (vectors.search(&q_vec, k)?, vectors.len())
+        };
 
+        let hits = self.filter_search_matches(
+            &raw_matches,
+            limit,
+            max_access,
+            include_superseded,
+            at_time,
+        )?;
+        if hits.len() < limit && total_vectors > k {
+            let widened = {
+                let vectors = self
+                    .vectors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                vectors.search(&q_vec, total_vectors)?
+            };
+            return self.filter_search_matches(
+                &widened,
+                limit,
+                max_access,
+                include_superseded,
+                at_time,
+            );
+        }
+        Ok(hits)
+    }
+
+    fn filter_search_matches(
+        &self,
+        raw_matches: &[(u64, f32)],
+        limit: usize,
+        max_access: AccessClass,
+        include_superseded: bool,
+        at_time: Option<DateTime<Utc>>,
+    ) -> Result<Vec<MemorySearchHit>> {
         let mut hits = Vec::new();
-        for (vkey, score) in raw_matches {
+        for &(vkey, score) in raw_matches {
             let mem_id: Option<String> = {
-                let conn = self.conn.lock().expect("conn mutex poisoned");
+                let conn = self
+                    .conn
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 #[allow(clippy::cast_possible_wrap)]
                 conn.query_row(
                     "SELECT memory_id FROM vector_mappings WHERE vector_key = ?1",
@@ -566,7 +750,7 @@ impl MemoryEngine {
             let neighbors = self
                 .graph
                 .lock()
-                .expect("graph mutex poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .neighbors_within_hops(rec.id, 1);
             hits.push(MemorySearchHit {
                 record: rec,
@@ -583,34 +767,42 @@ impl MemoryEngine {
     /// Rebuild the `USearch` vector index from `SQLite` durable records (e.g. after index
     /// corruption or embedding model version upgrade).
     pub fn reindex_vectors(&self) -> Result<usize> {
-        let records = self.list_all_records()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut vectors = self
+            .vectors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let records = list_all_records_in_conn(&tx)?;
         let new_index = VectorIndex::new(self.embedder.dimensions(), records.len().max(64))?;
         let new_ver = self.embedder.version().to_string();
 
         let mut count = 0usize;
         for rec in &records {
-            let vkey: Option<i64> = {
-                let conn = self.conn.lock().expect("conn mutex poisoned");
-                conn.query_row(
+            let vkey: Option<i64> = tx
+                .query_row(
                     "SELECT vector_key FROM vector_mappings WHERE memory_id = ?1",
                     params![rec.id.to_string()],
                     |r| r.get(0),
                 )
-                .optional()?
-            };
+                .optional()?;
             if let Some(vk) = vkey {
                 let emb = self.embedder.embed(&rec.content)?;
                 #[allow(clippy::cast_sign_loss)]
                 new_index.upsert(vk as u64, &emb)?;
-                let conn = self.conn.lock().expect("conn mutex poisoned");
-                conn.execute(
+                tx.execute(
                     "UPDATE memory_records SET embedding_version = ?1 WHERE id = ?2",
                     params![new_ver, rec.id.to_string()],
                 )?;
                 count += 1;
             }
         }
-        *self.vectors.lock().expect("vectors mutex poisoned") = new_index;
+        tx.commit()?;
+        *vectors = new_index;
         Ok(count)
     }
 
@@ -660,7 +852,10 @@ impl MemoryEngine {
 
     /// Publish bounded active memory signals (contradictions & unresolved items) for the supervisor.
     pub fn collect_active_signals(&self, max_signals: usize) -> Result<Vec<MemorySignal>> {
-        let conn = self.conn.lock().expect("conn mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT subject_key, GROUP_CONCAT(id, ',')
              FROM memory_records
@@ -691,7 +886,10 @@ impl MemoryEngine {
     /// Create a hot `SQLite` backup at `dest_path`.
     pub fn backup_to(&self, dest_path: &Path) -> Result<()> {
         let mut dst = Connection::open(dest_path)?;
-        let src = self.conn.lock().expect("conn mutex poisoned");
+        let src = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bk = backup::Backup::new(&src, &mut dst)?;
         bk.run_to_completion(100, std::time::Duration::from_millis(5), None)?;
         Ok(())
@@ -699,14 +897,20 @@ impl MemoryEngine {
 
     /// Verify `SQLite` integrity (`PRAGMA quick_check`).
     pub fn integrity_check(&self) -> Result<bool> {
-        let conn = self.conn.lock().expect("conn mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let res: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         Ok(res == "ok")
     }
 
     /// Count audit log entries for `memory_id`.
     pub fn audit_count(&self, memory_id: RecordId) -> Result<usize> {
-        let conn = self.conn.lock().expect("conn mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let count: usize = conn.query_row(
             "SELECT COUNT(*) FROM memory_audit WHERE memory_id = ?1",
             params![memory_id.to_string()],
@@ -718,25 +922,17 @@ impl MemoryEngine {
     /// Number of indexed vectors currently in `USearch`.
     #[must_use]
     pub fn vector_count(&self) -> usize {
-        self.vectors.lock().expect("vectors mutex poisoned").len()
-    }
-
-    fn list_all_records(&self) -> Result<Vec<MemoryRecord>> {
-        let conn = self.conn.lock().expect("conn mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, memory_class, content, subject_key, actor_json, source_provenance,
-                    untrusted_source, observed_at, valid_from, valid_until, confidence,
-                    verification_status, access_class, revision, superseded_by, embedding_version,
-                    project_id, event_id, idempotency_key
-             FROM memory_records",
-        )?;
-        let rows = stmt.query_map([], row_to_record)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(MemoryError::from)
+        self.vectors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     fn list_by_class(&self, class: MemoryClass, limit: usize) -> Result<Vec<MemoryRecord>> {
-        let conn = self.conn.lock().expect("conn mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT id, memory_class, content, subject_key, actor_json, source_provenance,
                     untrusted_source, observed_at, valid_from, valid_until, confidence,
@@ -748,6 +944,106 @@ impl MemoryEngine {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(MemoryError::from)
     }
+}
+
+fn write_or_get_idempotent_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    input: NewMemory,
+    actor_json: &str,
+    emb_ver: String,
+    now: DateTime<Utc>,
+) -> Result<(MemoryRecord, Option<i64>)> {
+    if let Some(ref key) = input.idempotency_key {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM memory_records WHERE idempotency_key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id_str) = existing {
+            let uuid = Uuid::parse_str(&id_str)
+                .map_err(|e| MemoryError::NotFound(format!("invalid uuid '{id_str}': {e}")))?;
+            let rec = get_record_in_conn(tx, RecordId(uuid))?
+                .ok_or_else(|| MemoryError::NotFound(id_str))?;
+            return Ok((rec, None));
+        }
+    }
+
+    let id = RecordId::new();
+    tx.execute(
+        "INSERT INTO memory_records (
+            id, memory_class, content, subject_key, actor_json, source_provenance,
+            untrusted_source, observed_at, valid_from, valid_until, confidence,
+            verification_status, access_class, revision, superseded_by, embedding_version,
+            project_id, event_id, idempotency_key
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, ?15, ?16, ?17, ?18)",
+        params![
+            id.to_string(),
+            input.memory_class.as_str(),
+            input.content,
+            input.subject_key,
+            actor_json,
+            input.source_provenance,
+            i32::from(input.untrusted_source),
+            input.observed_at.to_rfc3339(),
+            input.valid_from.map(|d| d.to_rfc3339()),
+            input.valid_until.map(|d| d.to_rfc3339()),
+            input.confidence,
+            input.verification_status.as_str(),
+            input.access_class.as_str(),
+            Revision::INITIAL.0,
+            emb_ver,
+            input.project_id.map(|p| p.to_string()),
+            input.event_id.map(|e| e.to_string()),
+            input.idempotency_key,
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO vector_mappings (memory_id) VALUES (?1)",
+        params![id.to_string()],
+    )?;
+    let vkey = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO memory_audit (memory_id, action, actor_json, before_content, after_content, reason, recorded_at)
+         VALUES (?1, 'create', ?2, NULL, ?3, ?4, ?5)",
+        params![
+            id.to_string(),
+            actor_json,
+            input.content,
+            input.source_provenance,
+            now.to_rfc3339(),
+        ],
+    )?;
+    Ok((build_memory_record(id, input, emb_ver), Some(vkey)))
+}
+
+fn get_record_in_conn(conn: &Connection, id: RecordId) -> Result<Option<MemoryRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, memory_class, content, subject_key, actor_json, source_provenance,
+                untrusted_source, observed_at, valid_from, valid_until, confidence,
+                verification_status, access_class, revision, superseded_by, embedding_version,
+                project_id, event_id, idempotency_key
+         FROM memory_records WHERE id = ?1",
+    )?;
+    let rec = stmt
+        .query_row(params![id.to_string()], row_to_record)
+        .optional()?;
+    Ok(rec)
+}
+
+fn list_all_records_in_conn(conn: &Connection) -> Result<Vec<MemoryRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, memory_class, content, subject_key, actor_json, source_provenance,
+                untrusted_source, observed_at, valid_from, valid_until, confidence,
+                verification_status, access_class, revision, superseded_by, embedding_version,
+                project_id, event_id, idempotency_key
+         FROM memory_records
+         LIMIT 10000",
+    )?;
+    let rows = stmt.query_map([], row_to_record)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(MemoryError::from)
 }
 
 fn build_memory_record(id: RecordId, input: NewMemory, embedding_version: String) -> MemoryRecord {
@@ -792,14 +1088,28 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
     let parse_dt = |s: &str| {
         DateTime::parse_from_rfc3339(s).map_or_else(|_| Utc::now(), |d| d.with_timezone(&Utc))
     };
-    let parse_id = |s: &str| Uuid::parse_str(s).map(RecordId).unwrap_or_default();
+    let parse_id = |col: usize, s: &str| -> rusqlite::Result<RecordId> {
+        Uuid::parse_str(s).map(RecordId).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(e))
+        })
+    };
+    let from_db_err = |col: usize, kind: &str, val: &str| {
+        rusqlite::Error::FromSqlConversionFailure(
+            col,
+            rusqlite::types::Type::Text,
+            format!("invalid {kind}: {val}").into(),
+        )
+    };
 
     Ok(MemoryRecord {
-        id: parse_id(&id_str),
-        memory_class: MemoryClass::from_db_str(&class_str).unwrap_or(MemoryClass::Episodic),
+        id: parse_id(0, &id_str)?,
+        memory_class: MemoryClass::from_db_str(&class_str)
+            .ok_or_else(|| from_db_err(1, "memory_class", &class_str))?,
         content: r.get(2)?,
         subject_key: r.get(3)?,
-        actor: serde_json::from_str(&actor_json).unwrap_or(Actor::System),
+        actor: serde_json::from_str(&actor_json).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+        })?,
         source_provenance: r.get(5)?,
         untrusted_source: untrusted_i != 0,
         observed_at: parse_dt(&obs_str),
@@ -807,13 +1117,14 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
         valid_until: valid_until_str.as_deref().map(parse_dt),
         confidence: r.get(10)?,
         verification_status: VerificationStatus::from_db_str(&ver_str)
-            .unwrap_or(VerificationStatus::Unverified),
-        access_class: AccessClass::from_db_str(&acc_str).unwrap_or(AccessClass::Internal),
+            .ok_or_else(|| from_db_err(11, "verification_status", &ver_str))?,
+        access_class: AccessClass::from_db_str(&acc_str)
+            .ok_or_else(|| from_db_err(12, "access_class", &acc_str))?,
         revision: Revision(rev_u),
-        superseded_by: sup_str.as_deref().map(parse_id),
+        superseded_by: sup_str.as_deref().map(|s| parse_id(14, s)).transpose()?,
         embedding_version: r.get(15)?,
-        project_id: proj_str.as_deref().map(parse_id),
-        event_id: ev_str.as_deref().map(parse_id),
+        project_id: proj_str.as_deref().map(|s| parse_id(16, s)).transpose()?,
+        event_id: ev_str.as_deref().map(|s| parse_id(17, s)).transpose()?,
         idempotency_key: r.get(18)?,
     })
 }
@@ -1006,5 +1317,121 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(summary.memory_class, MemoryClass::ReflectiveProject);
+    }
+
+    #[test]
+    fn supersedes_obsolete_permission_denials_and_excludes_from_default_search() {
+        let engine = MemoryEngine::open_in_memory(test_embedder()).unwrap();
+        let now = Utc::now();
+
+        let denial1 = engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Episodic,
+                content:
+                    "Clara cannot pursue independent projects without a fresh request from David."
+                        .into(),
+                subject_key: Some("old_policy_1".into()),
+                actor: Actor::Clara,
+                source_provenance: "legacy_session".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.9,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        let denial2 = engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Semantic,
+                content: "I lack permission and am not permitted to pursue autonomous research."
+                    .into(),
+                subject_key: Some("old_policy_2".into()),
+                actor: Actor::Clara,
+                source_provenance: "legacy_session".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.9,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        let active = engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Semantic,
+                content: "Clara builds pure Rust systems and inspects UTO task graphs.".into(),
+                subject_key: Some("rust_focus".into()),
+                actor: Actor::Clara,
+                source_provenance: "current_session".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.95,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        let count = engine.supersede_obsolete_permission_denials(now).unwrap();
+        assert_eq!(count, 2);
+
+        // Idempotent on second pass
+        assert_eq!(
+            engine.supersede_obsolete_permission_denials(now).unwrap(),
+            0
+        );
+
+        // History is preserved (not deleted) and marked Superseded
+        let d1 = engine.get_record(denial1.id).unwrap().unwrap();
+        let d2 = engine.get_record(denial2.id).unwrap().unwrap();
+        assert_eq!(d1.verification_status, VerificationStatus::Superseded);
+        assert_eq!(d2.verification_status, VerificationStatus::Superseded);
+        assert_eq!(engine.audit_count(denial1.id).unwrap(), 2);
+
+        // Default semantic search (include_superseded = false) excludes superseded denials
+        let default_hits = engine
+            .search_semantic(
+                "independent projects permission",
+                10,
+                AccessClass::Internal,
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(default_hits
+            .iter()
+            .all(|h| h.record.id != denial1.id && h.record.id != denial2.id));
+
+        // Explicit include_superseded = true still finds them
+        let all_hits = engine
+            .search_semantic(
+                "independent projects permission",
+                10,
+                AccessClass::Internal,
+                true,
+                None,
+            )
+            .unwrap();
+        assert!(all_hits.iter().any(|h| h.record.id == denial1.id));
+        assert!(all_hits.iter().any(|h| h.record.id == denial2.id));
+
+        // Unrelated active record remains active and searchable
+        let active_rec = engine.get_record(active.id).unwrap().unwrap();
+        assert_eq!(active_rec.verification_status, VerificationStatus::Verified);
     }
 }

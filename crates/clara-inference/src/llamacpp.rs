@@ -26,6 +26,7 @@ use crate::types::{
 
 /// Configuration for launching or connecting to `llama-server`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct LlamaCppConfig {
     /// Path to the `llama-server` binary.
     pub binary_path: PathBuf,
@@ -47,8 +48,40 @@ pub struct LlamaCppConfig {
     pub n_gpu_layers: i32,
     /// Number of server slots (`--parallel`).
     pub parallel: usize,
+    /// Enable Flash Attention (`-fa on/off`).
+    #[serde(default = "default_true")]
+    pub flash_attention: bool,
+    /// Enable unified KV cache across parallel slots (`--kv-unified`).
+    #[serde(default)]
+    pub kv_unified: bool,
+    /// KV cache key quantization (`-ctk`, e.g. `"f16"`, `"q8_0"`, `"q4_0"`).
+    #[serde(default = "default_kv_type")]
+    pub cache_type_k: String,
+    /// KV cache value quantization (`-ctv`, e.g. `"f16"`, `"q8_0"`, `"q4_0"`).
+    #[serde(default = "default_kv_type")]
+    pub cache_type_v: String,
+    /// Enable `GGML_CUDA_GRAPH_OPT=1` environment flag.
+    #[serde(default = "default_true")]
+    pub cuda_graph_opt: bool,
+    /// Optional CPU thread count (`--threads`).
+    #[serde(default)]
+    pub threads: Option<usize>,
+    /// Optional prompt-processing batch size (`--batch-size`).
+    #[serde(default)]
+    pub batch_size: Option<usize>,
+    /// Optional physical micro-batch size (`--ubatch-size`).
+    #[serde(default)]
+    pub ubatch_size: Option<usize>,
     /// Maximum time to wait for `/health` on startup.
     pub startup_timeout: Duration,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_kv_type() -> String {
+    "q8_0".to_string()
 }
 
 impl LlamaCppConfig {
@@ -69,6 +102,14 @@ impl LlamaCppConfig {
             max_ctx,
             n_gpu_layers: 99,
             parallel: 1,
+            flash_attention: true,
+            kv_unified: false,
+            cache_type_k: "q8_0".to_string(),
+            cache_type_v: "q8_0".to_string(),
+            cuda_graph_opt: true,
+            threads: None,
+            batch_size: None,
+            ubatch_size: None,
             startup_timeout: Duration::from_secs(180),
         })
     }
@@ -267,7 +308,7 @@ impl LlamaCppBackend {
         Self {
             config: Mutex::new(config),
             child: Mutex::new(None),
-            http: reqwest::Client::new(),
+            http: build_http_client(),
             base_url: Mutex::new(base_url),
             external: false,
         }
@@ -291,12 +332,20 @@ impl LlamaCppBackend {
             max_ctx,
             n_gpu_layers: 99,
             parallel: 1,
+            flash_attention: true,
+            kv_unified: false,
+            cache_type_k: "q8_0".to_string(),
+            cache_type_v: "q8_0".to_string(),
+            cuda_graph_opt: true,
+            threads: None,
+            batch_size: None,
+            ubatch_size: None,
             startup_timeout: Duration::from_secs(30),
         };
         Self {
             config: Mutex::new(cfg),
             child: Mutex::new(None),
-            http: reqwest::Client::new(),
+            http: build_http_client(),
             base_url: Mutex::new(url),
             external: true,
         }
@@ -321,6 +370,7 @@ impl LlamaCppBackend {
 
     /// Start `llama-server` and wait until `/health` reports HTTP 200.
     /// Returns cold-load duration in milliseconds.
+    #[allow(clippy::too_many_lines)]
     pub async fn start(&self) -> Result<f64> {
         let cfg = self.config.lock().await.clone();
         std::fs::create_dir_all(&cfg.data_dir)
@@ -334,8 +384,12 @@ impl LlamaCppBackend {
         ) {
             cmd.env("LD_LIBRARY_PATH", ld_path);
         }
-        cmd.env("GGML_CUDA_GRAPH_OPT", "1")
-            .arg("--host")
+        if cfg.cuda_graph_opt {
+            cmd.env("GGML_CUDA_GRAPH_OPT", "1");
+        } else {
+            cmd.env("GGML_CUDA_GRAPH_OPT", "0");
+        }
+        cmd.arg("--host")
             .arg(host)
             .arg("--port")
             .arg(port)
@@ -348,19 +402,28 @@ impl LlamaCppBackend {
             .arg("--reasoning")
             .arg("off")
             .arg("-fa")
-            .arg("on")
+            .arg(if cfg.flash_attention { "on" } else { "off" })
             .arg("--backend-sampling")
             .arg("-ctk")
-            .arg("q8_0")
+            .arg(&cfg.cache_type_k)
             .arg("-ctv")
-            .arg("q8_0")
+            .arg(&cfg.cache_type_v)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
 
-        if cfg.parallel > 1 {
+        if cfg.kv_unified || cfg.parallel > 1 {
             cmd.arg("--kv-unified");
+        }
+        if let Some(threads) = cfg.threads {
+            cmd.arg("--threads").arg(threads.max(1).to_string());
+        }
+        if let Some(batch) = cfg.batch_size {
+            cmd.arg("--batch-size").arg(batch.max(1).to_string());
+        }
+        if let Some(ubatch) = cfg.ubatch_size {
+            cmd.arg("--ubatch-size").arg(ubatch.max(1).to_string());
         }
 
         if let Some(ref model) = cfg.model {
@@ -408,18 +471,25 @@ impl LlamaCppBackend {
                     u64::try_from(cfg.startup_timeout.as_millis()).unwrap_or(u64::MAX),
                 ));
             }
-            if let Ok(resp) = self.http.get(&health_url).send().await {
+            if let Ok(Ok(resp)) =
+                tokio::time::timeout(Duration::from_secs(2), self.http.get(&health_url).send())
+                    .await
+            {
                 if resp.status().is_success() {
                     let load_ms = started.elapsed().as_secs_f64() * 1000.0;
                     info!(load_ms = format_args!("{load_ms:.1}"), "llama-server ready");
                     return Ok(load_ms);
                 }
             }
-            if let Some(ref mut ch) = *self.child.lock().await {
-                if let Ok(Some(status)) = ch.try_wait() {
-                    return Err(InferenceError::Process(format!(
-                        "llama-server exited prematurely with {status}"
-                    )));
+            {
+                let mut guard = self.child.lock().await;
+                if let Some(ref mut ch) = *guard {
+                    if let Ok(Some(status)) = ch.try_wait() {
+                        *guard = None;
+                        return Err(InferenceError::Process(format!(
+                            "llama-server exited prematurely with {status}"
+                        )));
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -443,6 +513,8 @@ impl LlamaCppBackend {
         messages: &[ChatMessage],
         timeout: Duration,
     ) -> Result<ChatTokenCount> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         let base = self.base_url.lock().await.clone();
         let max_ctx = self.config.lock().await.max_ctx;
 
@@ -451,21 +523,15 @@ impl LlamaCppBackend {
             .post(format!("{base}/apply-template"))
             .json(&serde_json::json!({ "messages": messages }))
             .send();
-        let apply_resp = tokio::time::timeout(timeout, apply_req)
+        let apply_resp = tokio::time::timeout_at(deadline, apply_req)
             .await
-            .map_err(|_| {
-                InferenceError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
-            })??;
+            .map_err(|_| InferenceError::Timeout(timeout_ms))??;
 
         if apply_resp.status().is_success() {
             let templated =
-                tokio::time::timeout(timeout, apply_resp.json::<ApplyTemplateResponse>())
+                tokio::time::timeout_at(deadline, apply_resp.json::<ApplyTemplateResponse>())
                     .await
-                    .map_err(|_| {
-                        InferenceError::Timeout(
-                            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                        )
-                    })??;
+                    .map_err(|_| InferenceError::Timeout(timeout_ms))??;
             let tok_req = self
                 .http
                 .post(format!("{base}/tokenize"))
@@ -474,29 +540,23 @@ impl LlamaCppBackend {
                     "add_special": false,
                 }))
                 .send();
-            let tok_resp = tokio::time::timeout(timeout, tok_req).await.map_err(|_| {
-                InferenceError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
-            })??;
+            let tok_resp = tokio::time::timeout_at(deadline, tok_req)
+                .await
+                .map_err(|_| InferenceError::Timeout(timeout_ms))??;
             let status = tok_resp.status();
             if !status.is_success() {
-                let message = tokio::time::timeout(timeout, tok_resp.text())
+                let message = tokio::time::timeout_at(deadline, tok_resp.text())
                     .await
-                    .map_err(|_| {
-                        InferenceError::Timeout(
-                            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                        )
-                    })?
+                    .map_err(|_| InferenceError::Timeout(timeout_ms))?
                     .unwrap_or_default();
                 return Err(InferenceError::Engine {
                     status: status.as_u16(),
                     message,
                 });
             }
-            let tokenized = tokio::time::timeout(timeout, tok_resp.json::<TokenizeResponse>())
+            let tokenized = tokio::time::timeout_at(deadline, tok_resp.json::<TokenizeResponse>())
                 .await
-                .map_err(|_| {
-                    InferenceError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
-                })??;
+                .map_err(|_| InferenceError::Timeout(timeout_ms))??;
             return Ok(ChatTokenCount {
                 prompt_tokens: tokenized.tokens.len(),
                 max_context_tokens: max_ctx,
@@ -504,11 +564,9 @@ impl LlamaCppBackend {
         }
 
         let status = apply_resp.status();
-        let message = tokio::time::timeout(timeout, apply_resp.text())
+        let message = tokio::time::timeout_at(deadline, apply_resp.text())
             .await
-            .map_err(|_| {
-                InferenceError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
-            })?
+            .map_err(|_| InferenceError::Timeout(timeout_ms))?
             .unwrap_or_default();
         Err(InferenceError::Engine {
             status: status.as_u16(),
@@ -522,15 +580,20 @@ impl LlamaCppBackend {
             return Err(InferenceError::NotLoaded);
         }
         let base = self.base_url.lock().await.clone();
-        let resp = self.http.get(format!("{base}/health")).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(InferenceError::Engine {
-                status: status.as_u16(),
-                message: resp.text().await.unwrap_or_default(),
-            });
-        }
-        let raw: LlamaHealthRaw = resp.json().await?;
+        let url = format!("{base}/health");
+        let raw: LlamaHealthRaw = tokio::time::timeout(Duration::from_secs(5), async {
+            let resp = self.http.get(&url).send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(InferenceError::Engine {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                });
+            }
+            Ok(resp.json::<LlamaHealthRaw>().await?)
+        })
+        .await
+        .map_err(|_| InferenceError::Timeout(5_000))??;
         let cfg = self.config.lock().await;
         Ok(EngineHealth {
             status: raw.status,
@@ -554,18 +617,16 @@ impl LlamaCppBackend {
             return Err(InferenceError::NotLoaded);
         }
         let base = self.base_url.lock().await.clone();
-        let resp = self.http.get(format!("{base}/slots")).send().await?;
-        if !resp.status().is_success() {
-            return Ok(EngineTelemetry {
-                in_flight_requests: 0,
-                kv_free_pages: 0,
-                kv_utilization_ratio: 0.0,
-                radix_cached_pages: 0,
-                radix_hit_rate: 0.0,
-                speculative_mean_tokens_per_step: 1.0,
-            });
-        }
-        let slots: Vec<LlamaSlotRaw> = resp.json().await.unwrap_or_default();
+        let url = format!("{base}/slots");
+        let slots: Vec<LlamaSlotRaw> = tokio::time::timeout(Duration::from_secs(5), async {
+            let resp = self.http.get(&url).send().await?;
+            if !resp.status().is_success() {
+                return Ok::<_, InferenceError>(Vec::new());
+            }
+            Ok(resp.json::<Vec<LlamaSlotRaw>>().await.unwrap_or_default())
+        })
+        .await
+        .map_err(|_| InferenceError::Timeout(5_000))??;
         Ok(telemetry_from_slots(&slots))
     }
 
@@ -614,33 +675,46 @@ impl LlamaCppBackend {
         };
 
         let started = Instant::now();
-        let send_fut = self
-            .http
-            .post(format!("{base}/v1/chat/completions"))
-            .json(&body)
-            .send();
-
-        let resp = tokio::select! {
-            _ = cancel_rx.changed() => {
-                return Err(InferenceError::Cancelled);
-            }
-            () = tokio::time::sleep(req.timeout) => {
-                return Err(InferenceError::Timeout(
-                    u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
-                ));
-            }
-            res = send_fut => res?,
-        };
+        let mut cancel_closed = false;
+        let timeout_sleep = tokio::time::sleep(req.timeout);
+        tokio::pin!(timeout_sleep);
+        let resp = await_with_cancel_and_timeout(
+            self.http
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&body)
+                .send(),
+            &mut cancel_rx,
+            &mut cancel_closed,
+            timeout_sleep.as_mut(),
+            req.timeout,
+        )
+        .await??;
 
         let status = resp.status();
         if !status.is_success() {
+            let message = await_with_cancel_and_timeout(
+                resp.text(),
+                &mut cancel_rx,
+                &mut cancel_closed,
+                timeout_sleep.as_mut(),
+                req.timeout,
+            )
+            .await?
+            .unwrap_or_default();
             return Err(InferenceError::Engine {
                 status: status.as_u16(),
-                message: resp.text().await.unwrap_or_default(),
+                message,
             });
         }
 
-        let parsed: OpenAiResponse = resp.json().await?;
+        let parsed: OpenAiResponse = await_with_cancel_and_timeout(
+            resp.json::<OpenAiResponse>(),
+            &mut cancel_rx,
+            &mut cancel_closed,
+            timeout_sleep.as_mut(),
+            req.timeout,
+        )
+        .await??;
         let total_ms = started.elapsed().as_secs_f64() * 1000.0;
         let choice = parsed
             .choices
@@ -707,30 +781,32 @@ impl LlamaCppBackend {
         };
 
         let started = Instant::now();
+        let mut cancel_closed = false;
         let timeout_sleep = tokio::time::sleep(req.timeout);
         tokio::pin!(timeout_sleep);
-        let send_fut = self
-            .http
-            .post(format!("{base}/v1/chat/completions"))
-            .json(&body)
-            .send();
-        let resp = tokio::select! {
-            _ = cancel_rx.changed() => return Err(InferenceError::Cancelled),
-            () = &mut timeout_sleep => return Err(InferenceError::Timeout(
-                u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
-            )),
-            result = send_fut => result?,
-        };
+        let resp = await_with_cancel_and_timeout(
+            self.http
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&body)
+                .send(),
+            &mut cancel_rx,
+            &mut cancel_closed,
+            timeout_sleep.as_mut(),
+            req.timeout,
+        )
+        .await??;
 
         let status = resp.status();
         if !status.is_success() {
-            let message = tokio::select! {
-                _ = cancel_rx.changed() => return Err(InferenceError::Cancelled),
-                () = &mut timeout_sleep => return Err(InferenceError::Timeout(
-                    u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
-                )),
-                result = resp.text() => result.unwrap_or_default(),
-            };
+            let message = await_with_cancel_and_timeout(
+                resp.text(),
+                &mut cancel_rx,
+                &mut cancel_closed,
+                timeout_sleep.as_mut(),
+                req.timeout,
+            )
+            .await?
+            .unwrap_or_default();
             return Err(InferenceError::Engine {
                 status: status.as_u16(),
                 message,
@@ -740,35 +816,35 @@ impl LlamaCppBackend {
         let mut stream = resp.bytes_stream();
         let mut buf = Vec::new();
         let mut state = StreamState::default();
-        loop {
-            let next_bytes = tokio::select! {
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        warn!("streaming inference cancelled");
-                        return Err(InferenceError::Cancelled);
-                    }
-                    continue;
+        'stream: loop {
+            let next_bytes = await_with_cancel_and_timeout(
+                stream.next(),
+                &mut cancel_rx,
+                &mut cancel_closed,
+                timeout_sleep.as_mut(),
+                req.timeout,
+            )
+            .await
+            .inspect_err(|e| {
+                if matches!(e, InferenceError::Cancelled) {
+                    warn!("streaming inference cancelled");
                 }
-                () = &mut timeout_sleep => {
-                    return Err(InferenceError::Timeout(
-                        u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
-                    ));
-                }
-                item = stream.next() => item,
-            };
+            })?;
 
             let Some(chunk_res) = next_bytes else {
-                break;
+                if !buf.is_empty() {
+                    let line = String::from_utf8_lossy(&buf).trim().to_string();
+                    let _ = process_sse_line(&line, started, &mut state, &mut on_delta);
+                    check_stream_limit(state.full_text.len(), MAX_STREAM_TEXT_BYTES)?;
+                }
+                break 'stream;
             };
             let bytes = chunk_res?;
             buf.extend_from_slice(&bytes);
+            check_stream_limit(buf.len(), MAX_STREAM_BUF_BYTES)?;
 
-            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                let line = String::from_utf8_lossy(&buf[..pos]).trim().to_string();
-                buf.drain(..=pos);
-                if process_sse_line(&line, started, &mut state, &mut on_delta) {
-                    break;
-                }
+            if drain_sse_lines(&mut buf, started, &mut state, &mut on_delta)? {
+                break 'stream;
             }
         }
 
@@ -780,6 +856,41 @@ impl LlamaCppBackend {
             state.full_text,
             state.finish_reason,
         ))
+    }
+}
+
+pub(crate) async fn await_with_cancel_and_timeout<F, T>(
+    fut: F,
+    cancel_rx: &mut watch::Receiver<bool>,
+    cancel_closed: &mut bool,
+    mut timeout_sleep: std::pin::Pin<&mut tokio::time::Sleep>,
+    timeout: Duration,
+) -> Result<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            res = cancel_rx.changed(), if !*cancel_closed => {
+                match res {
+                    Ok(()) => {
+                        if *cancel_rx.borrow() {
+                            return Err(InferenceError::Cancelled);
+                        }
+                    }
+                    Err(_) => {
+                        *cancel_closed = true;
+                    }
+                }
+            }
+            () = &mut timeout_sleep => {
+                return Err(InferenceError::Timeout(
+                    u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                ));
+            }
+            res = &mut fut => return Ok(res),
+        }
     }
 }
 
@@ -894,15 +1005,55 @@ fn read_proc_rss_kib(pid: u32) -> Option<u64> {
     None
 }
 
+const MAX_STREAM_BUF_BYTES: usize = 1024 * 1024;
+const MAX_STREAM_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
+fn check_stream_limit(len: usize, limit: usize) -> Result<()> {
+    if len > limit {
+        return Err(InferenceError::Engine {
+            status: 500,
+            message: "stream buffer limit exceeded".into(),
+        });
+    }
+    Ok(())
+}
+
+fn drain_sse_lines<F>(
+    buf: &mut Vec<u8>,
+    started: Instant,
+    state: &mut StreamState,
+    on_delta: &mut F,
+) -> Result<bool>
+where
+    F: FnMut(&TokenDelta),
+{
+    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+        let line = String::from_utf8_lossy(&buf[..pos]).trim().to_string();
+        buf.drain(..=pos);
+        let done = process_sse_line(&line, started, state, on_delta);
+        check_stream_limit(state.full_text.len(), MAX_STREAM_TEXT_BYTES)?;
+        if done {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 async fn query_nvidia_vram() -> (Option<u64>, Option<u64>) {
-    let out = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=memory.used,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .await;
-    let Ok(out) = out else {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=memory.used,memory.total",
+        "--format=csv,noheader,nounits",
+    ])
+    .kill_on_drop(true);
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
         return (None, None);
     };
     if !out.status.success() {

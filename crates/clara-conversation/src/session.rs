@@ -82,7 +82,42 @@ pub struct ConversationCoordinator {
     supervisor: Arc<Supervisor>,
     memory: Arc<MemoryEngine>,
     responder: Arc<dyn ChatResponder>,
-    active_work: Mutex<Option<ActiveWorkContext>>,
+    active_work: Arc<Mutex<Option<ActiveWorkContext>>>,
+    turn_lock: Mutex<()>,
+}
+
+struct PauseResetGuard {
+    active_work: Arc<Mutex<Option<ActiveWorkContext>>>,
+    armed: bool,
+}
+
+impl PauseResetGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PauseResetGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut guard) = self.active_work.try_lock() {
+            if let Some(ref mut ctx) = *guard {
+                ctx.paused_for_chat = false;
+            }
+        } else {
+            let active_work = Arc::clone(&self.active_work);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let mut guard = active_work.lock().await;
+                    if let Some(ref mut ctx) = *guard {
+                        ctx.paused_for_chat = false;
+                    }
+                });
+            }
+        }
+    }
 }
 
 impl ConversationCoordinator {
@@ -97,7 +132,8 @@ impl ConversationCoordinator {
             supervisor,
             memory,
             responder,
-            active_work: Mutex::new(None),
+            active_work: Arc::new(Mutex::new(None)),
+            turn_lock: Mutex::new(()),
         }
     }
 
@@ -135,13 +171,13 @@ impl ConversationCoordinator {
         if *cancel_rx.borrow() {
             return Err(ConversationError::Cancelled);
         }
+        let _turn_guard = self.turn_lock.lock().await;
         let now = Utc::now();
 
         // 1. Safe checkpoint pause
         let paused_title = {
             let mut guard = self.active_work.lock().await;
             if let Some(ref mut ctx) = *guard {
-                ctx.paused_for_chat = true;
                 self.supervisor.store().save_checkpoint(
                     ctx.work_id,
                     ctx.step,
@@ -149,17 +185,61 @@ impl ConversationCoordinator {
                         .to_string(),
                     now,
                 )?;
+                ctx.paused_for_chat = true;
                 Some((ctx.task_title.clone(), ctx.step))
             } else {
                 None
             }
         };
 
+        let mut pause_guard = PauseResetGuard {
+            active_work: Arc::clone(&self.active_work),
+            armed: paused_title.is_some(),
+        };
+
+        let res = self
+            .handle_user_turn_inner(user_text, cancel_rx, now, paused_title)
+            .await;
+
+        // 5. Resume paused autonomous work from exact checkpoint (even if reply/memory failed)
+        {
+            let mut guard = self.active_work.lock().await;
+            if let Some(ref mut ctx) = *guard {
+                ctx.paused_for_chat = false;
+                pause_guard.disarm();
+                if self.supervisor.state().await == LifecycleState::Suspended {
+                    let resume_res = self
+                        .supervisor
+                        .transition_to(LifecycleState::Idle, Some("resumed after chat"))
+                        .await;
+                    if res.is_ok() {
+                        resume_res?;
+                    }
+                }
+            } else {
+                pause_guard.disarm();
+            }
+        }
+
+        res
+    }
+
+    async fn handle_user_turn_inner(
+        &self,
+        user_text: &str,
+        cancel_rx: watch::Receiver<bool>,
+        now: chrono::DateTime<Utc>,
+        paused_title: Option<(String, u32)>,
+    ) -> Result<String> {
         // 2. Task-aware + memory continuity context
         let hits =
             self.memory
                 .search_semantic(user_text, 4, AccessClass::Internal, false, Some(now))?;
         let mut sys_ctx = String::from("You are Clara Pennington.");
+        sys_ctx.push_str("\n\n");
+        sys_ctx.push_str(&clara_core::authoritative_autonomy_policy_section(
+            &clara_core::AutonomyConfig::default(),
+        ));
         if let Some((ref title, step)) = paused_title {
             use std::fmt::Write as _;
             let _ = write!(
@@ -217,19 +297,6 @@ impl ConversationCoordinator {
             idempotency_key: None,
         })?;
 
-        // 5. Resume paused autonomous work from exact checkpoint
-        {
-            let mut guard = self.active_work.lock().await;
-            if let Some(ref mut ctx) = *guard {
-                ctx.paused_for_chat = false;
-                if self.supervisor.state().await == LifecycleState::Suspended {
-                    self.supervisor
-                        .transition_to(LifecycleState::Idle, Some("resumed after chat"))
-                        .await?;
-                }
-            }
-        }
-
         Ok(reply)
     }
 }
@@ -277,6 +344,7 @@ mod tests {
             .handle_user_turn("What are you working on?", rx)
             .await
             .unwrap();
+        assert!(reply.contains("AUTHORITATIVE AUTONOMY POLICY"));
         assert!(reply.contains("Benchmark UTO"));
         assert!(reply.contains("step 3"));
 

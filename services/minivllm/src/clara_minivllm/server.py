@@ -43,8 +43,20 @@ def create_app(worker: EngineWorker | None = None) -> FastAPI:
             yield
         else:
             model = os.environ.get("MINIVLLM_MODEL", "Qwen/Qwen3-0.6B")
-            max_ctx = int(os.environ.get("MINIVLLM_MAX_CTX", "4096"))
-            gpu_util = float(os.environ.get("MINIVLLM_GPU_MEM_UTIL", "0.75"))
+            max_ctx_raw = os.environ.get("MINIVLLM_MAX_CTX", "4096")
+            try:
+                max_ctx = int(max_ctx_raw)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid MINIVLLM_MAX_CTX={max_ctx_raw!r}: must be an integer"
+                ) from exc
+            gpu_util_raw = os.environ.get("MINIVLLM_GPU_MEM_UTIL", "0.75")
+            try:
+                gpu_util = float(gpu_util_raw)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid MINIVLLM_GPU_MEM_UTIL={gpu_util_raw!r}: must be a float"
+                ) from exc
             eager = os.environ.get("MINIVLLM_ENFORCE_EAGER", "1") != "0"
             created = EngineWorker.from_model(
                 model_name_or_path=model,
@@ -74,7 +86,7 @@ def create_app(worker: EngineWorker | None = None) -> FastAPI:
     @app.get("/v1/minivllm/telemetry")
     async def telemetry(request: Request) -> dict[str, Any]:
         w: EngineWorker = request.app.state.worker
-        return w.telemetry()
+        return await asyncio.to_thread(w.telemetry)
 
     @app.post("/v1/minivllm/count-chat-tokens")
     async def count_chat_tokens(
@@ -96,7 +108,8 @@ def create_app(worker: EngineWorker | None = None) -> FastAPI:
         loop = asyncio.get_running_loop()
         msgs = [m.model_dump() for m in body.messages]
         try:
-            active = w.submit(
+            active = await asyncio.to_thread(
+                w.submit,
                 messages=msgs,
                 max_tokens=body.max_tokens,
                 temperature=body.temperature,
@@ -104,6 +117,8 @@ def create_app(worker: EngineWorker | None = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         if not body.stream:
             full_text = []
@@ -112,9 +127,15 @@ def create_app(worker: EngineWorker | None = None) -> FastAPI:
             try:
                 while True:
                     if await request.is_disconnected():
-                        w.cancel(active.seq_id)
+                        await asyncio.to_thread(w.cancel, active.seq_id)
                         raise HTTPException(status_code=499, detail="Client disconnected")
-                    item = await active.queue.get()
+                    try:
+                        item = await asyncio.wait_for(active.queue.get(), timeout=0.25)
+                    except asyncio.TimeoutError:
+                        if await request.is_disconnected():
+                            await asyncio.to_thread(w.cancel, active.seq_id)
+                            raise HTTPException(status_code=499, detail="Client disconnected")
+                        continue
                     if item is None:
                         break
                     if "error" in item:
@@ -125,7 +146,7 @@ def create_app(worker: EngineWorker | None = None) -> FastAPI:
                     if item.get("finish_reason") is not None:
                         finish_reason = item["finish_reason"]
             except asyncio.CancelledError:
-                w.cancel(active.seq_id)
+                await asyncio.to_thread(w.cancel, active.seq_id)
                 raise
 
             content = "".join(full_text)
@@ -150,19 +171,21 @@ def create_app(worker: EngineWorker | None = None) -> FastAPI:
             )
 
         async def event_stream():
+            finished = False
             try:
                 while True:
                     if await request.is_disconnected():
-                        w.cancel(active.seq_id)
                         break
                     try:
                         item = await asyncio.wait_for(active.queue.get(), timeout=0.25)
                     except asyncio.TimeoutError:
                         continue
                     if item is None:
+                        finished = True
                         yield "data: [DONE]\n\n"
                         break
                     if "error" in item:
+                        finished = True
                         err_payload = json.dumps({"error": {"message": item["error"]}})
                         yield f"data: {err_payload}\n\n"
                         break
@@ -180,9 +203,9 @@ def create_app(worker: EngineWorker | None = None) -> FastAPI:
                         ],
                     }
                     yield f"data: {json.dumps(chunk)}\n\n"
-            except asyncio.CancelledError:
-                w.cancel(active.seq_id)
-                raise
+            finally:
+                if not finished:
+                    await asyncio.to_thread(w.cancel, active.seq_id)
 
         return StreamingResponse(event_stream(), media_type="text/event-stream")
 
@@ -193,9 +216,18 @@ def main() -> None:
     import uvicorn
 
     bind = os.environ.get("MINIVLLM_BIND", "127.0.0.1:8080")
-    host, _, port_str = bind.rpartition(":")
-    host = host or "127.0.0.1"
-    port = int(port_str) if port_str else 8080
+    if ":" in bind:
+        host, _, port_str = bind.rpartition(":")
+        host = host or "127.0.0.1"
+    else:
+        host = bind or "127.0.0.1"
+        port_str = ""
+    try:
+        port = int(port_str) if port_str else 8080
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid port in MINIVLLM_BIND={bind!r}: {port_str!r} is not a valid integer"
+        ) from exc
 
     uvicorn.run(
         create_app(),

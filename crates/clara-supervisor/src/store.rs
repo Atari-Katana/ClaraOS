@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use clara_core::temporal::RecordId;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -123,7 +123,7 @@ pub struct SupervisorStore {
 impl SupervisorStore {
     /// Open or create the supervisor `SQLite` database at `db_path`.
     pub fn open(db_path: &Path) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
+        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| clara_core::ClaraError::Io {
                 path: parent.display().to_string(),
                 source,
@@ -203,7 +203,10 @@ impl SupervisorStore {
 
     /// Read the persisted lifecycle state, if any.
     pub fn get_lifecycle_state(&self) -> Result<Option<LifecycleState>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let val: Option<String> = conn
             .query_row(
                 "SELECT value FROM supervisor_meta WHERE key = 'lifecycle_state'",
@@ -222,8 +225,11 @@ impl SupervisorStore {
         reason: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now_str = now.to_rfc3339();
 
         tx.execute(
@@ -250,7 +256,10 @@ impl SupervisorStore {
 
     /// Persist or clear the emergency stop flag.
     pub fn set_emergency_stop(&self, active: bool, now: DateTime<Utc>) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO supervisor_meta (key, value, updated_at)
              VALUES ('emergency_stop', ?1, ?2)
@@ -262,7 +271,10 @@ impl SupervisorStore {
 
     /// Check whether emergency stop is persisted.
     pub fn is_emergency_stopped(&self) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let val: Option<String> = conn
             .query_row(
                 "SELECT value FROM supervisor_meta WHERE key = 'emergency_stop'",
@@ -283,8 +295,11 @@ impl SupervisorStore {
         available_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<EnqueueOutcome> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         if let Some(key) = idempotency_key {
             let existing: Option<String> = tx
@@ -334,8 +349,11 @@ impl SupervisorStore {
             String,
             u32,
         );
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now_str = now.to_rfc3339();
 
         let row: Option<EventRow> = tx
@@ -394,7 +412,10 @@ impl SupervisorStore {
 
     /// Update an event's status (`Completed`, `Cancelled`, `Failed`, or `Pending` for retry).
     pub fn set_event_status(&self, id: RecordId, status: EventStatus) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let changed = conn.execute(
             "UPDATE event_queue SET status = ?1 WHERE id = ?2",
             params![status.as_str(), id.to_string()],
@@ -407,7 +428,10 @@ impl SupervisorStore {
 
     /// Cancel all pending or in-flight events (used during emergency stop).
     pub fn cancel_all_active_events(&self) -> Result<usize> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = conn.execute(
             "UPDATE event_queue SET status = 'cancelled' WHERE status IN ('pending', 'in_flight')",
             [],
@@ -423,7 +447,10 @@ impl SupervisorStore {
         state_json: &str,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO checkpoints (work_id, step, state_json, updated_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -438,7 +465,10 @@ impl SupervisorStore {
 
     /// Load a checkpoint for `work_id`.
     pub fn load_checkpoint(&self, work_id: RecordId) -> Result<Option<Checkpoint>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let row: Option<(u32, String, String)> = conn
             .query_row(
                 "SELECT step, state_json, updated_at FROM checkpoints WHERE work_id = ?1",
@@ -458,7 +488,10 @@ impl SupervisorStore {
 
     /// Delete a checkpoint once work has completed or been cancelled.
     pub fn delete_checkpoint(&self, work_id: RecordId) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "DELETE FROM checkpoints WHERE work_id = ?1",
             params![work_id.to_string()],
@@ -474,7 +507,10 @@ impl SupervisorStore {
         trigger_at: DateTime<Utc>,
         payload_json: &str,
     ) -> Result<RecordId> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = RecordId::new();
         conn.execute(
             "INSERT INTO scheduled_triggers (id, target_record_id, kind, trigger_at, payload_json)
@@ -492,14 +528,18 @@ impl SupervisorStore {
 
     /// Collect due triggers (`trigger_at <= now`) and enqueue them atomically.
     pub fn dispatch_due_triggers(&self, now: DateTime<Utc>) -> Result<usize> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now_str = now.to_rfc3339();
 
         let mut stmt = tx.prepare(
             "SELECT id, kind, payload_json FROM scheduled_triggers
              WHERE dispatched = 0 AND cancelled = 0 AND trigger_at <= ?1
-             ORDER BY trigger_at ASC",
+             ORDER BY trigger_at ASC
+             LIMIT 500",
         )?;
         let rows: Vec<(String, String, String)> = stmt
             .query_map(params![now_str], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -535,8 +575,11 @@ impl SupervisorStore {
 
     /// Perform crash/restart recovery: requeue any `in_flight` events left from an unclean exit.
     pub fn recover_unclean_state(&self) -> Result<RecoverySummary> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let prev_str: Option<String> = tx
             .query_row(
@@ -565,7 +608,10 @@ impl SupervisorStore {
 
     /// Count events by status (useful for diagnostics and tests).
     pub fn count_events(&self, status: EventStatus) -> Result<usize> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let count: usize = conn.query_row(
             "SELECT COUNT(*) FROM event_queue WHERE status = ?1",
             params![status.as_str()],
@@ -576,7 +622,10 @@ impl SupervisorStore {
 
     /// Run `SQLite` `PRAGMA quick_check` to verify database integrity.
     pub fn integrity_check(&self) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let res: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         Ok(res == "ok")
     }

@@ -10,7 +10,7 @@ use clara_core::temporal::{Actor, RecordId};
 use clara_memory::{
     AccessClass, MemoryClass, MemoryEngine, NewMemory, SignalKind, VerificationStatus,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
 use crate::error::{CuriosityError, Result};
@@ -31,10 +31,12 @@ impl CuriosityEngine {
         policy: CuriosityPolicy,
     ) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| clara_core::ClaraError::Io {
-                path: parent.display().to_string(),
-                source,
-            })?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|source| clara_core::ClaraError::Io {
+                    path: parent.display().to_string(),
+                    source,
+                })?;
+            }
         }
         let conn = Connection::open(db_path)?;
         Self::init(conn, memory, policy)
@@ -83,6 +85,7 @@ impl CuriosityEngine {
 
     /// Propose a candidate interest: enforces safety, computes semantic novelty against
     /// `MemoryEngine`, rejects near-duplicate topics, and persists if admitted.
+    #[allow(clippy::too_many_lines)]
     pub fn propose_candidate(
         &self,
         title: &str,
@@ -96,27 +99,15 @@ impl CuriosityEngine {
                 "title and rationale must be non-empty".to_string(),
             ));
         }
+        if !relevance_score.is_finite() {
+            return Err(CuriosityError::Rejected(
+                "relevance_score must be finite".into(),
+            ));
+        }
         if is_unsafe_topic(title) || is_unsafe_topic(rationale) {
             return Err(CuriosityError::Rejected(
                 "candidate violates safety/zero-spend policy".to_string(),
             ));
-        }
-
-        // Exact/normalized title duplicate check in SQLite
-        {
-            let conn = self.conn.lock().expect("curiosity conn poisoned");
-            let dup: Option<String> = conn
-                .query_row(
-                    "SELECT id FROM curiosity_interests WHERE LOWER(TRIM(title)) = LOWER(TRIM(?1))",
-                    params![title],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if dup.is_some() {
-                return Err(CuriosityError::Rejected(
-                    "duplicate interest title already exists".to_string(),
-                ));
-            }
         }
 
         // Semantic novelty check against existing memories & prior interests.
@@ -132,7 +123,28 @@ impl CuriosityEngine {
         }
 
         let novelty_score = (1.0 - f64::from(max_sim)).clamp(0.0, 1.0);
-        let active_count = self.count_by_status(InterestStatus::Active)?;
+
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Exact/normalized title duplicate check in SQLite
+        let dup: Option<String> = tx
+            .query_row(
+                "SELECT id FROM curiosity_interests WHERE LOWER(TRIM(title)) = LOWER(TRIM(?1))",
+                params![title],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if dup.is_some() {
+            return Err(CuriosityError::Rejected(
+                "duplicate interest title already exists".to_string(),
+            ));
+        }
+
+        let active_count = count_by_status_in_conn(&tx, InterestStatus::Active)?;
         let status = if active_count < self.policy.max_active_interests {
             InterestStatus::Active
         } else {
@@ -156,26 +168,26 @@ impl CuriosityEngine {
             last_explored_at: None,
         };
 
-        {
-            let conn = self.conn.lock().expect("curiosity conn poisoned");
-            conn.execute(
-                "INSERT INTO curiosity_interests (
-                    id, title, rationale, domain_tags_json, novelty_score, relevance_score,
-                    status, investigation_steps, consecutive_stalls, verified_findings,
-                    tokens_spent, created_at, updated_at, last_explored_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, 0, ?8, ?8, NULL)",
-                params![
-                    rec.id.to_string(),
-                    rec.title,
-                    rec.rationale,
-                    serde_json::to_string(&rec.domain_tags)?,
-                    rec.novelty_score,
-                    rec.relevance_score,
-                    rec.status.as_str(),
-                    now.to_rfc3339(),
-                ],
-            )?;
-        }
+        tx.execute(
+            "INSERT INTO curiosity_interests (
+                id, title, rationale, domain_tags_json, novelty_score, relevance_score,
+                status, investigation_steps, consecutive_stalls, verified_findings,
+                tokens_spent, created_at, updated_at, last_explored_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, 0, ?8, ?8, NULL)",
+            params![
+                rec.id.to_string(),
+                rec.title,
+                rec.rationale,
+                serde_json::to_string(&rec.domain_tags)?,
+                rec.novelty_score,
+                rec.relevance_score,
+                rec.status.as_str(),
+                now.to_rfc3339(),
+            ],
+        )?;
+
+        tx.commit()?;
+        drop(conn);
 
         // Index the interest in MemoryEngine so future candidates detect semantic overlap.
         self.memory.write_record(NewMemory {
@@ -209,14 +221,16 @@ impl CuriosityEngine {
         let mut formed = Vec::new();
         for sig in signals {
             if sig.kind == SignalKind::ContradictionDetected {
-                if let Ok(rec) = self.propose_candidate(
+                match self.propose_candidate(
                     &format!("Resolve: {}", sig.summary),
                     "Detected conflicting claims in MemoryEngine requiring investigation.",
                     vec!["knowledge_gap".into(), "verification".into()],
                     0.9,
                     now,
                 ) {
-                    formed.push(rec);
+                    Ok(rec) => formed.push(rec),
+                    Err(CuriosityError::Rejected(_)) => {}
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -257,18 +271,70 @@ impl CuriosityEngine {
         tokens_used: u64,
         now: DateTime<Utc>,
     ) -> Result<InterestRecord> {
-        let mut rec = self
-            .get_interest(interest_id)?
+        if let Some(finding) = verified_finding {
+            if finding.trim().is_empty() {
+                return Err(CuriosityError::Rejected(
+                    "verified_finding cannot be empty".to_string(),
+                ));
+            }
+        }
+
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut rec = get_interest_in_conn(&tx, interest_id)?
             .ok_or_else(|| CuriosityError::NotFound(interest_id.to_string()))?;
 
-        rec.investigation_steps += 1;
-        rec.tokens_spent += tokens_used;
+        if matches!(
+            rec.status,
+            InterestStatus::Abandoned
+                | InterestStatus::Completed
+                | InterestStatus::PromotedToProject
+        ) {
+            return Err(CuriosityError::Rejected(format!(
+                "cannot record investigation step for interest in status '{}'",
+                rec.status.as_str()
+            )));
+        }
+
+        rec.investigation_steps = rec.investigation_steps.saturating_add(1);
+        rec.tokens_spent = rec.tokens_spent.saturating_add(tokens_used);
         rec.last_explored_at = Some(now);
         rec.updated_at = now;
 
-        if let Some(finding) = verified_finding {
-            rec.verified_findings += 1;
+        if verified_finding.is_some() {
+            rec.verified_findings = rec.verified_findings.saturating_add(1);
             rec.consecutive_stalls = 0;
+        } else {
+            rec.consecutive_stalls = rec.consecutive_stalls.saturating_add(1);
+            if rec.consecutive_stalls >= self.policy.max_stalls_before_abandon {
+                rec.status = InterestStatus::Abandoned;
+            }
+        }
+
+        tx.execute(
+            "UPDATE curiosity_interests
+             SET status = ?1, investigation_steps = ?2, consecutive_stalls = ?3,
+                 verified_findings = ?4, tokens_spent = ?5, updated_at = ?6, last_explored_at = ?7
+             WHERE id = ?8",
+            params![
+                rec.status.as_str(),
+                rec.investigation_steps,
+                rec.consecutive_stalls,
+                rec.verified_findings,
+                rec.tokens_spent,
+                rec.updated_at.to_rfc3339(),
+                rec.last_explored_at.map(|d| d.to_rfc3339()),
+                rec.id.to_string(),
+            ],
+        )?;
+        tx.commit()?;
+        drop(conn);
+
+        if let Some(finding) = verified_finding {
             self.memory.write_record(NewMemory {
                 memory_class: MemoryClass::Semantic,
                 content: finding.to_string(),
@@ -286,36 +352,16 @@ impl CuriosityEngine {
                 event_id: None,
                 idempotency_key: None,
             })?;
-        } else {
-            rec.consecutive_stalls += 1;
-            if rec.consecutive_stalls >= self.policy.max_stalls_before_abandon {
-                rec.status = InterestStatus::Abandoned;
-            }
         }
-
-        let conn = self.conn.lock().expect("curiosity conn poisoned");
-        conn.execute(
-            "UPDATE curiosity_interests
-             SET status = ?1, investigation_steps = ?2, consecutive_stalls = ?3,
-                 verified_findings = ?4, tokens_spent = ?5, updated_at = ?6, last_explored_at = ?7
-             WHERE id = ?8",
-            params![
-                rec.status.as_str(),
-                rec.investigation_steps,
-                rec.consecutive_stalls,
-                rec.verified_findings,
-                rec.tokens_spent,
-                rec.updated_at.to_rfc3339(),
-                rec.last_explored_at.map(|d| d.to_rfc3339()),
-                rec.id.to_string(),
-            ],
-        )?;
         Ok(rec)
     }
 
     /// Mark an interest as promoted to an autonomous project (Stage 8).
     pub fn mark_promoted(&self, interest_id: RecordId, now: DateTime<Utc>) -> Result<()> {
-        let conn = self.conn.lock().expect("curiosity conn poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let changed = conn.execute(
             "UPDATE curiosity_interests SET status = 'promoted_to_project', updated_at = ?1 WHERE id = ?2",
             params![now.to_rfc3339(), interest_id.to_string()],
@@ -345,9 +391,9 @@ impl CuriosityEngine {
             for d in &r.domain_tags {
                 domains.insert(d.clone());
             }
-            steps += r.investigation_steps;
-            findings += r.verified_findings;
-            tokens += r.tokens_spent;
+            steps = steps.saturating_add(r.investigation_steps);
+            findings = findings.saturating_add(r.verified_findings);
+            tokens = tokens.saturating_add(r.tokens_spent);
         }
 
         #[allow(clippy::cast_precision_loss)]
@@ -371,35 +417,25 @@ impl CuriosityEngine {
 
     /// Fetch an interest by ID.
     pub fn get_interest(&self, id: RecordId) -> Result<Option<InterestRecord>> {
-        let conn = self.conn.lock().expect("curiosity conn poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, title, rationale, domain_tags_json, novelty_score, relevance_score,
-                    status, investigation_steps, consecutive_stalls, verified_findings,
-                    tokens_spent, created_at, updated_at, last_explored_at
-             FROM curiosity_interests WHERE id = ?1",
-        )?;
-        stmt.query_row(params![id.to_string()], row_to_interest)
-            .optional()
-            .map_err(CuriosityError::from)
-    }
-
-    fn count_by_status(&self, status: InterestStatus) -> Result<usize> {
-        let conn = self.conn.lock().expect("curiosity conn poisoned");
-        let c: usize = conn.query_row(
-            "SELECT COUNT(*) FROM curiosity_interests WHERE status = ?1",
-            params![status.as_str()],
-            |r| r.get(0),
-        )?;
-        Ok(c)
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        get_interest_in_conn(&conn, id)
     }
 
     fn list_by_status(&self, status: InterestStatus) -> Result<Vec<InterestRecord>> {
-        let conn = self.conn.lock().expect("curiosity conn poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT id, title, rationale, domain_tags_json, novelty_score, relevance_score,
                     status, investigation_steps, consecutive_stalls, verified_findings,
                     tokens_spent, created_at, updated_at, last_explored_at
-             FROM curiosity_interests WHERE status = ?1",
+             FROM curiosity_interests WHERE status = ?1
+             ORDER BY updated_at DESC, created_at DESC
+             LIMIT 500",
         )?;
         let rows = stmt.query_map(params![status.as_str()], row_to_interest)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -407,12 +443,17 @@ impl CuriosityEngine {
     }
 
     fn list_all(&self) -> Result<Vec<InterestRecord>> {
-        let conn = self.conn.lock().expect("curiosity conn poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT id, title, rationale, domain_tags_json, novelty_score, relevance_score,
                     status, investigation_steps, consecutive_stalls, verified_findings,
                     tokens_spent, created_at, updated_at, last_explored_at
-             FROM curiosity_interests",
+             FROM curiosity_interests
+             ORDER BY updated_at DESC, created_at DESC
+             LIMIT 500",
         )?;
         let rows = stmt.query_map([], row_to_interest)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -431,6 +472,27 @@ fn is_unsafe_topic(text: &str) -> bool {
     ]
     .iter()
     .any(|p| lower.contains(p))
+}
+
+fn count_by_status_in_conn(conn: &Connection, status: InterestStatus) -> Result<usize> {
+    let c: usize = conn.query_row(
+        "SELECT COUNT(*) FROM curiosity_interests WHERE status = ?1",
+        params![status.as_str()],
+        |r| r.get(0),
+    )?;
+    Ok(c)
+}
+
+fn get_interest_in_conn(conn: &Connection, id: RecordId) -> Result<Option<InterestRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title, rationale, domain_tags_json, novelty_score, relevance_score,
+                status, investigation_steps, consecutive_stalls, verified_findings,
+                tokens_spent, created_at, updated_at, last_explored_at
+         FROM curiosity_interests WHERE id = ?1",
+    )?;
+    stmt.query_row(params![id.to_string()], row_to_interest)
+        .optional()
+        .map_err(CuriosityError::from)
 }
 
 fn row_to_interest(r: &rusqlite::Row<'_>) -> rusqlite::Result<InterestRecord> {

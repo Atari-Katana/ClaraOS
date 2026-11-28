@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clara_core::config::PersonaConfig;
+use clara_core::config::{AutonomyConfig, PersonaConfig};
 use clara_inference::{ChatMessage, GenerateRequest, InferencePriority, InferenceScheduler};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -62,6 +62,7 @@ pub struct DreadnoughtReasoner {
     timeout: Duration,
     persona_name: String,
     persona: PersonaConfig,
+    autonomy: AutonomyConfig,
 }
 
 impl DreadnoughtReasoner {
@@ -100,15 +101,26 @@ impl DreadnoughtReasoner {
             timeout,
             persona_name: persona_name.into(),
             persona,
+            autonomy: AutonomyConfig::default(),
         }
     }
 
+    /// Bind an explicit [`AutonomyConfig`] to this reasoner.
+    #[must_use]
+    pub fn with_autonomy(mut self, autonomy: AutonomyConfig) -> Self {
+        self.autonomy = autonomy;
+        self
+    }
+
     /// Assemble the full autonomous cognitive system prompt (identity + biography + cognitive
-    /// instructions + structured output contract).
+    /// instructions + authoritative autonomy policy + structured output contract).
     #[must_use]
     pub fn system_prompt(&self) -> String {
-        self.persona
-            .assemble_cognitive_system_prompt(&self.persona_name, COGNITIVE_OUTPUT_CONTRACT)
+        self.persona.assemble_cognitive_system_prompt_with_autonomy(
+            &self.persona_name,
+            COGNITIVE_OUTPUT_CONTRACT,
+            &self.autonomy,
+        )
     }
 }
 
@@ -191,8 +203,34 @@ mod tests {
         assert!(sys.contains("Clara Pennington"));
         assert!(sys.contains("New Victoria Short Line Railway"));
         assert!(sys.contains("ONE BOUNDED CYCLE"));
+        assert!(sys.contains("AUTHORITATIVE AUTONOMY POLICY"));
+        assert!(sys.contains("Standing autonomous initiative is ENABLED"));
         assert!(sys.contains("RUNTIME OUTPUT CONTRACT"));
         assert!(sys.contains("\"action\":\"stay_idle\""));
         assert!(!sys.contains("VOICE AND PRESENCE"));
+    }
+
+    #[test]
+    fn reasoner_respects_explicit_autonomy_config() {
+        let backend = Arc::new(LlamaCppBackend::connect_existing(
+            "http://127.0.0.1:8080",
+            2048,
+        ));
+        let scheduler = Arc::new(InferenceScheduler::new(backend, 4));
+        let reasoner = DreadnoughtReasoner::with_persona(
+            scheduler,
+            "default",
+            128,
+            Duration::from_secs(30),
+            "Clara Pennington",
+            PersonaConfig::default(),
+        )
+        .with_autonomy(AutonomyConfig {
+            enabled: false,
+            ..AutonomyConfig::default()
+        });
+        let sys = reasoner.system_prompt();
+        assert!(sys.contains("AUTHORITATIVE AUTONOMY POLICY"));
+        assert!(sys.contains("PAUSED/DISABLED"));
     }
 }

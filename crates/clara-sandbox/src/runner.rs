@@ -4,7 +4,13 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Instant;
 
+use chrono::Utc;
+use clara_governor::{
+    ActionInitiator, ActionOperation, AutonomyGovernor, EffectfulAction, ExplicitUserGrant,
+    GovernorDecision,
+};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -35,22 +41,49 @@ impl SandboxRunner {
         Self { bwrap_bin, policy }
     }
 
-    /// Execute `program` with `args` inside the isolated Bubblewrap sandbox.
-    pub async fn run(
+    /// Evaluate `program` and `args` through `governor` before spawning `bwrap`.
+    pub async fn run_governed(
         &self,
+        governor: &AutonomyGovernor,
         program: &str,
         args: &[&str],
-        mut cancel_rx: watch::Receiver<bool>,
+        initiator: ActionInitiator,
+        explicit_grant: Option<ExplicitUserGrant>,
+        cancel_rx: watch::Receiver<bool>,
     ) -> Result<SandboxOutput> {
-        self.policy.authorize_command(program)?;
-        if *cancel_rx.borrow() {
-            return Err(SandboxError::Cancelled);
+        let action = EffectfulAction {
+            tool_name: format!("sandbox:{program}"),
+            operation: ActionOperation::ShellCommand {
+                program: program.to_string(),
+                args: args.iter().map(|arg| (*arg).to_string()).collect(),
+            },
+            initiator,
+            capability_available: true,
+            explicit_grant,
+        };
+        let decision = governor
+            .evaluate(&action, Utc::now())
+            .map_err(|e| SandboxError::PolicyDenied(format!("governor evaluation failed: {e}")))?;
+
+        match decision {
+            GovernorDecision::Allow { .. } => self.run(program, args, cancel_rx).await,
+            GovernorDecision::ApprovalRequired {
+                approval_id,
+                reason,
+                ..
+            } => Err(SandboxError::PolicyDenied(format!(
+                "governor approval required ({approval_id}): {reason}"
+            ))),
+            GovernorDecision::Unavailable { reason, .. } => Err(SandboxError::PolicyDenied(
+                format!("governor capability unavailable: {reason}"),
+            )),
+            GovernorDecision::EvidenceRequired { reason, .. } => Err(SandboxError::PolicyDenied(
+                format!("governor evidence required: {reason}"),
+            )),
         }
+    }
 
-        std::fs::create_dir_all(&self.policy.workspace_root).map_err(|e| {
-            SandboxError::Execution(format!("failed to create workspace_root: {e}"))
-        })?;
-
+    fn build_command(&self, program: &str, args: &[&str]) -> Command {
         let mut cmd = Command::new(&self.bwrap_bin);
         cmd.arg("--die-with-parent")
             .arg("--new-session")
@@ -115,36 +148,98 @@ impl SandboxRunner {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        cmd
+    }
+
+    /// Execute `program` with `args` inside the isolated Bubblewrap sandbox.
+    pub async fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> Result<SandboxOutput> {
+        self.policy.authorize_command(program)?;
+        if *cancel_rx.borrow() {
+            return Err(SandboxError::Cancelled);
+        }
+
+        std::fs::create_dir_all(&self.policy.workspace_root).map_err(|e| {
+            SandboxError::Execution(format!("failed to create workspace_root: {e}"))
+        })?;
+
+        let mut cmd = self.build_command(program, args);
+
         let started = Instant::now();
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| SandboxError::Execution(format!("failed to spawn bwrap: {e}")))?;
 
-        let out = tokio::select! {
-            _ = cancel_rx.changed() => {
-                return Err(SandboxError::Cancelled);
-            }
-            () = tokio::time::sleep(self.policy.max_wall_time) => {
-                return Err(SandboxError::Timeout(
-                    u64::try_from(self.policy.max_wall_time.as_millis()).unwrap_or(u64::MAX),
-                ));
-            }
-            res = child.wait_with_output() => {
-                res.map_err(|e| SandboxError::Execution(format!("wait failed: {e}")))?
+        let limit =
+            u64::try_from(self.policy.max_output_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let timeout = tokio::time::sleep(self.policy.max_wall_time);
+        tokio::pin!(timeout);
+        let wait_fut = async {
+            let (stdout_res, stderr_res, status_res) = tokio::join!(
+                read_bounded_stream(stdout_pipe, limit),
+                read_bounded_stream(stderr_pipe, limit),
+                child.wait(),
+            );
+            Ok::<_, std::io::Error>((stdout_res?, stderr_res?, status_res?))
+        };
+        tokio::pin!(wait_fut);
+        let mut cancel_closed = false;
+
+        let (stdout_bytes, stderr_bytes, status) = loop {
+            tokio::select! {
+                res = cancel_rx.changed(), if !cancel_closed => {
+                    match res {
+                        Ok(()) => {
+                            if *cancel_rx.borrow() {
+                                return Err(SandboxError::Cancelled);
+                            }
+                        }
+                        Err(_) => {
+                            cancel_closed = true;
+                        }
+                    }
+                }
+                () = &mut timeout => {
+                    return Err(SandboxError::Timeout(
+                        u64::try_from(self.policy.max_wall_time.as_millis()).unwrap_or(u64::MAX),
+                    ));
+                }
+                res = &mut wait_fut => {
+                    break res.map_err(|e| SandboxError::Execution(format!("wait failed: {e}")))?;
+                }
             }
         };
 
         let max_b = self.policy.max_output_bytes;
-        let stdout_slice = &out.stdout[..out.stdout.len().min(max_b)];
-        let stderr_slice = &out.stderr[..out.stderr.len().min(max_b)];
+        let stdout_slice = &stdout_bytes[..stdout_bytes.len().min(max_b)];
+        let stderr_slice = &stderr_bytes[..stderr_bytes.len().min(max_b)];
 
         Ok(SandboxOutput {
-            exit_code: out.status.code().unwrap_or(-1),
+            exit_code: status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(stdout_slice).into_owned(),
             stderr: String::from_utf8_lossy(stderr_slice).into_owned(),
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
     }
+}
+
+async fn read_bounded_stream<R: AsyncRead + Unpin>(
+    stream: Option<R>,
+    limit: u64,
+) -> std::io::Result<Vec<u8>> {
+    let Some(reader) = stream else {
+        return Ok(Vec::new());
+    };
+    let mut buf = Vec::new();
+    reader.take(limit).read_to_end(&mut buf).await?;
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -223,5 +318,98 @@ mod tests {
         let tight_runner = SandboxRunner::new(tight_policy);
         let fail_out = tight_runner.run("cat", &["hello.txt"], rx).await.unwrap();
         assert_ne!(fail_out.exit_code, 0);
+    }
+
+    #[tokio::test]
+    async fn run_governed_intercepts_destructive_commands_and_allows_cat() {
+        use clara_governor::GovernorStore;
+        use std::sync::Arc;
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("hello.txt"), "clara-sandbox-ok\n").unwrap();
+        std::fs::write(ws.join("foo"), "keep-me\n").unwrap();
+
+        let mut policy = SandboxPolicy::strict(ws.clone());
+        policy.allowed_commands.insert("sh".to_string());
+        policy.allowed_commands.insert("rm".to_string());
+        let runner = SandboxRunner::new(policy);
+
+        let gov = AutonomyGovernor::new(Arc::new(GovernorStore::open_in_memory().unwrap()));
+        let (_tx, rx) = watch::channel(false);
+
+        let sh_res = runner
+            .run_governed(
+                &gov,
+                "sh",
+                &["-c", "rm -f foo"],
+                ActionInitiator::BackgroundAutonomy,
+                None,
+                rx.clone(),
+            )
+            .await;
+        assert!(matches!(sh_res, Err(SandboxError::PolicyDenied(_))));
+        assert!(ws.join("foo").exists());
+
+        let rm_res = runner
+            .run_governed(
+                &gov,
+                "rm",
+                &["-rf", "foo"],
+                ActionInitiator::BackgroundAutonomy,
+                None,
+                rx.clone(),
+            )
+            .await;
+        assert!(matches!(rm_res, Err(SandboxError::PolicyDenied(_))));
+        assert!(ws.join("foo").exists());
+        assert_eq!(gov.pending_approvals().unwrap().len(), 2);
+
+        if !Path::new("/usr/bin/bwrap").exists() {
+            return;
+        }
+        let cat_out = runner
+            .run_governed(
+                &gov,
+                "cat",
+                &["hello.txt"],
+                ActionInitiator::BackgroundAutonomy,
+                None,
+                rx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cat_out.exit_code, 0);
+        assert_eq!(cat_out.stdout.trim(), "clara-sandbox-ok");
+    }
+
+    #[tokio::test]
+    async fn dropping_cancel_sender_does_not_cancel_running_command() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let fake_bwrap = tmp.path().join("fake_bwrap.sh");
+        std::fs::write(&fake_bwrap, "#!/bin/sh\nsleep 0.05\nprintf 'completed'\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_bwrap).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bwrap, perms).unwrap();
+
+        let policy = SandboxPolicy::strict(ws);
+        let mut runner = SandboxRunner::new(policy);
+        runner.bwrap_bin = fake_bwrap.to_string_lossy().into_owned();
+
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(async move { runner.run("cat", &["ignored"], rx).await });
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        drop(tx);
+
+        let out = handle.await.unwrap().unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, "completed");
     }
 }

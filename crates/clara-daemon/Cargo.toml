@@ -15,16 +15,21 @@ path = "src/main.rs"
 
 [dependencies]
 chrono = { workspace = true }
+clara-autotuner = { workspace = true }
 clara-cognition = { workspace = true }
 clara-core = { workspace = true }
+clara-governor = { workspace = true }
 clara-inference = { workspace = true }
 clara-memory = { workspace = true }
 clara-observatory = { workspace = true }
+clara-projects = { workspace = true }
+clara-sandbox = { workspace = true }
 clara-supervisor = { workspace = true }
 clara-uto = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 

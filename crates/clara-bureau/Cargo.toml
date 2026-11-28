@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 chrono = { workspace = true }
 clara-core = { workspace = true }
+clara-governor = { workspace = true }
 clara-inference = { workspace = true }
 clara-memory = { workspace = true }
 rusqlite = { workspace = true }

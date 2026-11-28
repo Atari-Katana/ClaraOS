@@ -11,11 +11,22 @@ use clara_core::temporal::{
     RecordMeta, RecordStatus, Reminder, Revision, RoutineDefinition, RoutineOccurrence, Task,
 };
 use clara_core::ClaraError;
-use rusqlite::{backup, params, Connection, OptionalExtension};
+use rusqlite::{backup, params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
 use crate::error::{Result, UtoError};
 use crate::recurrence::{expand_occurrences, RecurrencePattern};
+
+type TaskRow = (
+    String,
+    String,
+    Option<String>,
+    u8,
+    Option<String>,
+    Option<u32>,
+    String,
+    Option<String>,
+);
 
 /// Quiet-hours configuration for reminder/notification throttling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +56,7 @@ pub struct TemporalStore {
 impl TemporalStore {
     /// Open or create a durable `TemporalStore` at `db_path`.
     pub fn open(db_path: &Path) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
+        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| ClaraError::Io {
                 path: parent.display().to_string(),
                 source,
@@ -183,8 +194,11 @@ impl TemporalStore {
         if project.title.trim().is_empty() {
             return Err(UtoError::Validation("project title cannot be empty".into()));
         }
-        let mut conn = self.conn.lock().expect("uto store poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO uto_projects (id, meta_json, title, goal, termination_condition)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -213,8 +227,11 @@ impl TemporalStore {
     /// Create a TODO / Task.
     pub fn create_task(&self, task: &Task) -> Result<()> {
         task.validate()?;
-        let mut conn = self.conn.lock().expect("uto store poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO uto_tasks (
                 id, meta_json, status, revision, ownership, title, description,
@@ -252,17 +269,14 @@ impl TemporalStore {
 
     /// Fetch a task by ID.
     pub fn get_task(&self, id: RecordId) -> Result<Option<Task>> {
-        type TaskRow = (
-            String,
-            String,
-            Option<String>,
-            u8,
-            Option<String>,
-            Option<u32>,
-            String,
-            Option<String>,
-        );
-        let conn = self.conn.lock().expect("uto store poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::get_task_conn(&conn, id)
+    }
+
+    fn get_task_conn(conn: &Connection, id: RecordId) -> Result<Option<Task>> {
         let row: Option<TaskRow> = conn
             .query_row(
                 "SELECT meta_json, title, description, priority, due_at, estimated_minutes, tags_json, linked_event_id
@@ -283,10 +297,11 @@ impl TemporalStore {
             )
             .optional()?;
 
-        let Some((meta_json, title, description, priority, due_s, est, tags_json, linked_s)) = row
-        else {
-            return Ok(None);
-        };
+        row.map(Self::task_from_row).transpose()
+    }
+
+    fn task_from_row(row: TaskRow) -> Result<Task> {
+        let (meta_json, title, description, priority, due_s, est, tags_json, linked_s) = row;
         let meta: RecordMeta = serde_json::from_str(&meta_json)?;
         let tags: Vec<String> = serde_json::from_str(&tags_json)?;
         let due_at = due_s.as_deref().and_then(|s| {
@@ -298,7 +313,7 @@ impl TemporalStore {
             .as_deref()
             .and_then(|s| Uuid::parse_str(s).ok().map(RecordId));
 
-        Ok(Some(Task {
+        Ok(Task {
             meta,
             title,
             description,
@@ -307,7 +322,39 @@ impl TemporalStore {
             estimated_minutes: est,
             tags,
             linked_event_id,
-        }))
+        })
+    }
+
+    /// List persisted tasks from `uto_tasks`, ordered by `updated_at DESC` up to `limit`.
+    pub fn list_tasks(&self, limit: usize) -> Result<Vec<Task>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT meta_json, title, description, priority, due_at, estimated_minutes, tags_json, linked_event_id
+             FROM uto_tasks
+             ORDER BY json_extract(meta_json, '$.updated_at') DESC
+             LIMIT ?1",
+        )?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![limit_i64], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(Self::task_from_row(row?)?);
+        }
+        Ok(out)
     }
 
     /// Update a task enforcing optimistic concurrency (`expected_rev`) and `Ownership` policy.
@@ -320,9 +367,13 @@ impl TemporalStore {
         new_status: Option<RecordStatus>,
         reason: Option<&str>,
     ) -> Result<Task> {
-        let mut task = self
-            .get_task(id)?
-            .ok_or_else(|| UtoError::NotFound(id.to_string()))?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut task =
+            Self::get_task_conn(&tx, id)?.ok_or_else(|| UtoError::NotFound(id.to_string()))?;
         task.meta.check_mutation(actor, expected_rev)?;
 
         let before_json = serde_json::to_string(&task)?;
@@ -338,20 +389,22 @@ impl TemporalStore {
         task.meta.last_edited_by = actor.clone();
         let after_json = serde_json::to_string(&task)?;
 
-        let mut conn = self.conn.lock().expect("uto store poisoned");
-        let tx = conn.transaction()?;
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE uto_tasks
              SET meta_json = ?1, status = ?2, revision = ?3, title = ?4
-             WHERE id = ?5",
+             WHERE id = ?5 AND revision = ?6",
             params![
                 serde_json::to_string(&task.meta)?,
                 status_str(task.meta.status),
                 task.meta.revision.0,
                 task.title,
                 id.to_string(),
+                expected_rev.0,
             ],
         )?;
+        if changed == 0 {
+            return Err(UtoError::Validation("concurrent revision conflict".into()));
+        }
         record_audit(
             &tx,
             id,
@@ -408,15 +461,18 @@ impl TemporalStore {
                 successor: dep.successor_id.to_string(),
             });
         }
-        let mut conn = self.conn.lock().expect("uto store poisoned");
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Check if `predecessor_id` is reachable from `successor_id`.
-        if has_path(&conn, dep.successor_id, dep.predecessor_id)? {
+        if has_path(&tx, dep.successor_id, dep.predecessor_id)? {
             return Err(UtoError::DependencyCycle {
                 predecessor: dep.predecessor_id.to_string(),
                 successor: dep.successor_id.to_string(),
             });
         }
-        let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO uto_dependencies (id, predecessor_id, successor_id, created_at)
              VALUES (?1, ?2, ?3, ?4)",
@@ -434,8 +490,11 @@ impl TemporalStore {
     /// Create a calendar event.
     pub fn create_event(&self, event: &CalendarEvent) -> Result<()> {
         event.validate()?;
-        let mut conn = self.conn.lock().expect("uto store poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         insert_event_tx(&tx, event)?;
         record_audit(
             &tx,
@@ -461,8 +520,12 @@ impl TemporalStore {
         ends_at: DateTime<Utc>,
         timezone: &str,
     ) -> Result<CalendarEvent> {
-        let mut task = self
-            .get_task(task_id)?
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut task = Self::get_task_conn(&tx, task_id)?
             .ok_or_else(|| UtoError::NotFound(task_id.to_string()))?;
         task.meta.check_mutation(actor, expected_task_rev)?;
 
@@ -486,18 +549,20 @@ impl TemporalStore {
         task.meta.updated_at = Utc::now();
         task.meta.last_edited_by = actor.clone();
 
-        let mut conn = self.conn.lock().expect("uto store poisoned");
-        let tx = conn.transaction()?;
         insert_event_tx(&tx, &event)?;
-        tx.execute(
-            "UPDATE uto_tasks SET linked_event_id = ?1, meta_json = ?2, revision = ?3 WHERE id = ?4",
+        let changed = tx.execute(
+            "UPDATE uto_tasks SET linked_event_id = ?1, meta_json = ?2, revision = ?3 WHERE id = ?4 AND revision = ?5",
             params![
                 event.meta.id.to_string(),
                 serde_json::to_string(&task.meta)?,
                 task.meta.revision.0,
                 task_id.to_string(),
+                expected_task_rev.0,
             ],
         )?;
+        if changed == 0 {
+            return Err(UtoError::Validation("concurrent revision conflict".into()));
+        }
         record_audit(
             &tx,
             task_id,
@@ -518,13 +583,25 @@ impl TemporalStore {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<Vec<CalendarEvent>> {
-        let conn = self.conn.lock().expect("uto store poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::query_events_in_range_conn(&conn, from, to)
+    }
+
+    fn query_events_in_range_conn(
+        conn: &Connection,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<CalendarEvent>> {
         let mut stmt = conn.prepare(
             "SELECT meta_json, title, starts_at, ends_at, all_day, timezone, location, recurrence_rule, linked_task_id
              FROM uto_calendar_events
              WHERE status != 'deleted' AND status != 'cancelled'
                AND ends_at > ?1 AND starts_at < ?2
-             ORDER BY starts_at ASC",
+             ORDER BY starts_at ASC
+             LIMIT 10000",
         )?;
         let rows = stmt.query_map(params![from.to_rfc3339(), to.to_rfc3339()], |r| {
             Ok((
@@ -572,30 +649,84 @@ impl TemporalStore {
         &self,
         mut event: CalendarEvent,
     ) -> Result<CalendarEvent> {
+        const MAX_RESCHEDULE_ATTEMPTS: usize = 10_000;
+
         if event.meta.ownership == Ownership::ProtectedUser {
             return Err(UtoError::ProtectedConflict(event.meta.id.to_string()));
         }
+        event.validate()?;
         let dur = event.ends_at - event.starts_at;
-        let search_end = event.starts_at + Duration::days(2);
-        let existing = self.query_events_in_range(event.starts_at, search_end)?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        for blocker in existing {
-            if blocker.meta.ownership == Ownership::ProtectedUser
-                && event.starts_at < blocker.ends_at
-                && event.ends_at > blocker.starts_at
-            {
-                event.starts_at = blocker.ends_at;
-                event.ends_at = event.starts_at + dur;
+        let next_search_end =
+            |from: DateTime<Utc>, min_end: DateTime<Utc>| -> Result<DateTime<Utc>> {
+                from.checked_add_signed(Duration::days(2))
+                    .map(|end| end.max(min_end))
+                    .ok_or_else(|| {
+                        UtoError::Validation(
+                            "search window timestamp overflow while rescheduling".into(),
+                        )
+                    })
+            };
+
+        let mut search_from = event.starts_at;
+        let mut search_end = next_search_end(search_from, event.ends_at)?;
+        let mut attempts = 0usize;
+        loop {
+            if attempts >= MAX_RESCHEDULE_ATTEMPTS {
+                return Err(UtoError::Validation(format!(
+                    "exceeded maximum reschedule attempts ({MAX_RESCHEDULE_ATTEMPTS})"
+                )));
             }
+            attempts += 1;
+
+            let existing = Self::query_events_in_range_conn(&tx, search_from, search_end)?;
+            let mut shifted = false;
+            for blocker in existing {
+                if blocker.meta.ownership == Ownership::ProtectedUser
+                    && event.starts_at < blocker.ends_at
+                    && event.ends_at > blocker.starts_at
+                {
+                    event.starts_at = blocker.ends_at;
+                    event.ends_at = event.starts_at.checked_add_signed(dur).ok_or_else(|| {
+                        UtoError::Validation("event timestamp overflow while rescheduling".into())
+                    })?;
+                    shifted = true;
+                }
+            }
+            if !shifted || event.ends_at <= search_end {
+                break;
+            }
+            search_from = event.starts_at;
+            search_end = next_search_end(search_from, event.ends_at)?;
         }
-        self.create_event(&event)?;
+
+        insert_event_tx(&tx, &event)?;
+        record_audit(
+            &tx,
+            event.meta.id,
+            &event.meta.created_by,
+            event.meta.created_at,
+            "create_event",
+            None,
+            Some(&serde_json::to_string(&event)?),
+            None,
+        )?;
+        tx.commit()?;
         Ok(event)
     }
 
     /// Soft-delete a calendar event (enforcing ownership policy and audit trail).
     pub fn delete_event(&self, event_id: RecordId, actor: &Actor) -> Result<()> {
-        let mut conn = self.conn.lock().expect("uto store poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let meta_json: Option<String> = tx
             .query_row(
                 "SELECT meta_json FROM uto_calendar_events WHERE id = ?1",
@@ -633,33 +764,39 @@ impl TemporalStore {
 
     /// List all non-deleted routines.
     pub fn list_routines(&self) -> Result<Vec<RoutineDefinition>> {
-        let conn = self.conn.lock().expect("uto store poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
-            "SELECT meta_json, title, timezone, flexible, min_duration_minutes, max_duration_minutes, linked_task_id
-             FROM uto_routines",
+            "SELECT meta_json, pattern_json, title, timezone, flexible, min_duration_minutes, max_duration_minutes, linked_task_id
+             FROM uto_routines
+             LIMIT 500",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, i32>(3)?,
-                r.get::<_, u32>(4)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i32>(4)?,
                 r.get::<_, u32>(5)?,
-                r.get::<_, Option<String>>(6)?,
+                r.get::<_, u32>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (meta_j, title, tz, flex_i, min_m, max_m, linked_s) = row?;
+            let (meta_j, pat_j, title, tz, flex_i, min_m, max_m, linked_s) = row?;
             let meta: RecordMeta = serde_json::from_str(&meta_j)?;
             if meta.status == RecordStatus::Deleted {
                 continue;
             }
+            let pattern: RecurrencePattern = serde_json::from_str(&pat_j)?;
             out.push(RoutineDefinition {
                 meta,
                 title,
-                pattern: "daily".to_string(),
+                pattern: format_recurrence_pattern(&pattern),
                 timezone: tz,
                 flexible: flex_i != 0,
                 min_duration_minutes: min_m,
@@ -674,8 +811,11 @@ impl TemporalStore {
 
     /// Delete a routine definition (cascades its occurrences).
     pub fn delete_routine(&self, routine_id: RecordId, actor: &Actor) -> Result<()> {
-        let mut conn = self.conn.lock().expect("uto store poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let meta_j: Option<String> = tx
             .query_row(
                 "SELECT meta_json FROM uto_routines WHERE id = ?1",
@@ -708,9 +848,13 @@ impl TemporalStore {
 
     /// List all projects in `uto_projects`.
     pub fn list_projects(&self) -> Result<Vec<Project>> {
-        let conn = self.conn.lock().expect("uto store poisoned");
-        let mut stmt =
-            conn.prepare("SELECT meta_json, title, goal, termination_condition FROM uto_projects")?;
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT meta_json, title, goal, termination_condition FROM uto_projects LIMIT 500",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -735,8 +879,11 @@ impl TemporalStore {
 
     /// Delete a project from `uto_projects`.
     pub fn delete_project(&self, project_id: RecordId, actor: &Actor) -> Result<()> {
-        let mut conn = self.conn.lock().expect("uto store poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let meta_j: Option<String> = tx
             .query_row(
                 "SELECT meta_json FROM uto_projects WHERE id = ?1",
@@ -776,8 +923,11 @@ impl TemporalStore {
         if routine.title.trim().is_empty() {
             return Err(UtoError::Validation("routine title cannot be empty".into()));
         }
-        let mut conn = self.conn.lock().expect("uto store poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO uto_routines (
                 id, meta_json, title, pattern_json, timezone, flexible,
@@ -809,7 +959,10 @@ impl TemporalStore {
         exceptions: &HashSet<NaiveDate>,
     ) -> Result<Vec<RoutineOccurrence>> {
         let (meta_j, pat_j, tz, dur_min): (String, String, String, u32) = {
-            let conn = self.conn.lock().expect("uto store poisoned");
+            let conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             conn.query_row(
                 "SELECT meta_json, pattern_json, timezone, min_duration_minutes
                  FROM uto_routines WHERE id = ?1",
@@ -825,8 +978,11 @@ impl TemporalStore {
             &pattern, &tz, local_time, dur_min, from_utc, to_utc, exceptions,
         )?;
 
-        let mut conn = self.conn.lock().expect("uto store poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut created = Vec::new();
         for (start, end) in windows {
             let occ_meta = RecordMeta::new(routine_meta.ownership, Actor::System, Utc::now());
@@ -859,7 +1015,10 @@ impl TemporalStore {
 
     /// Create a reminder.
     pub fn create_reminder(&self, rem: &Reminder) -> Result<()> {
-        let conn = self.conn.lock().expect("uto store poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO uto_reminders (id, target_id, trigger_at, delivered) VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -881,12 +1040,16 @@ impl TemporalStore {
         if quiet_hours.is_quiet(now) {
             return Ok(Vec::new());
         }
-        let mut conn = self.conn.lock().expect("uto store poisoned");
-        let tx = conn.transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut stmt = tx.prepare(
             "SELECT id, target_id, trigger_at FROM uto_reminders
              WHERE delivered = 0 AND trigger_at <= ?1
-             ORDER BY trigger_at ASC",
+             ORDER BY trigger_at ASC
+             LIMIT 500",
         )?;
         let rows: Vec<(String, String, String)> = stmt
             .query_map(params![now.to_rfc3339()], |r| {
@@ -915,7 +1078,10 @@ impl TemporalStore {
 
     /// Record execution start/checkpoint for interrupted task resumption.
     pub fn upsert_execution(&self, rec: &ExecutionRecord) -> Result<()> {
-        let conn = self.conn.lock().expect("uto store poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO uto_execution_records (id, target_id, actor_json, started_at, finished_at, checkpoint_note)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -937,7 +1103,10 @@ impl TemporalStore {
     /// Hot `SQLite` backup to `dest_path`.
     pub fn backup_to(&self, dest_path: &Path) -> Result<()> {
         let mut dst = Connection::open(dest_path)?;
-        let src = self.conn.lock().expect("uto store poisoned");
+        let src = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bk = backup::Backup::new(&src, &mut dst)?;
         bk.run_to_completion(100, std::time::Duration::from_millis(5), None)?;
         Ok(())
@@ -945,17 +1114,23 @@ impl TemporalStore {
 
     /// Run `PRAGMA quick_check`.
     pub fn integrity_check(&self) -> Result<bool> {
-        let conn = self.conn.lock().expect("uto store poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let res: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         Ok(res == "ok")
     }
 
     /// Fetch append-only audit history for `target_record_id`.
     pub fn audit_history(&self, target_record_id: RecordId) -> Result<Vec<AuditEvent>> {
-        let conn = self.conn.lock().expect("uto store poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT id, target_record_id, actor_json, timestamp, action, before_json, after_json, reason
-             FROM uto_audit_events WHERE target_record_id = ?1 ORDER BY timestamp ASC",
+             FROM uto_audit_events WHERE target_record_id = ?1 ORDER BY timestamp ASC LIMIT 1000",
         )?;
         let rows = stmt.query_map(params![target_record_id.to_string()], |r| {
             Ok((
@@ -1075,6 +1250,28 @@ const fn status_str(status: RecordStatus) -> &'static str {
         RecordStatus::Completed => "completed",
         RecordStatus::Cancelled => "cancelled",
         RecordStatus::Deleted => "deleted",
+    }
+}
+
+fn format_recurrence_pattern(pattern: &RecurrencePattern) -> String {
+    match pattern {
+        RecurrencePattern::Daily => "daily".to_string(),
+        RecurrencePattern::Weekdays => "weekdays".to_string(),
+        RecurrencePattern::Weekends => "weekends".to_string(),
+        RecurrencePattern::Weekly { days } => {
+            if days.is_empty() {
+                "weekly".to_string()
+            } else {
+                let day_list: Vec<String> = days.iter().map(ToString::to_string).collect();
+                format!("weekly ({})", day_list.join(", "))
+            }
+        }
+        RecurrencePattern::EveryNDays { interval, anchor } => {
+            format!("every {interval} days (from {anchor})")
+        }
+        RecurrencePattern::YearlyLeapAware { month, day } => {
+            format!("yearly ({month:02}-{day:02})")
+        }
     }
 }
 
@@ -1255,5 +1452,111 @@ mod tests {
         store.backup_to(&bk).unwrap();
         let restored_store = TemporalStore::open(&bk).unwrap();
         assert!(restored_store.integrity_check().unwrap());
+    }
+
+    #[test]
+    fn list_routines_preserves_non_daily_patterns() {
+        let store = TemporalStore::open_in_memory().unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 11, 20, 14, 0, 0).unwrap();
+
+        let daily = RoutineDefinition {
+            meta: RecordMeta::new(Ownership::ClaraOwned, Actor::Clara, now),
+            title: "Daily Review".into(),
+            pattern: "daily".into(),
+            timezone: "America/Chicago".into(),
+            flexible: true,
+            min_duration_minutes: 15,
+            max_duration_minutes: 30,
+            linked_task_id: None,
+        };
+        store
+            .create_routine(&daily, &RecurrencePattern::Daily)
+            .unwrap();
+
+        let weekly = RoutineDefinition {
+            meta: RecordMeta::new(Ownership::ClaraOwned, Actor::Clara, now),
+            title: "Weekly Sync".into(),
+            pattern: "weekly".into(),
+            timezone: "America/Chicago".into(),
+            flexible: false,
+            min_duration_minutes: 30,
+            max_duration_minutes: 60,
+            linked_task_id: None,
+        };
+        let weekly_pattern = RecurrencePattern::Weekly {
+            days: vec![chrono::Weekday::Mon, chrono::Weekday::Wed],
+        };
+        store.create_routine(&weekly, &weekly_pattern).unwrap();
+
+        let routines = store.list_routines().unwrap();
+        assert_eq!(routines.len(), 2);
+
+        let listed_daily = routines
+            .iter()
+            .find(|r| r.meta.id == daily.meta.id)
+            .unwrap();
+        assert_eq!(listed_daily.pattern, "daily");
+
+        let listed_weekly = routines
+            .iter()
+            .find(|r| r.meta.id == weekly.meta.id)
+            .unwrap();
+        assert_ne!(listed_weekly.pattern, "daily");
+        assert!(listed_weekly.pattern.contains("weekly"));
+        assert!(listed_weekly.pattern.contains("Mon"));
+        assert!(listed_weekly.pattern.contains("Wed"));
+    }
+
+    #[test]
+    fn schedule_clara_event_returns_error_on_timestamp_overflow() {
+        let store = TemporalStore::open_in_memory().unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 11, 20, 14, 0, 0).unwrap();
+
+        // 1. Search window overflow near DateTime::<Utc>::MAX_UTC
+        let near_max_event = CalendarEvent {
+            meta: RecordMeta::new(Ownership::ClaraOwned, Actor::Clara, now),
+            title: "Near Max".into(),
+            starts_at: DateTime::<Utc>::MAX_UTC - Duration::hours(2),
+            ends_at: DateTime::<Utc>::MAX_UTC - Duration::hours(1),
+            all_day: false,
+            timezone: "UTC".into(),
+            location: None,
+            recurrence_rule: None,
+            linked_task_id: None,
+        };
+        let err = store
+            .schedule_clara_event_avoiding_protected(near_max_event)
+            .unwrap_err();
+        assert!(matches!(err, UtoError::Validation(_)));
+
+        // 2. Rescheduled event end timestamp overflow when pushed past a blocker near MAX_UTC
+        let blocker = CalendarEvent {
+            meta: RecordMeta::new(Ownership::ProtectedUser, Actor::User, now),
+            title: "Protected Near Max".into(),
+            starts_at: DateTime::<Utc>::MAX_UTC - Duration::days(4),
+            ends_at: DateTime::<Utc>::MAX_UTC - Duration::days(1),
+            all_day: false,
+            timezone: "UTC".into(),
+            location: None,
+            recurrence_rule: None,
+            linked_task_id: None,
+        };
+        store.create_event(&blocker).unwrap();
+
+        let pushed_event = CalendarEvent {
+            meta: RecordMeta::new(Ownership::ClaraOwned, Actor::Clara, now),
+            title: "Pushed Past Max".into(),
+            starts_at: DateTime::<Utc>::MAX_UTC - Duration::days(5),
+            ends_at: DateTime::<Utc>::MAX_UTC - Duration::days(3),
+            all_day: false,
+            timezone: "UTC".into(),
+            location: None,
+            recurrence_rule: None,
+            linked_task_id: None,
+        };
+        let err = store
+            .schedule_clara_event_avoiding_protected(pushed_event)
+            .unwrap_err();
+        assert!(matches!(err, UtoError::Validation(_)));
     }
 }

@@ -8,6 +8,9 @@ pub mod error;
 pub mod identity;
 pub mod temporal;
 
-pub use config::{ClaraConfig, ClaraPaths, InferenceConfig, ResourceLimits};
+pub use config::{
+    authoritative_autonomy_policy_section, AutonomyConfig, ClaraConfig, ClaraPaths,
+    InferenceConfig, ResourceLimits, GOVERNOR_POLICY_VERSION,
+};
 pub use error::{ClaraError, Result};
 pub use identity::PersonaIdentity;

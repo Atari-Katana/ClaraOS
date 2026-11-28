@@ -15,11 +15,17 @@ path = "src/main.rs"
 
 [dependencies]
 chrono = { workspace = true }
+clara-bureau = { workspace = true }
 clara-core = { workspace = true }
+clara-curiosity = { workspace = true }
+clara-governor = { workspace = true }
 clara-inference = { workspace = true }
 clara-memory = { workspace = true }
+clara-observatory = { workspace = true }
+clara-projects = { workspace = true }
 clara-supervisor = { workspace = true }
 clara-ui = { workspace = true }
+clara-uto = { workspace = true }
 gpui = { workspace = true }
 gpui_platform = { workspace = true }
 gpui-component = { workspace = true }

@@ -10,7 +10,7 @@ use clara_core::temporal::{Actor, RecordId};
 use clara_core::ClaraPaths;
 use clara_inference::{ChatMessage, GenerateRequest, LlamaCppBackend, LlamaCppConfig};
 use clara_memory::{AccessClass, MemoryClass, NewMemory, VerificationStatus};
-use clara_ui::{ClaraUiModel, PermissionsSubTab, UiTab};
+use clara_ui::{ClaraUiModel, PermissionsSubTab, ResourceTelemetry, UiTab};
 use iced::widget::{
     button, column, container, horizontal_space, row, scrollable, text, text_input,
 };
@@ -69,6 +69,7 @@ enum Message {
     SearchMemory,
     ToggleEmergencyStop,
     Refresh,
+    ResourcesLoaded(ResourceTelemetry),
     SelectPermissionsSubTab(PermissionsSubTab),
     PersonaNameChanged(String),
     PersonaBioChanged(String),
@@ -85,18 +86,20 @@ struct ClaraApp {
 }
 
 impl ClaraApp {
-    fn new() -> (Self, Task<Message>) {
-        let paths = ClaraPaths::resolve().expect("failed to resolve ClaraPaths");
-        let model = ClaraUiModel::open(&paths).expect("failed to open ClaraUiModel");
+    fn try_new() -> std::result::Result<(Self, Task<Message>), String> {
+        let paths =
+            ClaraPaths::resolve().map_err(|e| format!("failed to resolve ClaraPaths: {e}"))?;
+        let model =
+            ClaraUiModel::open(&paths).map_err(|e| format!("failed to open ClaraUiModel: {e}"))?;
         let backend = Arc::new(resolve_llamacpp_backend(&paths, &model));
-        (
+        Ok((
             Self {
                 model,
                 backend,
                 thinking: false,
             },
             Task::none(),
-        )
+        ))
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -157,9 +160,13 @@ impl ClaraApp {
                 }
             }
             Message::Refresh => {
-                if let Err(err) = self.model.refresh() {
+                if let Err(err) = self.model.refresh_stores_only() {
                     self.model.status_banner = format!("Refresh error: {err}");
                 }
+                return Task::perform(sample_resources_async(), Message::ResourcesLoaded);
+            }
+            Message::ResourcesLoaded(resources) => {
+                self.model.resources = resources;
             }
             Message::SelectPermissionsSubTab(sub) => self.model.permissions_subtab = sub,
             Message::PersonaNameChanged(s) => self.model.persona_name_input = s,
@@ -184,15 +191,14 @@ impl ClaraApp {
         if msg.is_empty() {
             return Task::none();
         }
-        self.model.chat_log.push(("User".to_string(), msg.clone()));
+        self.model.push_chat_entry("User", msg.clone());
         self.model.chat_input.clear();
 
         if self.model.emergency_stopped {
-            self.model.chat_log.push((
-                "Clara Pennington".to_string(),
-                "System is in EMERGENCY STOP (Suspended). Clear emergency stop to resume."
-                    .to_string(),
-            ));
+            self.model.push_chat_entry(
+                self.model.config.persona_name.clone(),
+                "System is in EMERGENCY STOP (Suspended). Clear emergency stop to resume.",
+            );
             return Task::none();
         }
 
@@ -254,15 +260,14 @@ impl ClaraApp {
                     idempotency_key: None,
                 });
                 self.model
-                    .chat_log
-                    .push(("Clara Pennington".to_string(), reply));
+                    .push_chat_entry(self.model.config.persona_name.clone(), reply);
                 self.model.status_banner = "Synchronized".to_string();
             }
             Err(err) => {
-                self.model.chat_log.push((
-                    "Clara Pennington".to_string(),
+                self.model.push_chat_entry(
+                    self.model.config.persona_name.clone(),
                     format!("[Inference error] {err}"),
-                ));
+                );
                 self.model.status_banner = "Inference unavailable".to_string();
             }
         }
@@ -762,15 +767,26 @@ fn resolve_llamacpp_backend(paths: &ClaraPaths, model: &ClaraUiModel) -> LlamaCp
     )
 }
 
-static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static TOKIO_RT: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
 
-fn tokio_rt() -> &'static tokio::runtime::Runtime {
-    TOKIO_RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("failed to initialize tokio runtime")
-    })
+fn tokio_rt() -> Option<&'static tokio::runtime::Runtime> {
+    TOKIO_RT
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+async fn sample_resources_async() -> ResourceTelemetry {
+    let Some(rt) = tokio_rt() else {
+        return ResourceTelemetry::default();
+    };
+    rt.spawn_blocking(ResourceTelemetry::sample)
+        .await
+        .unwrap_or_default()
 }
 
 async fn query_dreadnought(
@@ -779,7 +795,10 @@ async fn query_dreadnought(
     sys_prompt: String,
     user_msg: String,
 ) -> std::result::Result<String, String> {
-    let handle = tokio_rt().spawn(async move {
+    let Some(rt) = tokio_rt() else {
+        return Err("failed to initialize tokio runtime".to_string());
+    };
+    let handle = rt.spawn(async move {
         let (_tx, rx) = watch::channel(false);
         let req = GenerateRequest {
             model: model_name,
@@ -833,10 +852,18 @@ fn main() -> ExitCode {
         }
     }
 
+    let init = match ClaraApp::try_new() {
+        Ok(init) => init,
+        Err(err) => {
+            eprintln!("clara-ui startup error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     match iced::application("Clara OS", ClaraApp::update, ClaraApp::view)
         .default_font(GILDED_SERIF_FONT)
         .theme(|_| sand_and_iron_gall_theme())
-        .run_with(ClaraApp::new)
+        .run_with(move || init)
     {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

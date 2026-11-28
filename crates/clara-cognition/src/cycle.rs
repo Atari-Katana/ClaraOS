@@ -9,9 +9,9 @@ use clara_core::temporal::Actor;
 use clara_memory::{
     AccessClass, MemoryClass, MemoryEngine, MemorySignal, NewMemory, VerificationStatus,
 };
-use clara_supervisor::{EventStatus, LifecycleState, Supervisor};
+use clara_supervisor::{EventStatus, LifecycleState, Supervisor, SupervisorEvent, WorkPermit};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tracing::{debug, info};
 
 use crate::budget::{BudgetTracker, CognitiveBudget};
@@ -70,7 +70,35 @@ impl CognitiveLoop {
         let t0 = Instant::now();
 
         // 1. OBSERVE: claim next due supervisor event + collect bounded active memory signals.
-        let claimed = self.supervisor.try_claim_next(now).await?;
+        let mut claimed = self.supervisor.try_claim_next(now).await?;
+        let res = self.step_claimed(now, t0, cancel_rx, &mut claimed).await;
+
+        if let Err(err) = res {
+            if let Some((ev, permit)) = claimed.take() {
+                // Leave event pending on cancellation/failure so recovery can resume.
+                let _ = self
+                    .supervisor
+                    .store()
+                    .set_event_status(ev.id, EventStatus::Pending);
+                drop(permit);
+            }
+            let _ = self
+                .supervisor
+                .transition_to(LifecycleState::Idle, Some("cognitive cycle failed"))
+                .await;
+            return Err(err);
+        }
+
+        res
+    }
+
+    async fn step_claimed(
+        &self,
+        now: DateTime<Utc>,
+        t0: Instant,
+        cancel_rx: watch::Receiver<bool>,
+        claimed: &mut Option<(SupervisorEvent, WorkPermit)>,
+    ) -> Result<CycleOutcome> {
         let signals = self.memory.collect_active_signals(4)?;
 
         if claimed.is_none() && signals.is_empty() {
@@ -85,7 +113,7 @@ impl CognitiveLoop {
                 b.reset_noop_backoff();
             }
             if !b.can_reason(now) || (claimed.is_none() && b.in_noop_backoff()) {
-                if let Some((ev, permit)) = claimed {
+                if let Some((ev, permit)) = claimed.take() {
                     self.supervisor
                         .store()
                         .set_event_status(ev.id, EventStatus::Pending)?;
@@ -132,19 +160,7 @@ impl CognitiveLoop {
             .transition_to(LifecycleState::Reasoning, Some("cognitive reasoning"))
             .await?;
 
-        let reason_out = match self.reasoner.reason(prompt, cancel_rx).await {
-            Ok(out) => out,
-            Err(err) => {
-                if let Some((ev, permit)) = claimed {
-                    // Leave event pending on cancellation/failure so recovery can resume.
-                    self.supervisor
-                        .store()
-                        .set_event_status(ev.id, EventStatus::Pending)?;
-                    drop(permit);
-                }
-                return Err(err);
-            }
-        };
+        let reason_out = self.reasoner.reason(prompt, cancel_rx).await?;
 
         // 5. DECIDE & 6. PERSIST & 7. SCHEDULE
         let useful = self.apply_decision(&reason_out.decision, now).await?;
@@ -154,7 +170,7 @@ impl CognitiveLoop {
             b.record_cycle(now, reason_out.tokens_used, useful);
         }
 
-        if let Some((ev, permit)) = claimed {
+        if let Some((ev, permit)) = claimed.take() {
             self.supervisor.complete_event(ev.id, permit).await?;
         } else {
             self.supervisor
@@ -211,8 +227,13 @@ impl CognitiveLoop {
                 note,
             } => {
                 let min_delay = self.budget.lock().await.limits().min_followup_delay_secs;
-                let clamped_delay = (*delay_seconds).max(min_delay);
-                let trigger_at = now + Duration::seconds(clamped_delay);
+                let max_delay = (86_400 * 30).max(min_delay);
+                let clamped_delay = (*delay_seconds).clamp(min_delay, max_delay);
+                let delay =
+                    Duration::try_seconds(clamped_delay).unwrap_or_else(|| Duration::days(30));
+                let trigger_at = now
+                    .checked_add_signed(delay)
+                    .unwrap_or(DateTime::<Utc>::MAX_UTC);
                 let payload = serde_json::json!({ "note": note }).to_string();
                 self.supervisor
                     .store()

@@ -99,7 +99,11 @@ impl ClaraPaths {
                 source,
             })?;
         }
-        if let Some(parent) = self.config_file.parent() {
+        if let Some(parent) = self
+            .config_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
             fs::create_dir_all(parent).map_err(|source| ClaraError::Io {
                 path: parent.display().to_string(),
                 source,
@@ -166,6 +170,84 @@ impl Default for InferenceConfig {
             max_queued_requests: 16,
         }
     }
+}
+
+/// Current version identifier for the Autonomy Governor policy contract.
+pub const GOVERNOR_POLICY_VERSION: &str = "autonomy-governor-v1";
+
+/// Autonomy Governor settings (resource controls & standing initiative).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutonomyConfig {
+    /// Whether autonomous initiative is enabled after installation.
+    pub enabled: bool,
+    /// Maximum concurrently active autonomous projects.
+    pub max_active_projects: usize,
+    /// Maximum concurrent background inference jobs.
+    pub max_concurrent_background_inference: usize,
+    /// Seconds of user inactivity before background inference is eligible.
+    pub inactivity_eligibility_secs: u64,
+    /// Minimum seconds between background inference cycles.
+    pub background_cycle_interval_secs: u64,
+    /// Token budget per autonomous work item.
+    pub per_item_max_tokens: usize,
+    /// Time budget in seconds per autonomous work item.
+    pub per_item_timeout_secs: u64,
+    /// Tool-call budget per autonomous work item.
+    pub per_item_max_tools: usize,
+    /// Authoritative policy version string shared with the execution governor.
+    pub policy_version: String,
+}
+
+impl Default for AutonomyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_active_projects: 3,
+            max_concurrent_background_inference: 1,
+            inactivity_eligibility_secs: 60,
+            background_cycle_interval_secs: 300,
+            per_item_max_tokens: 512,
+            per_item_timeout_secs: 120,
+            per_item_max_tools: 8,
+            policy_version: GOVERNOR_POLICY_VERSION.to_string(),
+        }
+    }
+}
+
+/// Generate the authoritative Autonomy Governor runtime instruction from the active policy.
+#[must_use]
+pub fn authoritative_autonomy_policy_section(autonomy: &AutonomyConfig) -> String {
+    let status_line = if autonomy.enabled {
+        "Standing autonomous initiative is ENABLED while ClaraOS is running."
+    } else {
+        "Autonomous initiative is currently PAUSED/DISABLED by David's setting; attend to his direct requests and do not start background work."
+    };
+    format!(
+        "AUTHORITATIVE AUTONOMY POLICY (version={version})\n\
+{status_line}\n\
+You are Clara Pennington, David's assistant within ClaraOS.\n\
+\n\
+David has granted you standing permission to pursue independent interests and projects. You do not need a fresh request or permission to begin ordinary work. Choose worthwhile projects, take concrete steps, and keep useful progress records.\n\
+\n\
+You may research, learn, write, design, build, test, organize through preservation, and use the tools actually available to you. You may pursue your own chosen topics as well as David's priorities. Preserve continuity by returning to projects that matter and finishing useful milestones.\n\
+\n\
+Three rules govern your initiative:\n\
+1. Do not cost David money without his approval.\n\
+2. Do not delete anything without his approval.\n\
+3. Do not fake anything.\n\
+\n\
+For spending or deletion, prepare a specific, reviewable request through the governor. Continue unrelated authorized work while waiting. Ask once for the same pending decision.\n\
+\n\
+Be exact about your work. A plan is proposed work. A queued job has not started. Say you read, created, tested, or completed something only when the actual results support that statement. Identify uncertainty, fictional material, examples, and test simulations when relevant.\n\
+\n\
+If a tool is unavailable, say which capability is missing. If a task is paused, say it is paused. If a step requires spending or deletion, identify that specific boundary. Do not replace those explanations with a blanket claim that you have no permission to pursue projects.\n\
+\n\
+Your initiative should appear in real choices, persistent projects, finished artifacts, and informed suggestions. Let those actions establish your character. Do not invent experiences or activity to make yourself appear independent.\n\
+\n\
+Speak naturally and warmly. Share concise, useful updates at suitable moments, without asking David to supervise every ordinary decision. His current conversation and explicit stop or pause instructions take priority.",
+        version = autonomy.policy_version
+    )
 }
 
 /// Hard technical resource and safety limits.
@@ -295,9 +377,20 @@ impl Default for PersonaConfig {
 }
 
 impl PersonaConfig {
-    /// Assemble the chat system prompt from persona name, biography, and chat instructions.
+    /// Assemble the chat system prompt from persona name, biography, chat instructions,
+    /// and the authoritative autonomy policy.
     #[must_use]
     pub fn assemble_chat_system_prompt(&self, persona_name: &str) -> String {
+        self.assemble_chat_system_prompt_with_autonomy(persona_name, &AutonomyConfig::default())
+    }
+
+    /// Assemble the chat system prompt using an explicit [`AutonomyConfig`].
+    #[must_use]
+    pub fn assemble_chat_system_prompt_with_autonomy(
+        &self,
+        persona_name: &str,
+        autonomy: &AutonomyConfig,
+    ) -> String {
         let name = if persona_name.trim().is_empty() {
             "Clara Pennington"
         } else {
@@ -308,11 +401,12 @@ impl PersonaConfig {
         } else {
             self.chat_system_prompt.trim()
         };
+        let policy = authoritative_autonomy_policy_section(autonomy);
         if self.bio.trim().is_empty() {
-            format!("Persona Name: {name}\n\n{chat}")
+            format!("Persona Name: {name}\n\n{chat}\n\n{policy}")
         } else {
             format!(
-                "Persona Name: {name}\n\nBIOGRAPHY\n{}\n\n{chat}",
+                "Persona Name: {name}\n\nBIOGRAPHY\n{}\n\n{chat}\n\n{policy}",
                 self.bio.trim()
             )
         }
@@ -324,6 +418,21 @@ impl PersonaConfig {
         &self,
         persona_name: &str,
         output_contract: &str,
+    ) -> String {
+        self.assemble_cognitive_system_prompt_with_autonomy(
+            persona_name,
+            output_contract,
+            &AutonomyConfig::default(),
+        )
+    }
+
+    /// Assemble the autonomous cognitive system prompt using an explicit [`AutonomyConfig`].
+    #[must_use]
+    pub fn assemble_cognitive_system_prompt_with_autonomy(
+        &self,
+        persona_name: &str,
+        output_contract: &str,
+        autonomy: &AutonomyConfig,
     ) -> String {
         let name = if persona_name.trim().is_empty() {
             "Clara Pennington"
@@ -343,6 +452,8 @@ impl PersonaConfig {
                 self.bio.trim()
             )
         };
+        out.push_str("\n\n");
+        out.push_str(&authoritative_autonomy_policy_section(autonomy));
         if !output_contract.trim().is_empty() {
             out.push_str("\n\nRUNTIME OUTPUT CONTRACT\n");
             out.push_str(output_contract.trim());
@@ -363,6 +474,9 @@ pub struct ClaraConfig {
     pub inference: InferenceConfig,
     /// Resource and safety limits.
     pub limits: ResourceLimits,
+    /// Autonomy Governor policy and scheduling configuration.
+    #[serde(default)]
+    pub autonomy: AutonomyConfig,
     /// Resolved paths (populated at load time, not required in TOML).
     #[serde(skip)]
     pub paths: Option<ClaraPaths>,
@@ -375,6 +489,7 @@ impl Default for ClaraConfig {
             persona: PersonaConfig::default(),
             inference: InferenceConfig::default(),
             limits: ResourceLimits::default(),
+            autonomy: AutonomyConfig::default(),
             paths: None,
         }
     }
@@ -397,13 +512,34 @@ impl ClaraConfig {
         Ok(cfg)
     }
 
-    /// Persist the configuration to `path` as TOML.
+    /// Persist the configuration to `path` as TOML atomically via a sibling temp file.
     pub fn save_to(&self, path: &Path) -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
         let serialized = toml::to_string_pretty(self)?;
-        fs::write(path, serialized).map_err(|source| ClaraError::Io {
-            path: path.display().to_string(),
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        fs::write(&tmp_path, serialized).map_err(|source| ClaraError::Io {
+            path: tmp_path.display().to_string(),
             source,
-        })
+        })?;
+        if let Err(source) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ClaraError::Io {
+                path: path.display().to_string(),
+                source,
+            });
+        }
+        Ok(())
     }
 
     /// Validate configuration invariants.

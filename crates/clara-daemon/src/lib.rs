@@ -7,13 +7,14 @@ use chrono::Utc;
 use clara_cognition::{CognitiveBudget, CognitiveLoop, CycleOutcome, DreadnoughtReasoner};
 use clara_core::temporal::Actor;
 use clara_core::{ClaraConfig, ClaraPaths, PersonaIdentity, Result};
+use clara_governor::{AutonomyControlState, AutonomyGovernor, GovernorStore};
 use clara_inference::{InferenceScheduler, LlamaCppBackend};
-use clara_memory::{LexicalHashEmbedder, MemoryEngine};
+use clara_memory::{default_library_dir, LexicalHashEmbedder, LibraryAutoChecker, MemoryEngine};
 use clara_observatory::{BehaviorOrigin, NewObservation, ObservationCategory, ObservatoryStore};
 use clara_supervisor::{ResourceQuota, Supervisor, SupervisorStore};
 use clara_uto::TemporalStore;
 use tokio::sync::watch;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 const DEFAULT_LLAMA_SERVER_URL: &str = "http://127.0.0.1:8080";
 const LLAMA_PROBE_TIMEOUT_MS: u64 = 500;
@@ -41,6 +42,43 @@ pub fn bootstrap() -> Result<(ClaraPaths, ClaraConfig, PersonaIdentity)> {
     Ok((paths, config, identity))
 }
 
+type DaemonStores = (
+    Arc<MemoryEngine>,
+    Arc<TemporalStore>,
+    Arc<ObservatoryStore>,
+    Arc<AutonomyGovernor>,
+    Arc<LibraryAutoChecker>,
+);
+
+fn open_daemon_stores(
+    paths: &ClaraPaths,
+) -> std::result::Result<DaemonStores, Box<dyn std::error::Error + Send + Sync>> {
+    let memory = Arc::new(MemoryEngine::open(
+        &paths.data_dir.join("memory.sqlite3"),
+        Arc::new(LexicalHashEmbedder::default()),
+    )?);
+    let superseded_denials = memory.supersede_obsolete_permission_denials(Utc::now())?;
+    if superseded_denials > 0 {
+        info!(
+            superseded_denials,
+            "superseded obsolete permission-denial memories on startup"
+        );
+    }
+    let temporal = Arc::new(TemporalStore::open(&paths.data_dir.join("uto.sqlite3"))?);
+    let observatory = Arc::new(ObservatoryStore::open(
+        &paths.data_dir.join("observatory.sqlite3"),
+    )?);
+    let governor_store = Arc::new(GovernorStore::open(
+        &paths.data_dir.join("governor.sqlite3"),
+    )?);
+    let governor = Arc::new(AutonomyGovernor::new(governor_store));
+    let library_checker = Arc::new(LibraryAutoChecker::open(
+        &paths.data_dir.join("library_checker.sqlite3"),
+        default_library_dir(),
+    )?);
+    Ok((memory, temporal, observatory, governor, library_checker))
+}
+
 /// Run the Stage 1 Persistent Cognitive Supervisor loop until `shutdown_rx` receives `true`
 /// or `once` is set.
 #[allow(clippy::too_many_lines)]
@@ -60,14 +98,15 @@ pub async fn run_loop(
     let (supervisor, recovery) = Supervisor::start(store, quota)?;
     let supervisor = Arc::new(supervisor);
 
-    let memory = Arc::new(MemoryEngine::open(
-        &paths.data_dir.join("memory.sqlite3"),
-        Arc::new(LexicalHashEmbedder::default()),
-    )?);
-    let _temporal = Arc::new(TemporalStore::open(&paths.data_dir.join("uto.sqlite3"))?);
-    let observatory = Arc::new(ObservatoryStore::open(
-        &paths.data_dir.join("observatory.sqlite3"),
-    )?);
+    let (memory, _temporal, observatory, governor, library_checker) =
+        match open_daemon_stores(paths) {
+            Ok(stores) => stores,
+            Err(err) => {
+                let _ = supervisor.shutdown().await;
+                return Err(err);
+            }
+        };
+    run_library_check(&library_checker, &memory, &observatory).await;
 
     let (base_url, health_url) = resolve_llama_urls(config);
     let llama_reachable = probe_llama_server(&health_url).await;
@@ -100,7 +139,8 @@ pub async fn run_loop(
             identity.name, mode_label, initial_state
         ),
         0,
-    );
+    )
+    .await;
 
     if once {
         supervisor.shutdown().await?;
@@ -111,7 +151,8 @@ pub async fn run_loop(
             Actor::System,
             "daemon shut down cleanly (--once)".to_string(),
             0,
-        );
+        )
+        .await;
         info!("--once flag set; supervisor shut down cleanly");
         return Ok(());
     }
@@ -136,14 +177,17 @@ pub async fn run_loop(
             .default_model
             .clone()
             .unwrap_or_else(|| "default".to_string());
-        let reasoner = Arc::new(DreadnoughtReasoner::with_persona(
-            scheduler,
-            model_name,
-            COGNITIVE_MAX_TOKENS,
-            Duration::from_secs(COGNITIVE_TIMEOUT_SECS),
-            identity.name.clone(),
-            config.persona.clone(),
-        ));
+        let reasoner = Arc::new(
+            DreadnoughtReasoner::with_persona(
+                scheduler,
+                model_name,
+                COGNITIVE_MAX_TOKENS,
+                Duration::from_secs(COGNITIVE_TIMEOUT_SECS),
+                identity.name.clone(),
+                config.persona.clone(),
+            )
+            .with_autonomy(config.autonomy.clone()),
+        );
         let loop_ctl = CognitiveLoop::new(
             Arc::clone(&supervisor),
             Arc::clone(&memory),
@@ -159,12 +203,36 @@ pub async fn run_loop(
     let tick = Duration::from_millis(config.limits.idle_tick_ms);
     let mut interval = tokio::time::interval(tick);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut library_tick_counter: u64 = 0;
 
     let shutdown_reason = loop {
         tokio::select! {
             _ = interval.tick() => {
+                library_tick_counter = library_tick_counter.wrapping_add(1);
+                if library_tick_counter % 10 == 0 {
+                    run_library_check(&library_checker, &memory, &observatory).await;
+                }
                 if let Some(ref cog) = cognitive_loop {
-                    run_cognitive_tick(cog, &observatory).await;
+                    let gov = Arc::clone(&governor);
+                    let control_state_res =
+                        tokio::task::spawn_blocking(move || gov.control_state()).await;
+                    match control_state_res {
+                        Ok(Ok(AutonomyControlState::Enabled)) => {
+                            run_cognitive_tick(cog, &observatory).await;
+                        }
+                        Ok(Ok(state @ (AutonomyControlState::Paused | AutonomyControlState::Stopped))) => {
+                            debug!(
+                                control_state = state.as_str(),
+                                "autonomy governor non-enabled; skipping cognitive tick"
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            error!(error = %err, "failed to read autonomy governor control state");
+                        }
+                        Err(err) => {
+                            error!(error = %err, "autonomy governor control state task failed");
+                        }
+                    }
                 } else {
                     run_supervisor_tick(&supervisor).await;
                 }
@@ -186,8 +254,14 @@ pub async fn run_loop(
     };
 
     if let Some(handle) = worker_handle {
-        if let Err(err) = handle.await {
-            warn!(error = %err, "inference scheduler worker join error");
+        match tokio::time::timeout(Duration::from_secs(5), handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(error = %err, "inference scheduler worker join error");
+            }
+            Err(_) => {
+                warn!("inference scheduler worker did not exit within 5s; continuing shutdown");
+            }
         }
     }
 
@@ -199,16 +273,21 @@ pub async fn run_loop(
         Actor::System,
         format!("daemon shut down cleanly: {shutdown_reason}"),
         0,
-    );
+    )
+    .await;
 
     Ok(())
 }
 
 fn resolve_llama_urls(config: &ClaraConfig) -> (String, String) {
-    let raw = std::env::var("LLAMA_SERVER_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let raw = ["LLAMA_SERVER_URL", "DREADNOUGHT_URL"]
+        .into_iter()
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| {
             config
                 .inference
@@ -240,7 +319,7 @@ async fn probe_llama_server(health_url: &str) -> bool {
     matches!(client.get(health_url).send().await, Ok(resp) if resp.status().is_success())
 }
 
-async fn run_cognitive_tick(cognitive_loop: &CognitiveLoop, observatory: &ObservatoryStore) {
+async fn run_cognitive_tick(cognitive_loop: &CognitiveLoop, observatory: &Arc<ObservatoryStore>) {
     match cognitive_loop.step(Utc::now()).await {
         Ok(CycleOutcome::IdleRestraint) => {}
         Ok(CycleOutcome::BudgetRestrained) => {
@@ -251,7 +330,8 @@ async fn run_cognitive_tick(cognitive_loop: &CognitiveLoop, observatory: &Observ
                 Actor::System,
                 "cognitive cycle restrained by budget or noop backoff".to_string(),
                 0,
-            );
+            )
+            .await;
         }
         Ok(CycleOutcome::Executed {
             decision,
@@ -266,7 +346,8 @@ async fn run_cognitive_tick(cognitive_loop: &CognitiveLoop, observatory: &Observ
                 Actor::Clara,
                 format!("cognitive cycle executed ({latency_us}us): {decision:?}"),
                 tokens_cost,
-            );
+            )
+            .await;
         }
         Err(err) => {
             error!(error = %err, "cognitive cycle error");
@@ -277,7 +358,8 @@ async fn run_cognitive_tick(cognitive_loop: &CognitiveLoop, observatory: &Observ
                 Actor::System,
                 format!("cognitive cycle error: {err}"),
                 0,
-            );
+            )
+            .await;
         }
     }
 }
@@ -297,7 +379,57 @@ async fn run_supervisor_tick(supervisor: &Supervisor) {
     }
 }
 
-fn record_observation(
+async fn run_library_check(
+    checker: &Arc<LibraryAutoChecker>,
+    memory: &Arc<MemoryEngine>,
+    observatory: &Arc<ObservatoryStore>,
+) {
+    let checker = Arc::clone(checker);
+    let memory = Arc::clone(memory);
+    let observatory = Arc::clone(observatory);
+    if let Err(err) = tokio::task::spawn_blocking(move || match checker.scan_and_ingest(&memory, Utc::now()) {
+        Ok(report) => {
+            if let Some(summary) = report.summary_message() {
+                info!(summary = %summary, "library autochecker committed new documents to memory");
+                record_observation_sync(
+                    &observatory,
+                    BehaviorOrigin::Scripted,
+                    ObservationCategory::IdlePeriod,
+                    Actor::Clara,
+                    summary,
+                    0,
+                );
+            }
+        }
+        Err(err) => {
+            warn!(error = %err, "library autochecker scan failed");
+        }
+    })
+    .await
+    {
+        warn!(error = %err, "library autochecker task join error");
+    }
+}
+
+async fn record_observation(
+    observatory: &Arc<ObservatoryStore>,
+    origin: BehaviorOrigin,
+    category: ObservationCategory,
+    actor: Actor,
+    summary: String,
+    tokens_cost: u64,
+) {
+    let observatory = Arc::clone(observatory);
+    if let Err(err) = tokio::task::spawn_blocking(move || {
+        record_observation_sync(&observatory, origin, category, actor, summary, tokens_cost);
+    })
+    .await
+    {
+        warn!(error = %err, "observatory record task join error");
+    }
+}
+
+fn record_observation_sync(
     observatory: &ObservatoryStore,
     origin: BehaviorOrigin,
     category: ObservationCategory,
@@ -393,6 +525,7 @@ mod tests {
         assert!(paths.data_dir.join("memory.sqlite3").exists());
         assert!(paths.data_dir.join("uto.sqlite3").exists());
         assert!(paths.data_dir.join("observatory.sqlite3").exists());
+        assert!(paths.data_dir.join("governor.sqlite3").exists());
 
         let obs = ObservatoryStore::open(&paths.data_dir.join("observatory.sqlite3")).unwrap();
         let count = obs.verify_chain().unwrap();

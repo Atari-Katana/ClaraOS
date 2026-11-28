@@ -192,3 +192,59 @@ def test_streaming_sse_completion(client: TestClient) -> None:
     assert saw_done
     assert "".join(deltas) == "Hello Clara!"
     assert last_tokens == 4
+
+
+def test_streaming_aclose_cancels_sequence() -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from clara_minivllm.server import ChatCompletionsRequest, ChatMessageIn
+
+    engine = FakeEngine(tokens_to_emit=[100, 101, 102, 103])
+    worker = EngineWorker(engine=engine, model_name="Qwen/Qwen3-0.6B", max_context_tokens=512)
+    app = create_app(worker=worker)
+
+    cancelled: list[int] = []
+    orig_cancel = worker.cancel
+
+    def spy_cancel(seq_id: int) -> None:
+        cancelled.append(seq_id)
+        orig_cancel(seq_id)
+
+    worker.cancel = spy_cancel  # type: ignore[method-assign]
+
+    endpoint = next(
+        route.endpoint
+        for route in app.routes
+        if getattr(route, "path", None) == "/v1/chat/completions"
+    )
+
+    class FakeRequest:
+        def __init__(self) -> None:
+            self.app = SimpleNamespace(state=SimpleNamespace(worker=worker))
+
+        async def is_disconnected(self) -> bool:
+            return False
+
+    async def _run() -> None:
+        body = ChatCompletionsRequest(
+            messages=[ChatMessageIn(role="user", content="Hi")],
+            max_tokens=16,
+            temperature=0.2,
+            stream=True,
+        )
+        resp = await endpoint(body, FakeRequest())
+        first_chunk = await resp.body_iterator.__anext__()
+        assert first_chunk.startswith("data: ")
+        payload = json.loads(first_chunk.removeprefix("data:").strip())
+        seq_id = int(payload["id"].removeprefix("chatcmpl-"))
+
+        # Closing the async generator while suspended at `yield` raises GeneratorExit.
+        await resp.body_iterator.aclose()
+        assert cancelled == [seq_id]
+
+    try:
+        asyncio.run(_run())
+    finally:
+        worker.shutdown()
+        assert engine.exited

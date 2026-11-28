@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use clara_core::temporal::RecordId;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
 use crate::error::{BureauError, Result};
@@ -92,10 +92,14 @@ impl BureauStore {
 
     /// Insert a newly created Bureau task.
     pub fn insert_task(&self, spec: &BureauTaskSpec, now: DateTime<Utc>) -> Result<()> {
-        let conn = self.conn.lock().expect("bureau store poisoned");
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tools_json = serde_json::to_string(&spec.allowed_tools)?;
         let now_str = now.to_rfc3339();
-        conn.execute(
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO bureau_tasks (
                 id, role, goal, allowed_tools_json, max_tokens, deadline,
                 parent_task_id, max_retries, lifecycle, attempts, created_at, updated_at
@@ -113,10 +117,11 @@ impl BureauStore {
                 now_str,
             ],
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO bureau_audit (task_id, event, detail, recorded_at) VALUES (?1, 'created', ?2, ?3)",
             params![spec.id.to_string(), spec.goal, now_str],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -128,7 +133,10 @@ impl BureauStore {
         detail: &str,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let mut conn = self.conn.lock().expect("bureau store poisoned");
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction()?;
         let cur_str: Option<String> = tx
             .query_row(
@@ -174,7 +182,10 @@ impl BureauStore {
             u32,
             Option<String>,
         );
-        let mut conn = self.conn.lock().expect("bureau store poisoned");
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction()?;
         let row: Option<TaskRow> = tx
             .query_row(
@@ -265,7 +276,10 @@ impl BureauStore {
         result: &AgentResult,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let conn = self.conn.lock().expect("bureau store poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let json = serde_json::to_string(result)?;
         conn.execute(
             "UPDATE bureau_tasks SET result_json = ?1, updated_at = ?2 WHERE id = ?3",
@@ -282,7 +296,10 @@ impl BureauStore {
         payload_json: &str,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let conn = self.conn.lock().expect("bureau store poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO bureau_checkpoints (task_id, step, payload_json, updated_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -295,25 +312,46 @@ impl BureauStore {
         Ok(())
     }
 
-    /// Recover any `Running` or `Verifying` tasks after a crash back to `Queued`.
+    /// Recover any `Running` or `Verifying` tasks after a crash: fail tasks that
+    /// have exhausted `max_retries` and requeue the rest.
     pub fn recover_interrupted(&self, now: DateTime<Utc>) -> Result<usize> {
-        let mut conn = self.conn.lock().expect("bureau store poisoned");
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction()?;
         let now_str = now.to_rfc3339();
-        let count = tx.execute(
+        let failed_count = tx.execute(
+            "INSERT INTO bureau_audit (task_id, event, detail, recorded_at)
+             SELECT id, 'failed', 'max retries exceeded during crash recovery', ?1
+             FROM bureau_tasks
+             WHERE lifecycle IN ('running', 'verifying') AND attempts > max_retries",
+            params![now_str],
+        )?;
+        if failed_count > 0 {
+            tx.execute(
+                "UPDATE bureau_tasks SET lifecycle = 'failed', updated_at = ?1
+                 WHERE lifecycle IN ('running', 'verifying') AND attempts > max_retries",
+                params![now_str],
+            )?;
+        }
+        let requeued_count = tx.execute(
             "UPDATE bureau_tasks SET lifecycle = 'queued', updated_at = ?1
              WHERE lifecycle IN ('running', 'verifying')",
             params![now_str],
         )?;
-        if count > 0 {
+        if requeued_count > 0 {
             tx.execute(
                 "INSERT INTO bureau_audit (task_id, event, detail, recorded_at)
                  VALUES ('system', 'recovering', ?1, ?2)",
-                params![format!("requeued {count} interrupted tasks"), now_str],
+                params![
+                    format!("requeued {requeued_count} interrupted tasks"),
+                    now_str
+                ],
             )?;
         }
         tx.commit()?;
-        Ok(count)
+        Ok(requeued_count + failed_count)
     }
 
     /// Record an audit event (e.g., tool call or escalation denial).
@@ -324,7 +362,10 @@ impl BureauStore {
         detail: &str,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let conn = self.conn.lock().expect("bureau store poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO bureau_audit (task_id, event, detail, recorded_at) VALUES (?1, ?2, ?3, ?4)",
             params![task_id.to_string(), event, detail, now.to_rfc3339()],
@@ -334,7 +375,10 @@ impl BureauStore {
 
     /// Fetch current lifecycle state of a task.
     pub fn get_lifecycle(&self, task_id: RecordId) -> Result<Option<AgentLifecycle>> {
-        let conn = self.conn.lock().expect("bureau store poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let val: Option<String> = conn
             .query_row(
                 "SELECT lifecycle FROM bureau_tasks WHERE id = ?1",
@@ -347,7 +391,10 @@ impl BureauStore {
 
     /// Fetch stored result of a task.
     pub fn get_result(&self, task_id: RecordId) -> Result<Option<AgentResult>> {
-        let conn = self.conn.lock().expect("bureau store poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let val: Option<Option<String>> = conn
             .query_row(
                 "SELECT result_json FROM bureau_tasks WHERE id = ?1",
@@ -362,7 +409,10 @@ impl BureauStore {
 
     /// Count audit entries for a task.
     pub fn audit_count(&self, task_id: RecordId) -> Result<usize> {
-        let conn = self.conn.lock().expect("bureau store poisoned");
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let count: usize = conn.query_row(
             "SELECT COUNT(*) FROM bureau_audit WHERE task_id = ?1",
             params![task_id.to_string()],

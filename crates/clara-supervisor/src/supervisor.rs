@@ -20,6 +20,7 @@ use crate::store::{
 pub struct Supervisor {
     store: Arc<SupervisorStore>,
     state: Mutex<LifecycleState>,
+    transition_lock: Mutex<()>,
     quotas: QuotaTracker,
     emergency_stop: AtomicBool,
     cancel_tx: watch::Sender<bool>,
@@ -73,6 +74,7 @@ impl Supervisor {
             Self {
                 store,
                 state: Mutex::new(current),
+                transition_lock: Mutex::new(()),
                 quotas: QuotaTracker::new(quota),
                 emergency_stop: AtomicBool::new(persisted_emergency),
                 cancel_tx,
@@ -106,7 +108,7 @@ impl Supervisor {
     }
 
     /// Submit an event to the durable priority queue.
-    pub fn submit_event(
+    pub async fn submit_event(
         &self,
         kind: &str,
         priority: EventPriority,
@@ -114,6 +116,7 @@ impl Supervisor {
         payload_json: &str,
         available_at: DateTime<Utc>,
     ) -> Result<EnqueueOutcome> {
+        let _guard = self.transition_lock.lock().await;
         if self.emergency_stop.load(Ordering::Acquire) && priority != EventPriority::Emergency {
             return Err(SupervisorError::EmergencyStopped);
         }
@@ -133,7 +136,8 @@ impl Supervisor {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Option<(SupervisorEvent, WorkPermit)>> {
-        if self.emergency_stop.load(Ordering::Acquire) {
+        let _claim_guard = self.transition_lock.lock().await;
+        if self.emergency_stop.load(Ordering::Acquire) || *self.cancel_rx.borrow() {
             return Ok(None);
         }
 
@@ -152,24 +156,49 @@ impl Supervisor {
             .await?;
 
         if let Some(event) = self.store.claim_next_event(now)? {
+            if self.emergency_stop.load(Ordering::Acquire) || *self.cancel_rx.borrow() {
+                let _ = self
+                    .store
+                    .set_event_status(event.id, EventStatus::Cancelled);
+                drop(permit);
+                let cur = self.state().await;
+                if !matches!(
+                    cur,
+                    LifecycleState::Suspended | LifecycleState::ShuttingDown
+                ) && self.quotas.active_work_count() == 0
+                {
+                    self.transition_to(LifecycleState::Idle, Some("cancelled after claim"))
+                        .await?;
+                }
+                return Ok(None);
+            }
             self.transition_to(LifecycleState::Executing, Some("dispatching event"))
                 .await?;
             Ok(Some((event, permit)))
         } else {
             drop(permit);
-            self.transition_to(LifecycleState::Idle, Some("queue empty"))
-                .await?;
+            if self.quotas.active_work_count() == 0 {
+                self.transition_to(LifecycleState::Idle, Some("queue empty"))
+                    .await?;
+            } else {
+                self.transition_to(LifecycleState::Executing, Some("other work active"))
+                    .await?;
+            }
             Ok(None)
         }
     }
 
     /// Mark a claimed event completed and clean up its checkpoint.
     pub async fn complete_event(&self, event_id: RecordId, permit: WorkPermit) -> Result<()> {
+        let _transition_guard = self.transition_lock.lock().await;
         self.store
             .set_event_status(event_id, EventStatus::Completed)?;
         self.store.delete_checkpoint(event_id)?;
         drop(permit);
-        if self.quotas.active_work_count() == 0 && !self.emergency_stop.load(Ordering::Acquire) {
+        if self.quotas.active_work_count() == 0
+            && !self.emergency_stop.load(Ordering::Acquire)
+            && !*self.cancel_rx.borrow()
+        {
             let cur = self.state().await;
             if cur != LifecycleState::Suspended && cur != LifecycleState::ShuttingDown {
                 self.transition_to(LifecycleState::Idle, Some("work completed"))
@@ -184,8 +213,9 @@ impl Supervisor {
     pub async fn trigger_emergency_stop(&self, reason: &str) -> Result<usize> {
         warn!(reason = %reason, "EMERGENCY STOP activated");
         self.emergency_stop.store(true, Ordering::Release);
-        self.store.set_emergency_stop(true, Utc::now())?;
         let _ = self.cancel_tx.send(true);
+        let _transition_guard = self.transition_lock.lock().await;
+        self.store.set_emergency_stop(true, Utc::now())?;
         let cancelled = self.store.cancel_all_active_events()?;
         self.transition_to(LifecycleState::Suspended, Some(reason))
             .await?;
@@ -195,6 +225,14 @@ impl Supervisor {
     /// Clear emergency stop and return to `Idle`.
     pub async fn clear_emergency_stop(&self) -> Result<()> {
         info!("clearing emergency stop");
+        let _transition_guard = self.transition_lock.lock().await;
+        let current = *self.state.lock().await;
+        if !current.can_transition_to(LifecycleState::Idle) {
+            return Err(SupervisorError::InvalidTransition {
+                from: current,
+                to: LifecycleState::Idle,
+            });
+        }
         self.emergency_stop.store(false, Ordering::Release);
         self.store.set_emergency_stop(false, Utc::now())?;
         let _ = self.cancel_tx.send(false);
@@ -224,6 +262,7 @@ impl Supervisor {
     /// Cleanly shut down the supervisor.
     pub async fn shutdown(&self) -> Result<()> {
         let _ = self.cancel_tx.send(true);
+        let _transition_guard = self.transition_lock.lock().await;
         self.transition_to(LifecycleState::ShuttingDown, Some("clean shutdown"))
             .await?;
         Ok(())
@@ -244,14 +283,17 @@ mod tests {
 
         let o1 = sup
             .submit_event("bg", EventPriority::Background, Some("k1"), "{}", now)
+            .await
             .unwrap();
         let o2 = sup
             .submit_event("bg-dup", EventPriority::High, Some("k1"), "{}", now)
+            .await
             .unwrap();
         assert!(matches!(o1, EnqueueOutcome::Enqueued(_)));
         assert!(matches!(o2, EnqueueOutcome::Deduplicated(_)));
 
         sup.submit_event("urgent", EventPriority::UserInterrupt, None, "{}", now)
+            .await
             .unwrap();
 
         let (first, p1) = sup.try_claim_next(now).await.unwrap().unwrap();
@@ -277,6 +319,7 @@ mod tests {
             let (sup, _) = Supervisor::start(store.clone(), ResourceQuota::default()).unwrap();
             let EnqueueOutcome::Enqueued(id) = sup
                 .submit_event("long_task", EventPriority::Normal, Some("job-1"), "{}", now)
+                .await
                 .unwrap()
             else {
                 panic!("expected Enqueued");
@@ -314,8 +357,10 @@ mod tests {
         let store = Arc::new(SupervisorStore::open(&db_path).unwrap());
         let (sup, _) = Supervisor::start(store.clone(), ResourceQuota::default()).unwrap();
         sup.submit_event("work1", EventPriority::Normal, None, "{}", now)
+            .await
             .unwrap();
         sup.submit_event("work2", EventPriority::Normal, None, "{}", now)
+            .await
             .unwrap();
 
         let cancelled = sup.trigger_emergency_stop("user abort").await.unwrap();
@@ -323,6 +368,7 @@ mod tests {
         assert_eq!(sup.state().await, LifecycleState::Suspended);
         assert!(sup
             .submit_event("blocked", EventPriority::Normal, None, "{}", now)
+            .await
             .is_err());
 
         drop(sup);
@@ -349,6 +395,7 @@ mod tests {
 
         for i in 0..20 {
             sup.submit_event(&format!("task-{i}"), EventPriority::Normal, None, "{}", now)
+                .await
                 .unwrap();
         }
 

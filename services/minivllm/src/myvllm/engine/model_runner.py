@@ -87,13 +87,13 @@ class ModelRunner:
                 arch = (hf_cfg.architectures or [""])[0]
                 if "Qwen3" in arch or getattr(hf_cfg, "model_type", "") == "qwen3":
                     num_heads = int(hf_cfg.num_attention_heads)
-                    head_dim = int(getattr(hf_cfg, "head_dim", hf_cfg.hidden_size // num_heads))
+                    head_dim = int(getattr(hf_cfg, "head_dim", None) or (hf_cfg.hidden_size // num_heads))
                     self.model = Qwen3ForCausalLM(
                         vocab_size=int(hf_cfg.vocab_size),
                         hidden_size=int(hf_cfg.hidden_size),
                         num_heads=num_heads,
                         head_dim=head_dim,
-                        scale=config.get('scale', 1.0 / math.sqrt(head_dim)),
+                        scale=config.get('scale', 1.0),
                         num_kv_heads=int(hf_cfg.num_key_value_heads),
                         rms_norm_epsilon=float(getattr(hf_cfg, "rms_norm_eps", 1e-6)),
                         qkv_bias=bool(getattr(hf_cfg, "attention_bias", False)),
@@ -107,7 +107,7 @@ class ModelRunner:
                     )
                 elif "Llama" in arch or getattr(hf_cfg, "model_type", "") == "llama":
                     num_heads = int(hf_cfg.num_attention_heads)
-                    head_dim = int(getattr(hf_cfg, "head_dim", hf_cfg.hidden_size // num_heads))
+                    head_dim = int(getattr(hf_cfg, "head_dim", None) or (hf_cfg.hidden_size // num_heads))
                     self.model = LlamaForCausalLM(
                         vocab_size=int(hf_cfg.vocab_size),
                         hidden_size=int(hf_cfg.hidden_size),
@@ -247,7 +247,7 @@ class ModelRunner:
         torch.cuda.reset_peak_memory_stats()
         max_tokens = self.config['max_num_batch_tokens']
         max_model_length = self.config['max_model_length']
-        batch_size = max_tokens // max_model_length
+        batch_size = max(1, max_tokens // max_model_length)
         seqs = [Sequence(token_ids=[0]*max_model_length, block_size=self.config['block_size']) for _ in range(batch_size)]
         self.run(seqs, is_prefill=True)
         torch.cuda.empty_cache()
@@ -421,7 +421,7 @@ class ModelRunner:
             context = get_context()
 
             # finds smallest captured graph that fits the batch size
-            graph = self.graphs[next(bs_ for bs_ in self.graphs.keys() if bs_ >= bs)]
+            graph = self.graphs[min(bs_ for bs_ in self.graphs.keys() if bs_ >= bs)]
             vars = self.graph_vars
             # copy input data into graph variables
             vars['input_ids'][:bs].copy_(input_ids)
@@ -475,11 +475,11 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.long, device=f'cuda:{self.rank}')
         # where to read KV values in the cache
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32, device=f'cuda:{self.rank}')
-        # output logits
-        outputs = torch.zeros(max_bs, self.config['vocab_size'], device=f'cuda:{self.rank}')
+        # output hidden states
+        outputs = torch.zeros(max_bs, self.config['hidden_size'], device=f'cuda:{self.rank}')
 
         # graphs to be captured for different batch sizes
-        batch_sizes = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        batch_sizes = [b for b in [1, 2, 4, 8] + list(range(16, max_bs + 1, 16)) if b <= max_bs]
         self.graphs = {}
         graph_pool = None
 

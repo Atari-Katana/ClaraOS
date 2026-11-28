@@ -1072,6 +1072,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "clara-autotuner"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clara-cognition",
+ "clara-core",
+ "clara-governor",
+ "clara-inference",
+ "clara-sandbox",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "clara-bench"
 version = "0.1.0"
 dependencies = [
@@ -1102,6 +1123,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clara-core",
+ "clara-governor",
  "clara-inference",
  "clara-memory",
  "rusqlite",
@@ -1187,19 +1209,40 @@ name = "clara-daemon"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "clara-autotuner",
  "clara-cognition",
  "clara-core",
+ "clara-governor",
  "clara-inference",
  "clara-memory",
  "clara-observatory",
+ "clara-projects",
+ "clara-sandbox",
  "clara-supervisor",
  "clara-uto",
  "reqwest",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "clara-governor"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clara-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1207,11 +1250,17 @@ name = "clara-gpui"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "clara-bureau",
  "clara-core",
+ "clara-curiosity",
+ "clara-governor",
  "clara-inference",
  "clara-memory",
+ "clara-observatory",
+ "clara-projects",
  "clara-supervisor",
  "clara-ui",
+ "clara-uto",
  "gpui-component",
  "gpui-pre",
  "gpui-pre-platform",
@@ -1250,6 +1299,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
@@ -1281,6 +1331,7 @@ dependencies = [
  "clara-bureau",
  "clara-core",
  "clara-curiosity",
+ "clara-governor",
  "clara-memory",
  "clara-uto",
  "rusqlite",
@@ -1299,6 +1350,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clara-core",
+ "clara-governor",
  "serde",
  "serde_json",
  "tempfile",

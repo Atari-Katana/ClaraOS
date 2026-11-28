@@ -7,6 +7,7 @@ pub mod embedder;
 pub mod engine;
 pub mod error;
 pub mod graph;
+pub mod library;
 pub mod types;
 pub mod vector;
 
@@ -14,6 +15,7 @@ pub use embedder::{EmbeddingProvider, LexicalHashEmbedder};
 pub use engine::MemoryEngine;
 pub use error::{MemoryError, Result};
 pub use graph::MemoryGraph;
+pub use library::{default_library_dir, IngestedDocument, LibraryAutoChecker, LibraryCheckReport};
 pub use types::{
     AccessClass, EdgeKind, MemoryClass, MemoryRecord, MemorySearchHit, MemorySignal, NewMemory,
     SignalKind, VerificationStatus,

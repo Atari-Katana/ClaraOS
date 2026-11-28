@@ -87,8 +87,13 @@ class BlockManager:
             h = self.compute_hash(token_ids=token_ids, prefix_hash_value=h) if len(token_ids) == self.block_size else -1
             block_id = self.hash_to_block_id.get(h, -1)
             
-            # if cache miss or hash collision
-            if block_id == -1 or self.blocks[block_id].token_ids != token_ids:
+            # if cache miss, hash collision, or block is still actively in-flight
+            if (
+                block_id == -1
+                or self.blocks[block_id].token_ids != token_ids
+                or block_id in self.used_block_ids
+                or self.blocks[block_id].ref_count != 0
+            ):
                 no_cache_found = True
 
             if not no_cache_found:
