@@ -18,11 +18,10 @@ use tempfile::TempDir;
 use tokio::sync::watch;
 
 #[tokio::test]
+#[ignore = "requires CLARA_TEST_MODEL live GGUF path"]
 async fn live_bureau_delegation_verification_and_memory_update() {
-    let Ok(model) = std::env::var("CLARA_TEST_MODEL") else {
-        eprintln!("skipping live_bureau test: CLARA_TEST_MODEL not set");
-        return;
-    };
+    let model = std::env::var("CLARA_TEST_MODEL")
+        .expect("live_bureau_delegation_verification_and_memory_update requires CLARA_TEST_MODEL");
 
     let tmp = TempDir::new().unwrap();
     let now = Utc::now();

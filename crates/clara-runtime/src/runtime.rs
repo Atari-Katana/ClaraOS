@@ -1,0 +1,1054 @@
+//! Unified `ClaraRuntime` owning lock, stores, scheduler, projects, and session orchestration.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use clara_bureau::{AgentResult, BureauExecutor, BureauRuntime, BureauStore, StoredBureauTask};
+use clara_conversation::{
+    assemble_prompt_with_budget, SessionRecord, SessionStore, TurnRecord, TurnStatus,
+};
+use clara_core::temporal::{Actor, RecordId};
+use clara_core::{ClaraConfig, ClaraPaths, PersonaIdentity};
+use clara_curiosity::{CuriosityEngine, CuriosityPolicy};
+use clara_governor::{AutonomyControlState, AutonomyGovernor, GovernorStore};
+use clara_inference::{
+    ChatMessage, GenerateRequest, InferenceBackend, InferenceError, InferencePriority,
+    InferenceScheduler, LlamaCppBackend,
+};
+use clara_memory::{
+    default_library_dir, AccessClass, LexicalHashEmbedder, LibraryAutoChecker, MemoryEngine,
+};
+use clara_observatory::{BehaviorOrigin, NewObservation, ObservationCategory, ObservatoryStore};
+use clara_projects::{ManagedProject, ProjectManager, ProjectStatus};
+use clara_supervisor::{ResourceQuota, Supervisor, SupervisorStore};
+use clara_uto::TemporalStore;
+use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex};
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+use crate::error::{Result, RuntimeError};
+use crate::lock::NamespaceLock;
+use crate::protocol::{RuntimeEvent, RuntimeEventEnvelope, RuntimeStatus};
+
+const DEFAULT_LLAMA_SERVER_URL: &str = "http://127.0.0.1:8080";
+const LLAMA_PROBE_TIMEOUT_MS: u64 = 500;
+const EVENT_RING_CAPACITY: usize = 1024;
+const EVENT_BROADCAST_CAPACITY: usize = 256;
+const CHECKPOINT_DELTA_INTERVAL: usize = 16;
+
+/// Registry of active cancellation senders for chats and projects.
+#[derive(Debug, Default)]
+pub struct CancellationRegistry {
+    chat_cancels: StdMutex<HashMap<String, watch::Sender<bool>>>,
+    project_cancels: StdMutex<HashMap<RecordId, watch::Sender<bool>>>,
+}
+
+impl CancellationRegistry {
+    /// Create an empty cancellation registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a cancellation channel for a chat `request_id`.
+    pub fn register_chat(&self, request_id: &str) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        let mut guard = self
+            .chat_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(request_id.to_string(), tx);
+        rx
+    }
+
+    /// Signal cancellation for a chat `request_id`. Returns `true` if an active request existed.
+    pub fn cancel_chat(&self, request_id: &str) -> bool {
+        let guard = self
+            .chat_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tx) = guard.get(request_id) {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove a finished chat `request_id`.
+    pub fn remove_chat(&self, request_id: &str) {
+        let mut guard = self
+            .chat_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(request_id);
+    }
+
+    /// Register a cancellation channel for a project `project_id`.
+    pub fn register_project(&self, project_id: RecordId) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        let mut guard = self
+            .project_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(project_id, tx);
+        rx
+    }
+
+    /// Signal cancellation for a project `project_id`. Returns `true` if active.
+    pub fn cancel_project(&self, project_id: RecordId) -> bool {
+        let guard = self
+            .project_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tx) = guard.get(&project_id) {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove a finished project cancellation token.
+    pub fn remove_project(&self, project_id: RecordId) {
+        let mut guard = self
+            .project_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&project_id);
+    }
+
+    /// Signal cancellation for all active chats and projects.
+    pub fn cancel_all(&self) {
+        {
+            let guard = self
+                .chat_cancels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for tx in guard.values() {
+                let _ = tx.send(true);
+            }
+        }
+        {
+            let guard = self
+                .project_cancels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for tx in guard.values() {
+                let _ = tx.send(true);
+            }
+        }
+    }
+}
+
+struct SchedulerBureauExecutor {
+    scheduler: Option<Arc<InferenceScheduler>>,
+    model_name: String,
+    timeout: Duration,
+}
+
+impl SchedulerBureauExecutor {
+    fn new(
+        scheduler: Option<Arc<InferenceScheduler>>,
+        model_name: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            scheduler,
+            model_name: model_name.into(),
+            timeout,
+        }
+    }
+}
+
+impl BureauExecutor for SchedulerBureauExecutor {
+    fn execute_task<'a>(
+        &'a self,
+        task: &'a StoredBureauTask,
+        tool_context: String,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = clara_bureau::Result<AgentResult>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(ref scheduler) = self.scheduler else {
+                return Err(clara_bureau::BureauError::PolicyViolation(
+                    "inference backend unavailable".to_string(),
+                ));
+            };
+            let req = GenerateRequest {
+                model: self.model_name.clone(),
+                messages: vec![
+                    ChatMessage::system(format!(
+                        "You are a Bureau {:?} execution context for Clara OS. Produce concise factual findings.",
+                        task.spec.role
+                    )),
+                    ChatMessage::user(format!(
+                        "Goal: {}\nContext:\n{}",
+                        task.spec.goal, tool_context
+                    )),
+                ],
+                max_tokens: task.spec.max_tokens.min(512),
+                temperature: 0.2,
+                stop_token_ids: Vec::new(),
+                priority: InferencePriority::Background,
+                timeout: self.timeout,
+            };
+            let resp = scheduler
+                .submit(req, cancel_rx)
+                .await
+                .map_err(|e| clara_bureau::BureauError::PolicyViolation(e.to_string()))?;
+            Ok(AgentResult {
+                task_id: task.spec.id,
+                role: task.spec.role,
+                summary: resp.content.clone(),
+                findings: vec![resp.content],
+                suggested_subtasks: Vec::new(),
+                tokens_used: resp.usage.total_tokens,
+                verified: false,
+                critic_notes: None,
+            })
+        })
+    }
+
+    fn verify_result<'a>(
+        &'a self,
+        _task: &'a StoredBureauTask,
+        draft: &'a AgentResult,
+        _cancel_rx: watch::Receiver<bool>,
+    ) -> clara_bureau::bureau::VerifyFuture<'a> {
+        Box::pin(async move {
+            if draft.summary.trim().is_empty() {
+                return Ok((false, Some("empty summary".to_string())));
+            }
+            Ok((true, Some("Verified non-empty output".to_string())))
+        })
+    }
+}
+
+struct EventLog {
+    next_seq: u64,
+    ring: VecDeque<RuntimeEventEnvelope>,
+}
+
+impl EventLog {
+    fn new() -> Self {
+        Self {
+            next_seq: 0,
+            ring: VecDeque::with_capacity(EVENT_RING_CAPACITY),
+        }
+    }
+
+    fn push(&mut self, event: RuntimeEvent) -> RuntimeEventEnvelope {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let env = RuntimeEventEnvelope {
+            seq: self.next_seq,
+            timestamp: Utc::now(),
+            event,
+        };
+        if self.ring.len() >= EVENT_RING_CAPACITY {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(env.clone());
+        env
+    }
+
+    fn since(&self, since_seq: u64) -> Vec<RuntimeEventEnvelope> {
+        self.ring
+            .iter()
+            .filter(|e| e.seq > since_seq)
+            .cloned()
+            .collect()
+    }
+
+    fn latest_seq(&self) -> u64 {
+        self.next_seq
+    }
+}
+
+/// Acknowledgement returned immediately when a chat request is accepted and queued.
+#[derive(Debug, Clone)]
+pub struct ChatDispatch {
+    pub session_id: RecordId,
+    pub user_turn_id: RecordId,
+    pub request_id: String,
+}
+
+/// Single common Clara OS runtime owning all durable stores, the namespace lock,
+/// the shared inference scheduler, project evaluation, and event broadcast.
+pub struct ClaraRuntime {
+    lock: StdMutex<Option<NamespaceLock>>,
+    paths: ClaraPaths,
+    config: ClaraConfig,
+    supervisor: Arc<Supervisor>,
+    memory: Arc<MemoryEngine>,
+    temporal: Arc<TemporalStore>,
+    governor: Arc<AutonomyGovernor>,
+    observatory: Arc<ObservatoryStore>,
+    library_checker: Arc<LibraryAutoChecker>,
+    curiosity: Arc<CuriosityEngine>,
+    bureau: Arc<BureauRuntime>,
+    projects: Arc<ProjectManager>,
+    sessions: Arc<SessionStore>,
+    scheduler: Option<Arc<InferenceScheduler>>,
+    cancellations: Arc<CancellationRegistry>,
+    shutdown_tx: watch::Sender<bool>,
+    worker_handle: AsyncMutex<Option<JoinHandle<()>>>,
+    events: StdMutex<EventLog>,
+    event_tx: broadcast::Sender<RuntimeEventEnvelope>,
+    degraded_subsystems: Vec<String>,
+}
+
+impl ClaraRuntime {
+    /// Start the runtime, probing a configured or local `llama-server` endpoint if reachable.
+    pub async fn start(paths: ClaraPaths, config: ClaraConfig) -> Result<Arc<Self>> {
+        let (base_url, health_url) = resolve_llama_urls(&config);
+        let backend = if probe_llama_server(&health_url).await {
+            let b: Arc<dyn InferenceBackend> = Arc::new(LlamaCppBackend::connect_existing(
+                base_url,
+                config.inference.max_context_tokens,
+            ));
+            Some(b)
+        } else {
+            None
+        };
+        Self::start_with_backend(paths, config, backend)
+    }
+
+    /// Start the runtime with an explicit optional [`InferenceBackend`].
+    #[allow(clippy::too_many_lines)]
+    pub fn start_with_backend(
+        paths: ClaraPaths,
+        config: ClaraConfig,
+        backend: Option<Arc<dyn InferenceBackend>>,
+    ) -> Result<Arc<Self>> {
+        paths
+            .ensure_dirs()
+            .map_err(|e| RuntimeError::Unavailable(e.to_string()))?;
+        let lock = NamespaceLock::acquire(&paths.state_dir)?;
+
+        let supervisor_store = Arc::new(SupervisorStore::open(
+            &paths.data_dir.join("supervisor.sqlite3"),
+        )?);
+        let quota = ResourceQuota {
+            max_queued_inference: config.inference.max_queued_requests,
+            ..ResourceQuota::default()
+        };
+        let (supervisor, _recovery) = Supervisor::start(supervisor_store, quota)?;
+        let supervisor = Arc::new(supervisor);
+
+        let memory = Arc::new(MemoryEngine::open(
+            &paths.data_dir.join("memory.sqlite3"),
+            Arc::new(LexicalHashEmbedder::default()),
+        )?);
+        let _ = memory.supersede_obsolete_permission_denials(Utc::now())?;
+
+        let temporal = Arc::new(TemporalStore::open(&paths.data_dir.join("uto.sqlite3"))?);
+        let governor_store = Arc::new(GovernorStore::open(
+            &paths.data_dir.join("governor.sqlite3"),
+        )?);
+        let governor = Arc::new(AutonomyGovernor::new(governor_store));
+        let observatory = Arc::new(ObservatoryStore::open(
+            &paths.data_dir.join("observatory.sqlite3"),
+        )?);
+        let library_checker = Arc::new(LibraryAutoChecker::open(
+            &paths.data_dir.join("library_checker.sqlite3"),
+            default_library_dir(),
+        )?);
+        let curiosity = Arc::new(
+            CuriosityEngine::open(
+                &paths.data_dir.join("curiosity.sqlite3"),
+                Arc::clone(&memory),
+                CuriosityPolicy::default(),
+            )
+            .map_err(|e| RuntimeError::Unavailable(e.to_string()))?,
+        );
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut degraded_subsystems = Vec::new();
+        let (scheduler, worker_handle) = if let Some(b) = backend {
+            let sched = Arc::new(InferenceScheduler::from_backend(
+                b,
+                config.inference.max_queued_requests,
+            ));
+            let worker_sched = Arc::clone(&sched);
+            let worker_shutdown = shutdown_rx;
+            let handle = tokio::spawn(async move {
+                worker_sched.run_worker(worker_shutdown).await;
+            });
+            (Some(sched), Some(handle))
+        } else {
+            degraded_subsystems.push("inference".to_string());
+            (None, None)
+        };
+
+        let model_name = config
+            .inference
+            .default_model
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        let bureau_store = Arc::new(
+            BureauStore::open(&paths.data_dir.join("bureau.sqlite3"))
+                .map_err(|e| RuntimeError::Unavailable(e.to_string()))?,
+        );
+        let executor = Arc::new(SchedulerBureauExecutor::new(
+            scheduler.clone(),
+            model_name,
+            Duration::from_secs(config.autonomy.per_item_timeout_secs.max(30)),
+        ));
+        let bureau = Arc::new(
+            BureauRuntime::new(bureau_store, Arc::clone(&memory), executor)
+                .with_governor(Arc::clone(&governor)),
+        );
+        let projects = Arc::new(ProjectManager::open(
+            &paths.data_dir.join("projects.sqlite3"),
+            paths.data_dir.join("artifacts"),
+            Arc::clone(&temporal),
+            Arc::clone(&bureau),
+        )?);
+        let sessions = Arc::new(SessionStore::open(
+            &paths.data_dir.join("sessions.sqlite3"),
+        )?);
+
+        let (event_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
+
+        let runtime = Arc::new(Self {
+            lock: StdMutex::new(Some(lock)),
+            paths,
+            config,
+            supervisor,
+            memory,
+            temporal,
+            governor,
+            observatory,
+            library_checker,
+            curiosity,
+            bureau,
+            projects,
+            sessions,
+            scheduler,
+            cancellations: Arc::new(CancellationRegistry::new()),
+            shutdown_tx,
+            worker_handle: AsyncMutex::new(worker_handle),
+            events: StdMutex::new(EventLog::new()),
+            event_tx,
+            degraded_subsystems,
+        });
+
+        let _ = runtime.observatory.record(NewObservation {
+            origin: BehaviorOrigin::Scripted,
+            category: ObservationCategory::IdlePeriod,
+            actor: Actor::System,
+            summary: "clara-runtime initialized".to_string(),
+            tokens_cost: 0,
+            recorded_at: Utc::now(),
+        });
+
+        Ok(runtime)
+    }
+
+    /// Paths owned by this runtime instance.
+    #[must_use]
+    pub const fn paths(&self) -> &ClaraPaths {
+        &self.paths
+    }
+
+    /// Configuration owned by this runtime instance.
+    #[must_use]
+    pub const fn config(&self) -> &ClaraConfig {
+        &self.config
+    }
+
+    /// Access the supervisor.
+    #[must_use]
+    pub const fn supervisor(&self) -> &Arc<Supervisor> {
+        &self.supervisor
+    }
+
+    /// Access the memory engine.
+    #[must_use]
+    pub const fn memory(&self) -> &Arc<MemoryEngine> {
+        &self.memory
+    }
+
+    /// Access the temporal store.
+    #[must_use]
+    pub const fn temporal(&self) -> &Arc<TemporalStore> {
+        &self.temporal
+    }
+
+    /// Access the autonomy governor.
+    #[must_use]
+    pub const fn governor(&self) -> &Arc<AutonomyGovernor> {
+        &self.governor
+    }
+
+    /// Access the observatory store.
+    #[must_use]
+    pub const fn observatory(&self) -> &Arc<ObservatoryStore> {
+        &self.observatory
+    }
+
+    /// Access the library auto-checker.
+    #[must_use]
+    pub const fn library_checker(&self) -> &Arc<LibraryAutoChecker> {
+        &self.library_checker
+    }
+
+    /// Access the curiosity engine.
+    #[must_use]
+    pub const fn curiosity(&self) -> &Arc<CuriosityEngine> {
+        &self.curiosity
+    }
+
+    /// Access the bureau runtime.
+    #[must_use]
+    pub const fn bureau(&self) -> &Arc<BureauRuntime> {
+        &self.bureau
+    }
+
+    /// Access the project manager.
+    #[must_use]
+    pub const fn projects(&self) -> &Arc<ProjectManager> {
+        &self.projects
+    }
+
+    /// Access the durable conversation session store.
+    #[must_use]
+    pub const fn sessions(&self) -> &Arc<SessionStore> {
+        &self.sessions
+    }
+
+    /// Access the shared inference scheduler if an inference backend is configured.
+    #[must_use]
+    pub const fn scheduler(&self) -> Option<&Arc<InferenceScheduler>> {
+        self.scheduler.as_ref()
+    }
+
+    /// Access the cancellation registry.
+    #[must_use]
+    pub const fn cancellations(&self) -> &Arc<CancellationRegistry> {
+        &self.cancellations
+    }
+
+    /// Subscribe to the runtime's internal shutdown signal (triggered by [`Self::shutdown`]).
+    #[must_use]
+    pub fn shutdown_rx(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// Emit a sequenced runtime event to both the bounded ring buffer and live subscribers.
+    pub fn emit_event(&self, event: RuntimeEvent) -> RuntimeEventEnvelope {
+        let env = {
+            let mut log = self
+                .events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            log.push(event)
+        };
+        let _ = self.event_tx.send(env.clone());
+        env
+    }
+
+    /// Return all buffered events with `seq > since_seq`.
+    #[must_use]
+    pub fn events_since(&self, since_seq: u64) -> Vec<RuntimeEventEnvelope> {
+        let log = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        log.since(since_seq)
+    }
+
+    /// Subscribe to live runtime events.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEventEnvelope> {
+        self.event_tx.subscribe()
+    }
+
+    /// Compute the current [`RuntimeStatus`] snapshot.
+    pub fn status(&self) -> Result<RuntimeStatus> {
+        let autonomy_enabled = self.governor.control_state()? == AutonomyControlState::Enabled;
+        let emergency_stopped = self.supervisor.store().is_emergency_stopped()?;
+        let active_projects = self
+            .projects
+            .list_projects()?
+            .into_iter()
+            .filter(|p| p.status == ProjectStatus::Active)
+            .count();
+        let latest_event_seq = {
+            let log = self
+                .events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            log.latest_seq()
+        };
+        Ok(RuntimeStatus {
+            autonomy_enabled,
+            emergency_stopped,
+            inference_ready: self.scheduler.is_some(),
+            degraded_subsystems: self.degraded_subsystems.clone(),
+            active_projects,
+            latest_event_seq,
+        })
+    }
+
+    /// Restore the latest durable session and its turns.
+    pub fn restore_session(&self) -> Result<Option<(SessionRecord, Vec<TurnRecord>)>> {
+        Ok(self.sessions.restore_latest_session()?)
+    }
+
+    /// Create a new durable session.
+    pub fn new_session(&self, title: Option<&str>, fresh_context: bool) -> Result<SessionRecord> {
+        let label = title.unwrap_or("Conversation");
+        Ok(self
+            .sessions
+            .create_session(label, fresh_context, Utc::now())?)
+    }
+
+    /// List turns for a session.
+    pub fn list_turns(
+        &self,
+        session_id: RecordId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<TurnRecord>> {
+        Ok(self.sessions.list_turns(session_id, limit, offset)?)
+    }
+
+    /// List all managed projects.
+    pub fn list_projects(&self) -> Result<Vec<ManagedProject>> {
+        Ok(self.projects.list_projects()?)
+    }
+
+    /// Persist a user turn, assemble a budgeted prompt, and stream inference through the
+    /// shared `InferenceScheduler` with `UserInterrupt` priority.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn send_chat(
+        self: &Arc<Self>,
+        session_id: Option<RecordId>,
+        request_id: String,
+        content: &str,
+        max_tokens: usize,
+        temperature: f32,
+        fresh_context: bool,
+    ) -> Result<ChatDispatch> {
+        let now = Utc::now();
+        let session = match session_id {
+            Some(id) => self
+                .sessions
+                .get_session(id)?
+                .ok_or_else(|| RuntimeError::NotFound(format!("session {id}")))?,
+            None => {
+                if let Some((latest, _)) = self.sessions.restore_latest_session()? {
+                    latest
+                } else {
+                    self.sessions
+                        .create_session("Conversation", fresh_context, now)?
+                }
+            }
+        };
+
+        // Always persist the user turn before dispatching inference.
+        let user_turn = self
+            .sessions
+            .submit_user_turn(session.id, &request_id, content, now)?;
+
+        let Some(ref scheduler) = self.scheduler else {
+            return Err(RuntimeError::Unavailable(
+                "inference scheduler is not available".to_string(),
+            ));
+        };
+
+        let model_name = self
+            .config
+            .inference
+            .default_model
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        let assistant_turn =
+            self.sessions
+                .begin_assistant_turn(session.id, &request_id, Some(&model_name), now)?;
+
+        let current_turns = self.sessions.list_turns(session.id, usize::MAX, 0)?;
+        let continuity_turns = if session.fresh_context {
+            None
+        } else {
+            self.sessions
+                .latest_completed_continuity(Some(session.id), 8)?
+                .map(|(_, turns)| turns)
+        };
+        let memory_hits = self
+            .memory
+            .search_semantic(content, 5, AccessClass::Public, false, Some(now))
+            .unwrap_or_default();
+
+        let identity = PersonaIdentity::default();
+        let system_prompt = format!(
+            "You are {}, a persistent autonomous cognitive system.",
+            identity.name
+        );
+        let messages = assemble_prompt_with_budget(
+            &system_prompt,
+            Some(&session),
+            &current_turns,
+            continuity_turns.as_deref(),
+            &memory_hits,
+            content,
+            Some(&request_id),
+            self.config.inference.max_context_tokens,
+            None,
+        );
+
+        let cancel_rx = self.cancellations.register_chat(&request_id);
+        let scheduler = Arc::clone(scheduler);
+        let runtime = Arc::clone(self);
+        let req_id_clone = request_id.clone();
+        let session_id_val = session.id;
+        let user_turn_id = user_turn.id;
+        let assistant_turn_id = assistant_turn.id;
+
+        tokio::spawn(async move {
+            let (delta_tx, mut delta_rx) = mpsc::channel::<String>(64);
+            let req = GenerateRequest {
+                model: model_name,
+                messages,
+                max_tokens: max_tokens.max(1),
+                temperature,
+                stop_token_ids: Vec::new(),
+                priority: InferencePriority::UserInterrupt,
+                timeout: Duration::from_secs(120),
+            };
+
+            let submit_fut = scheduler.submit_stream(req, cancel_rx, delta_tx);
+            tokio::pin!(submit_fut);
+
+            let mut partial = String::new();
+            let mut delta_count: usize = 0;
+            let mut rx_open = true;
+
+            let outcome = loop {
+                if rx_open {
+                    tokio::select! {
+                        maybe_delta = delta_rx.recv() => {
+                            if let Some(delta) = maybe_delta {
+                                partial.push_str(&delta);
+                                delta_count = delta_count.saturating_add(1);
+                                runtime.emit_event(RuntimeEvent::ChatDelta {
+                                    request_id: req_id_clone.clone(),
+                                    delta,
+                                });
+                                if delta_count % CHECKPOINT_DELTA_INTERVAL == 0 {
+                                    let _ = runtime.sessions.checkpoint_assistant_turn(
+                                        assistant_turn_id,
+                                        &partial,
+                                        Utc::now(),
+                                    );
+                                }
+                            } else {
+                                rx_open = false;
+                            }
+                        }
+                        res = &mut submit_fut => {
+                            break res;
+                        }
+                    }
+                } else {
+                    break submit_fut.await;
+                }
+            };
+
+            // Drain any remaining buffered deltas after submit_stream resolves.
+            while let Ok(delta) = delta_rx.try_recv() {
+                partial.push_str(&delta);
+                runtime.emit_event(RuntimeEvent::ChatDelta {
+                    request_id: req_id_clone.clone(),
+                    delta,
+                });
+            }
+
+            runtime.cancellations.remove_chat(&req_id_clone);
+
+            match outcome {
+                Ok(resp) => {
+                    let final_content = if resp.content.is_empty() {
+                        partial
+                    } else {
+                        resp.content
+                    };
+                    let prompt_tokens = u64::try_from(resp.usage.prompt_tokens).unwrap_or(u64::MAX);
+                    let completion_tokens =
+                        u64::try_from(resp.usage.completion_tokens).unwrap_or(u64::MAX);
+                    let reasoning_tokens = resp.reasoning_tokens;
+                    let ttft_ms = Some(resp.ttft_ms);
+                    let total_ms = resp.total_ms;
+
+                    if let Err(err) = runtime.sessions.finish_assistant_turn(
+                        assistant_turn_id,
+                        TurnStatus::Completed,
+                        &final_content,
+                        prompt_tokens,
+                        completion_tokens,
+                        reasoning_tokens,
+                        ttft_ms,
+                        total_ms,
+                        Utc::now(),
+                    ) {
+                        warn!(error = %err, "failed to finalize completed assistant turn");
+                    }
+
+                    runtime.emit_event(RuntimeEvent::ChatCompleted {
+                        request_id: req_id_clone,
+                        session_id: session_id_val,
+                        user_turn_id,
+                        assistant_turn_id,
+                        content: final_content,
+                        ttft_ms,
+                        total_ms,
+                        prompt_tokens,
+                        completion_tokens,
+                        reasoning_tokens,
+                    });
+                }
+                Err(InferenceError::Cancelled) => {
+                    let _ = runtime.sessions.finish_assistant_turn(
+                        assistant_turn_id,
+                        TurnStatus::Cancelled,
+                        &partial,
+                        0,
+                        0,
+                        0,
+                        None,
+                        0.0,
+                        Utc::now(),
+                    );
+                    runtime.emit_event(RuntimeEvent::ChatCancelled {
+                        request_id: req_id_clone,
+                        partial_content: partial,
+                    });
+                }
+                Err(err) => {
+                    let _ = runtime.sessions.finish_assistant_turn(
+                        assistant_turn_id,
+                        TurnStatus::Failed,
+                        &partial,
+                        0,
+                        0,
+                        0,
+                        None,
+                        0.0,
+                        Utc::now(),
+                    );
+                    runtime.emit_event(RuntimeEvent::ChatFailed {
+                        request_id: req_id_clone,
+                        error: err.to_string(),
+                        partial_content: partial,
+                    });
+                }
+            }
+        });
+
+        Ok(ChatDispatch {
+            session_id: session.id,
+            user_turn_id: user_turn.id,
+            request_id,
+        })
+    }
+
+    /// Cancel an active chat request by `request_id`.
+    pub fn cancel_chat(&self, request_id: &str) -> bool {
+        self.cancellations.cancel_chat(request_id)
+    }
+
+    /// Evaluate active projects under governor and emergency-stop gates.
+    ///
+    /// Skips any blocked project so other eligible `Active` projects can advance, and stays
+    /// idle without spending tokens when no eligible project exists.
+    pub fn evaluate_projects(&self) -> Result<(Option<RecordId>, String)> {
+        if self.governor.control_state()? != AutonomyControlState::Enabled {
+            return Ok((None, "autonomy governor not enabled".to_string()));
+        }
+        if self.supervisor.store().is_emergency_stopped()? {
+            return Ok((None, "emergency stop active".to_string()));
+        }
+
+        let active_projects: Vec<ManagedProject> = self
+            .projects
+            .list_projects()?
+            .into_iter()
+            .filter(|p| p.status == ProjectStatus::Active)
+            .collect();
+
+        if active_projects.is_empty() {
+            return Ok((None, "no active projects".to_string()));
+        }
+
+        for project in active_projects {
+            let _cancel_rx = self.cancellations.register_project(project.id);
+            let step_res =
+                self.projects
+                    .step_project_governed(project.id, &self.governor, Utc::now());
+            self.cancellations.remove_project(project.id);
+
+            match step_res {
+                Ok(updated) => {
+                    self.emit_event(RuntimeEvent::ProjectUpdated {
+                        project_id: updated.id,
+                        status: updated.status,
+                    });
+                    if updated.status == ProjectStatus::Suspended {
+                        debug!(
+                            project_id = %updated.id,
+                            "project blocked/suspended; checking next eligible project"
+                        );
+                        continue;
+                    }
+                    let summary = format!(
+                        "advanced project '{}' ({})",
+                        updated.title,
+                        updated.status.as_str()
+                    );
+                    self.emit_event(RuntimeEvent::AutonomyActivity {
+                        summary: summary.clone(),
+                    });
+                    return Ok((Some(updated.id), summary));
+                }
+                Err(err) => {
+                    warn!(
+                        project_id = %project.id,
+                        error = %err,
+                        "project step failed/blocked; skipping to next eligible project"
+                    );
+                }
+            }
+        }
+
+        Ok((None, "all active projects blocked or idle".to_string()))
+    }
+
+    /// Stop a project, cancelling any active project token and emitting `ProjectUpdated`.
+    pub fn stop_project(&self, project_id: RecordId, reason: Option<&str>) -> Result<u64> {
+        self.cancellations.cancel_project(project_id);
+        let gen = self.projects.stop_project_with_reason(
+            project_id,
+            &Actor::Clara,
+            reason,
+            Utc::now(),
+        )?;
+        self.emit_event(RuntimeEvent::ProjectUpdated {
+            project_id,
+            status: ProjectStatus::Stopped,
+        });
+        Ok(gen)
+    }
+
+    /// Resume a stopped project back to `Active` and emit `ProjectUpdated`.
+    pub fn resume_project(&self, project_id: RecordId) -> Result<u64> {
+        let gen = self
+            .projects
+            .resume_project(project_id, &Actor::Clara, Utc::now())?;
+        self.emit_event(RuntimeEvent::ProjectUpdated {
+            project_id,
+            status: ProjectStatus::Active,
+        });
+        Ok(gen)
+    }
+
+    /// Toggle the global emergency stop state on the supervisor.
+    pub async fn toggle_emergency_stop(&self) -> Result<bool> {
+        let stopped = self.supervisor.store().is_emergency_stopped()?;
+        let new_state = if stopped {
+            self.supervisor.clear_emergency_stop().await?;
+            false
+        } else {
+            self.supervisor
+                .trigger_emergency_stop("runtime emergency stop toggled")
+                .await?;
+            self.cancellations.cancel_all();
+            true
+        };
+        if let Ok(status) = self.status() {
+            self.emit_event(RuntimeEvent::StatusUpdated(status));
+        }
+        Ok(new_state)
+    }
+
+    /// Shut down workers, save supervisor state, and release the namespace lock.
+    pub async fn shutdown(&self) -> Result<()> {
+        let _ = self.shutdown_tx.send(true);
+        self.cancellations.cancel_all();
+
+        let handle = {
+            let mut guard = self.worker_handle.lock().await;
+            guard.take()
+        };
+        if let Some(h) = handle {
+            match tokio::time::timeout(Duration::from_secs(5), h).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => warn!(error = %err, "scheduler worker join error"),
+                Err(_) => warn!("scheduler worker did not exit within 5s"),
+            }
+        }
+
+        self.supervisor.shutdown().await?;
+
+        let lock = {
+            let mut guard = self
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.take()
+        };
+        drop(lock);
+
+        info!("clara-runtime shut down cleanly");
+        Ok(())
+    }
+}
+
+fn resolve_llama_urls(config: &ClaraConfig) -> (String, String) {
+    let raw = ["LLAMA_SERVER_URL", "DREADNOUGHT_URL"]
+        .into_iter()
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            config
+                .inference
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| DEFAULT_LLAMA_SERVER_URL.to_string());
+    let base = raw.trim_end_matches('/').to_string();
+    let health = format!("{base}/health");
+    (base, health)
+}
+
+async fn probe_llama_server(health_url: &str) -> bool {
+    let Some(rest) = health_url
+        .strip_prefix("http://")
+        .or_else(|| health_url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty() {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(LLAMA_PROBE_TIMEOUT_MS),
+            tokio::net::TcpStream::connect(host_port),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}

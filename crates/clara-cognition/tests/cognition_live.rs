@@ -16,11 +16,10 @@ use tempfile::TempDir;
 use tokio::sync::watch;
 
 #[tokio::test]
+#[ignore = "requires CLARA_TEST_MODEL live GGUF path"]
 async fn live_cognitive_cycle_with_llamacpp_and_memory() {
-    let Ok(model) = std::env::var("CLARA_TEST_MODEL") else {
-        eprintln!("skipping live_cognitive_cycle: CLARA_TEST_MODEL not set");
-        return;
-    };
+    let model = std::env::var("CLARA_TEST_MODEL")
+        .expect("live_cognitive_cycle_with_llamacpp_and_memory requires CLARA_TEST_MODEL");
 
     let tmp = TempDir::new().unwrap();
     let now = Utc::now();

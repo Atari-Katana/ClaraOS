@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::error::Result;
 
@@ -94,6 +94,16 @@ pub struct TokenDelta {
     pub finish_reason: Option<String>,
 }
 
+/// Method used to determine token counts in [`GenerateResponse`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TokenCountMethod {
+    BackendUsage,
+    ExactTokenizer,
+    Estimated,
+    #[default]
+    Unavailable,
+}
+
 /// Token accounting for a completed request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
@@ -111,6 +121,72 @@ pub struct GenerateResponse {
     pub ttft_ms: f64,
     pub total_ms: f64,
     pub decode_tps: f64,
+    pub backend_ttft_ms: Option<f64>,
+    pub scheduler_queue_wait_ms: f64,
+    pub end_to_end_tps: Option<f64>,
+    pub engine_decode_tps: Option<f64>,
+    pub reasoning_tokens: u64,
+    pub token_count_method: TokenCountMethod,
+    pub cancellation_delay_ms: Option<f64>,
+}
+
+pub(crate) fn compute_end_to_end_tps(completion_tokens: usize, total_ms: f64) -> Option<f64> {
+    (completion_tokens > 0 && total_ms > 0.0).then(|| {
+        f64::from(u32::try_from(completion_tokens).unwrap_or(u32::MAX)) / (total_ms / 1000.0)
+    })
+}
+
+pub(crate) fn compute_engine_decode_tps(
+    completion_tokens: usize,
+    backend_ttft_ms: Option<f64>,
+    total_ms: f64,
+) -> Option<f64> {
+    let ttft = backend_ttft_ms?;
+    if completion_tokens > 1 && total_ms > ttft {
+        let decode_ms = total_ms - ttft;
+        Some(
+            f64::from(u32::try_from(completion_tokens - 1).unwrap_or(u32::MAX))
+                / (decode_ms / 1000.0),
+        )
+    } else {
+        None
+    }
+}
+
+pub(crate) fn build_non_stream_response(
+    content: String,
+    finish_reason: Option<String>,
+    usage: TokenUsage,
+    reasoning_tokens: u64,
+    total_ms: f64,
+) -> GenerateResponse {
+    let decode_tps = if total_ms > 0.0 {
+        f64::from(u32::try_from(usage.completion_tokens).unwrap_or(u32::MAX)) / (total_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let end_to_end_tps = compute_end_to_end_tps(usage.completion_tokens, total_ms);
+    let token_count_method = if usage.completion_tokens > 0 {
+        TokenCountMethod::BackendUsage
+    } else {
+        TokenCountMethod::Unavailable
+    };
+
+    GenerateResponse {
+        content,
+        finish_reason,
+        usage,
+        ttft_ms: total_ms,
+        total_ms,
+        decode_tps,
+        backend_ttft_ms: None,
+        scheduler_queue_wait_ms: 0.0,
+        end_to_end_tps,
+        engine_decode_tps: None,
+        reasoning_tokens,
+        token_count_method,
+        cancellation_delay_ms: None,
+    }
 }
 
 /// Health snapshot reported by Dreadnought `/health`.
@@ -149,5 +225,13 @@ pub trait InferenceBackend: Send + Sync {
         &'a self,
         req: &'a GenerateRequest,
         cancel_rx: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = Result<GenerateResponse>> + Send + 'a>>;
+
+    /// Execute a streaming completion with cancellation, timeout, and delta channel.
+    fn generate_stream<'a>(
+        &'a self,
+        req: &'a GenerateRequest,
+        cancel_rx: watch::Receiver<bool>,
+        on_delta: mpsc::Sender<String>,
     ) -> Pin<Box<dyn Future<Output = Result<GenerateResponse>> + Send + 'a>>;
 }

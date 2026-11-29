@@ -1105,6 +1105,7 @@ dependencies = [
  "clara-memory",
  "clara-observatory",
  "clara-projects",
+ "clara-runtime",
  "clara-sandbox",
  "clara-supervisor",
  "clara-ui",
@@ -1129,6 +1130,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1217,6 +1219,7 @@ dependencies = [
  "clara-memory",
  "clara-observatory",
  "clara-projects",
+ "clara-runtime",
  "clara-sandbox",
  "clara-supervisor",
  "clara-uto",
@@ -1227,6 +1230,35 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "clara-diagnostics"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clara-bureau",
+ "clara-conversation",
+ "clara-core",
+ "clara-curiosity",
+ "clara-governor",
+ "clara-inference",
+ "clara-memory",
+ "clara-observatory",
+ "clara-projects",
+ "clara-runtime",
+ "clara-supervisor",
+ "clara-uto",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1251,13 +1283,16 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clara-bureau",
+ "clara-conversation",
  "clara-core",
  "clara-curiosity",
+ "clara-diagnostics",
  "clara-governor",
  "clara-inference",
  "clara-memory",
  "clara-observatory",
  "clara-projects",
+ "clara-runtime",
  "clara-supervisor",
  "clara-ui",
  "clara-uto",
@@ -1271,6 +1306,7 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -1342,6 +1378,31 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "clara-runtime"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clara-bureau",
+ "clara-cognition",
+ "clara-conversation",
+ "clara-core",
+ "clara-curiosity",
+ "clara-governor",
+ "clara-inference",
+ "clara-memory",
+ "clara-observatory",
+ "clara-projects",
+ "clara-supervisor",
+ "clara-uto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

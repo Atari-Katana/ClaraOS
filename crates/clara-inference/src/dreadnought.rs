@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tracing::{info, warn};
 
 use crate::error::{InferenceError, Result};
 use crate::types::{
-    ChatMessage, ChatTokenCount, EngineHealth, EngineTelemetry, GenerateRequest, GenerateResponse,
-    InferenceBackend, MemoryTelemetry, TokenDelta, TokenUsage,
+    build_non_stream_response, compute_end_to_end_tps, compute_engine_decode_tps, ChatMessage,
+    ChatTokenCount, EngineHealth, EngineTelemetry, GenerateRequest, GenerateResponse,
+    InferenceBackend, MemoryTelemetry, TokenCountMethod, TokenDelta, TokenUsage,
 };
 
 /// Configuration for launching or connecting to Dreadnought.
@@ -112,19 +113,42 @@ struct OpenAiMessage {
     content: String,
 }
 
+#[derive(Deserialize, Default)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
+}
+
 #[derive(Deserialize)]
 #[allow(clippy::struct_field_names)]
 struct OpenAiUsage {
     prompt_tokens: usize,
     completion_tokens: usize,
     total_tokens: usize,
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+impl OpenAiUsage {
+    fn extracted_reasoning_tokens(&self) -> Option<u64> {
+        self.reasoning_tokens.or_else(|| {
+            self.completion_tokens_details
+                .as_ref()
+                .and_then(|d| d.reasoning_tokens)
+        })
+    }
 }
 
 #[derive(Deserialize)]
 struct OpenAiStreamChunk {
+    #[serde(default)]
     choices: Vec<OpenAiStreamChoice>,
     #[serde(default)]
     completion_tokens: usize,
+    #[serde(default)]
+    usage: Option<OpenAiUsage>,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +160,10 @@ struct OpenAiStreamChoice {
 #[derive(Deserialize)]
 struct OpenAiDelta {
     content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
 }
 
 /// Native Rust Dreadnought inference backend.
@@ -446,26 +474,23 @@ impl DreadnoughtBackend {
                 status: 500,
                 message: "empty choices array".to_string(),
             })?;
+        let reasoning_tokens = parsed
+            .usage
+            .as_ref()
+            .and_then(OpenAiUsage::extracted_reasoning_tokens)
+            .unwrap_or(0);
         let usage = parsed.usage.map_or(TokenUsage::default(), |u| TokenUsage {
             prompt_tokens: u.prompt_tokens,
             completion_tokens: u.completion_tokens,
             total_tokens: u.total_tokens,
         });
-        let decode_tps = if total_ms > 0.0 {
-            f64::from(u32::try_from(usage.completion_tokens).unwrap_or(u32::MAX))
-                / (total_ms / 1000.0)
-        } else {
-            0.0
-        };
-
-        Ok(GenerateResponse {
-            content: choice.message.content,
-            finish_reason: choice.finish_reason,
+        Ok(build_non_stream_response(
+            choice.message.content,
+            choice.finish_reason,
             usage,
-            ttft_ms: total_ms,
+            reasoning_tokens,
             total_ms,
-            decode_tps,
-        })
+        ))
     }
 
     /// Execute a streaming SSE completion, invoking `on_delta` for each token chunk.
@@ -567,52 +592,62 @@ impl DreadnoughtBackend {
             }
         }
 
-        Ok(build_stream_response(
-            started,
-            state.ttft_ms,
-            state.completion_tokens,
-            state.full_text,
-            state.finish_reason,
-        ))
+        Ok(build_stream_response(started, state))
     }
 }
 
-fn build_stream_response(
-    started: Instant,
-    ttft_ms: Option<f64>,
-    completion_tokens: usize,
-    content: String,
-    finish_reason: Option<String>,
-) -> GenerateResponse {
+fn build_stream_response(started: Instant, state: StreamState) -> GenerateResponse {
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let ttft = ttft_ms.unwrap_or(total_ms);
+    let ttft = state.ttft_ms.unwrap_or(total_ms);
     let decode_ms = (total_ms - ttft).max(0.001);
-    let decode_tps = if completion_tokens > 1 {
-        f64::from(u32::try_from(completion_tokens - 1).unwrap_or(u32::MAX)) / (decode_ms / 1000.0)
+    let decode_tps = if state.completion_tokens > 1 {
+        f64::from(u32::try_from(state.completion_tokens - 1).unwrap_or(u32::MAX))
+            / (decode_ms / 1000.0)
     } else if total_ms > 0.0 {
-        f64::from(u32::try_from(completion_tokens).unwrap_or(u32::MAX)) / (total_ms / 1000.0)
+        f64::from(u32::try_from(state.completion_tokens).unwrap_or(u32::MAX)) / (total_ms / 1000.0)
     } else {
         0.0
     };
+    let end_to_end_tps = compute_end_to_end_tps(state.completion_tokens, total_ms);
+    let engine_decode_tps =
+        compute_engine_decode_tps(state.completion_tokens, state.ttft_ms, total_ms);
+    let token_count_method = if state.completion_tokens == 0 {
+        TokenCountMethod::Unavailable
+    } else if state.saw_backend_usage {
+        TokenCountMethod::BackendUsage
+    } else {
+        TokenCountMethod::Estimated
+    };
 
     GenerateResponse {
-        content,
-        finish_reason,
+        content: state.full_text,
+        finish_reason: state.finish_reason,
         usage: TokenUsage {
-            prompt_tokens: 0,
-            completion_tokens,
-            total_tokens: completion_tokens,
+            prompt_tokens: state.prompt_tokens,
+            completion_tokens: state.completion_tokens,
+            total_tokens: state.prompt_tokens + state.completion_tokens,
         },
         ttft_ms: ttft,
         total_ms,
         decode_tps,
+        backend_ttft_ms: state.ttft_ms,
+        scheduler_queue_wait_ms: 0.0,
+        end_to_end_tps,
+        engine_decode_tps,
+        reasoning_tokens: state.reasoning_tokens,
+        token_count_method,
+        cancellation_delay_ms: None,
     }
 }
 
 #[derive(Default)]
 struct StreamState {
     ttft_ms: Option<f64>,
+    prompt_tokens: usize,
     completion_tokens: usize,
+    reasoning_tokens: u64,
+    saw_backend_usage: bool,
+    saw_backend_reasoning_tokens: bool,
     content_chunks: usize,
     full_text: String,
     finish_reason: Option<String>,
@@ -635,10 +670,35 @@ where
         return true;
     }
     if let Ok(parsed) = serde_json::from_str::<OpenAiStreamChunk>(data) {
-        if parsed.completion_tokens > 0 {
+        if let Some(usage) = parsed.usage {
+            state.prompt_tokens = usage.prompt_tokens;
+            if let Some(rt) = usage.extracted_reasoning_tokens() {
+                state.reasoning_tokens = rt;
+                state.saw_backend_reasoning_tokens = true;
+            }
+            if usage.completion_tokens > 0 {
+                state.completion_tokens = usage.completion_tokens;
+                state.saw_backend_usage = true;
+            }
+        } else if parsed.completion_tokens > 0 {
             state.completion_tokens = parsed.completion_tokens;
+            state.saw_backend_usage = true;
         }
         if let Some(ch) = parsed.choices.into_iter().next() {
+            if ch
+                .delta
+                .reasoning_content
+                .as_deref()
+                .is_some_and(|r| !r.is_empty())
+                || ch.delta.reasoning.as_deref().is_some_and(|r| !r.is_empty())
+            {
+                if state.ttft_ms.is_none() {
+                    state.ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                if !state.saw_backend_reasoning_tokens {
+                    state.reasoning_tokens += 1;
+                }
+            }
             if let Some(txt) = ch.delta.content {
                 if state.ttft_ms.is_none() && !txt.is_empty() {
                     state.ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
@@ -744,5 +804,16 @@ impl InferenceBackend for DreadnoughtBackend {
         cancel_rx: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = Result<GenerateResponse>> + Send + 'a>> {
         Box::pin(self.generate(req, cancel_rx))
+    }
+
+    fn generate_stream<'a>(
+        &'a self,
+        req: &'a GenerateRequest,
+        cancel_rx: watch::Receiver<bool>,
+        on_delta: mpsc::Sender<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<GenerateResponse>> + Send + 'a>> {
+        Box::pin(self.generate_stream(req, cancel_rx, move |delta| {
+            let _ = on_delta.try_send(delta.text.clone());
+        }))
     }
 }

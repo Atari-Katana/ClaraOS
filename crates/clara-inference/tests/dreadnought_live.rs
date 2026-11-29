@@ -13,11 +13,10 @@ use tempfile::TempDir;
 use tokio::sync::watch;
 
 #[tokio::test]
+#[ignore = "requires CLARA_TEST_MODEL live GGUF path"]
 async fn live_llamacpp_load_stream_cancel_long_ctx_and_unload() {
-    let Ok(model) = std::env::var("CLARA_TEST_MODEL") else {
-        eprintln!("skipping live_llamacpp test: CLARA_TEST_MODEL not set");
-        return;
-    };
+    let model = std::env::var("CLARA_TEST_MODEL")
+        .expect("live_llamacpp_load_stream_cancel_long_ctx_and_unload requires CLARA_TEST_MODEL");
 
     let tmp = TempDir::new().unwrap();
     let cfg = LlamaCppConfig::isolated(tmp.path(), Some(PathBuf::from(model)), 2048).unwrap();

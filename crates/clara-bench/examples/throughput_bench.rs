@@ -60,7 +60,8 @@ async fn direct_sample(client: &reqwest::Client, endpoint: &str, run: usize) -> 
             "messages": [{"role": "user", "content": PROMPT}],
             "max_tokens": OUTPUT_TOKENS,
             "temperature": 0.0,
-            "stream": true
+            "stream": true,
+            "stream_options": {"include_usage": true}
         }))
         .send()
         .await;
@@ -105,12 +106,12 @@ async fn direct_sample(client: &reqwest::Client, endpoint: &str, run: usize) -> 
                 continue;
             }
             if let Ok(frame) = serde_json::from_str::<Value>(data) {
-                completion_tokens = completion_tokens.max(
-                    frame["completion_tokens"]
-                        .as_u64()
-                        .and_then(|value| usize::try_from(value).ok())
-                        .unwrap_or(0),
-                );
+                let frame_tokens = frame["usage"]["completion_tokens"]
+                    .as_u64()
+                    .or_else(|| frame["completion_tokens"].as_u64())
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                completion_tokens = completion_tokens.max(frame_tokens);
                 let content = frame["choices"][0]["delta"]["content"]
                     .as_str()
                     .unwrap_or("");
@@ -214,23 +215,29 @@ fn failed(path: &'static str, run: usize, started: Instant, error: String) -> Sa
 async fn main() {
     let endpoint =
         std::env::var("DREADNOUGHT_URL").unwrap_or_else(|_| "http://127.0.0.1:18089".to_string());
-    let mut lines = Vec::new();
-    lines.extend(
-        clara_pipeline_samples()
-            .await
-            .into_iter()
-            .map(|sample| sample.json_line()),
-    );
+    let mut samples = clara_pipeline_samples().await;
     let client = reqwest::Client::new();
     let backend = DreadnoughtBackend::connect_existing(&endpoint, 2048);
     for run in 0..RUNS {
-        lines.push(direct_sample(&client, &endpoint, run).await.json_line());
-        lines.push(full_stack_sample(&backend, run).await.json_line());
+        samples.push(direct_sample(&client, &endpoint, run).await);
+        samples.push(full_stack_sample(&backend, run).await);
     }
+    let lines: Vec<String> = samples.iter().map(Sample::json_line).collect();
     for line in &lines {
         println!("{line}");
     }
     if let Ok(path) = std::env::var("CLARA_BENCH_OUTPUT") {
         std::fs::write(path, format!("{}\n", lines.join("\n"))).expect("write benchmark output");
+    }
+    let failures: Vec<&Sample> = samples
+        .iter()
+        .filter(|s| s.error.is_some() || s.completion_tokens == 0)
+        .collect();
+    if !failures.is_empty() {
+        eprintln!(
+            "throughput_bench failed: {} sample(s) had errors or 0 completion tokens",
+            failures.len()
+        );
+        std::process::exit(1);
     }
 }

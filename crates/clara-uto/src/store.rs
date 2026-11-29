@@ -85,6 +85,7 @@ impl TemporalStore {
             "CREATE TABLE IF NOT EXISTS uto_projects (
                 id TEXT PRIMARY KEY,
                 meta_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
                 title TEXT NOT NULL,
                 goal TEXT NOT NULL,
                 termination_condition TEXT
@@ -184,6 +185,19 @@ impl TemporalStore {
             CREATE INDEX IF NOT EXISTS idx_uto_audit_target ON uto_audit_events(target_record_id);",
         )?;
 
+        let has_project_status: bool = conn
+            .prepare("PRAGMA table_info(uto_projects)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .iter()
+            .any(|col| col == "status");
+        if !has_project_status {
+            conn.execute(
+                "ALTER TABLE uto_projects ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'",
+                [],
+            )?;
+        }
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -200,11 +214,12 @@ impl TemporalStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT INTO uto_projects (id, meta_json, title, goal, termination_condition)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO uto_projects (id, meta_json, status, title, goal, termination_condition)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 project.meta.id.to_string(),
                 serde_json::to_string(&project.meta)?,
+                status_str(project.meta.status),
                 project.title,
                 project.goal,
                 project.termination_condition,
@@ -914,6 +929,162 @@ impl TemporalStore {
         Ok(())
     }
 
+    /// Stop a project without deleting it: marks the project and its active tasks `Cancelled`.
+    pub fn stop_project(
+        &self,
+        project_id: RecordId,
+        actor: &Actor,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let meta_j: Option<String> = tx
+            .query_row(
+                "SELECT meta_json FROM uto_projects WHERE id = ?1",
+                params![project_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(mj) = meta_j else {
+            return Err(UtoError::NotFound(project_id.to_string()));
+        };
+        let mut meta: RecordMeta = serde_json::from_str(&mj)?;
+        meta.check_mutation(actor, meta.revision)?;
+        if matches!(meta.status, RecordStatus::Cancelled | RecordStatus::Deleted) {
+            return Ok(());
+        }
+
+        meta.status = RecordStatus::Cancelled;
+        meta.revision = meta.revision.next();
+        meta.updated_at = now;
+        meta.last_edited_by = actor.clone();
+        let after_meta_json = serde_json::to_string(&meta)?;
+
+        tx.execute(
+            "UPDATE uto_projects SET meta_json = ?1, status = ?2 WHERE id = ?3",
+            params![
+                after_meta_json,
+                status_str(meta.status),
+                project_id.to_string()
+            ],
+        )?;
+
+        let task_rows: Vec<(String, String)> = {
+            let mut task_stmt = tx.prepare(
+                "SELECT id, meta_json FROM uto_tasks
+                 WHERE project_id = ?1 AND status IN ('pending', 'in_progress', 'suspended')",
+            )?;
+            let rows = task_stmt
+                .query_map(params![project_id.to_string()], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        for (task_id_str, task_meta_json) in task_rows {
+            let mut task_meta: RecordMeta = serde_json::from_str(&task_meta_json)?;
+            if task_meta.check_mutation(actor, task_meta.revision).is_err() {
+                continue;
+            }
+            task_meta.status = RecordStatus::Cancelled;
+            task_meta.revision = task_meta.revision.next();
+            task_meta.updated_at = now;
+            task_meta.last_edited_by = actor.clone();
+            tx.execute(
+                "UPDATE uto_tasks SET meta_json = ?1, status = ?2, revision = ?3 WHERE id = ?4",
+                params![
+                    serde_json::to_string(&task_meta)?,
+                    status_str(RecordStatus::Cancelled),
+                    task_meta.revision.0,
+                    task_id_str,
+                ],
+            )?;
+        }
+
+        record_audit(
+            &tx,
+            project_id,
+            actor,
+            now,
+            "stop_project",
+            Some(&mj),
+            Some(&after_meta_json),
+            None,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Resume a stopped (`Cancelled` or `Suspended`) project back to `InProgress`.
+    pub fn resume_project(
+        &self,
+        project_id: RecordId,
+        actor: &Actor,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let meta_j: Option<String> = tx
+            .query_row(
+                "SELECT meta_json FROM uto_projects WHERE id = ?1",
+                params![project_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(mj) = meta_j else {
+            return Err(UtoError::NotFound(project_id.to_string()));
+        };
+        let mut meta: RecordMeta = serde_json::from_str(&mj)?;
+        meta.check_mutation(actor, meta.revision)?;
+        if meta.status == RecordStatus::InProgress {
+            return Ok(());
+        }
+        if !matches!(
+            meta.status,
+            RecordStatus::Cancelled | RecordStatus::Suspended
+        ) {
+            return Err(UtoError::Validation(format!(
+                "cannot resume project in status {:?}",
+                meta.status
+            )));
+        }
+
+        meta.status = RecordStatus::InProgress;
+        meta.revision = meta.revision.next();
+        meta.updated_at = now;
+        meta.last_edited_by = actor.clone();
+        let after_meta_json = serde_json::to_string(&meta)?;
+
+        tx.execute(
+            "UPDATE uto_projects SET meta_json = ?1, status = ?2 WHERE id = ?3",
+            params![
+                after_meta_json,
+                status_str(meta.status),
+                project_id.to_string()
+            ],
+        )?;
+
+        record_audit(
+            &tx,
+            project_id,
+            actor,
+            now,
+            "resume_project",
+            Some(&mj),
+            Some(&after_meta_json),
+            None,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Create a Daily Routine definition.
     pub fn create_routine(
         &self,
@@ -1558,5 +1729,163 @@ mod tests {
             .schedule_clara_event_avoiding_protected(pushed_event)
             .unwrap_err();
         assert!(matches!(err, UtoError::Validation(_)));
+    }
+
+    #[test]
+    fn stop_project_preserves_project_and_tasks_and_resume_restores_in_progress() {
+        let store = TemporalStore::open_in_memory().unwrap();
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 20, 14, 0, 0).unwrap();
+        let t1 = t0 + Duration::minutes(10);
+        let t2 = t0 + Duration::minutes(20);
+
+        let mut project_meta = RecordMeta::new(Ownership::ClaraOwned, Actor::Clara, t0);
+        project_meta.status = RecordStatus::InProgress;
+        let project = Project {
+            meta: project_meta,
+            title: "Alpha Project".into(),
+            goal: "Ship Stage 1".into(),
+            termination_condition: None,
+        };
+        store.create_project(&project).unwrap();
+
+        let mut active_meta = RecordMeta::new(Ownership::ClaraOwned, Actor::Clara, t0);
+        active_meta.project_id = Some(project.meta.id);
+        active_meta.status = RecordStatus::InProgress;
+        let active_task = Task {
+            meta: active_meta,
+            title: "Active task".into(),
+            description: None,
+            priority: 1,
+            due_at: None,
+            estimated_minutes: Some(30),
+            tags: vec![],
+            linked_event_id: None,
+        };
+        store.create_task(&active_task).unwrap();
+
+        let mut completed_meta = RecordMeta::new(Ownership::ClaraOwned, Actor::Clara, t0);
+        completed_meta.project_id = Some(project.meta.id);
+        completed_meta.status = RecordStatus::Completed;
+        let completed_task = Task {
+            meta: completed_meta,
+            title: "Done task".into(),
+            description: None,
+            priority: 2,
+            due_at: None,
+            estimated_minutes: None,
+            tags: vec![],
+            linked_event_id: None,
+        };
+        store.create_task(&completed_task).unwrap();
+
+        let mut protected_meta = RecordMeta::new(Ownership::ProtectedUser, Actor::User, t0);
+        protected_meta.project_id = Some(project.meta.id);
+        protected_meta.status = RecordStatus::Pending;
+        let protected_task = Task {
+            meta: protected_meta,
+            title: "Protected user task".into(),
+            description: None,
+            priority: 1,
+            due_at: None,
+            estimated_minutes: None,
+            tags: vec![],
+            linked_event_id: None,
+        };
+        store.create_task(&protected_task).unwrap();
+
+        store
+            .stop_project(project.meta.id, &Actor::Clara, t1)
+            .unwrap();
+
+        // Project row is preserved and marked Cancelled.
+        let projects = store.list_projects().unwrap();
+        let stopped_project = projects
+            .iter()
+            .find(|p| p.meta.id == project.meta.id)
+            .expect("project row preserved");
+        assert_eq!(stopped_project.meta.status, RecordStatus::Cancelled);
+        assert_eq!(stopped_project.meta.revision, Revision(2));
+        assert_eq!(stopped_project.meta.updated_at, t1);
+
+        // Idempotent when already Cancelled.
+        store
+            .stop_project(project.meta.id, &Actor::Clara, t1)
+            .unwrap();
+        let projects_after_idempotent = store.list_projects().unwrap();
+        let still_stopped = projects_after_idempotent
+            .iter()
+            .find(|p| p.meta.id == project.meta.id)
+            .unwrap();
+        assert_eq!(still_stopped.meta.revision, Revision(2));
+
+        // Tasks are preserved with their project_id links intact.
+        let reloaded_active = store.get_task(active_task.meta.id).unwrap().unwrap();
+        assert_eq!(reloaded_active.meta.status, RecordStatus::Cancelled);
+        assert_eq!(reloaded_active.meta.project_id, Some(project.meta.id));
+        assert_eq!(reloaded_active.meta.revision, Revision(2));
+
+        // Completed task remains Completed.
+        let reloaded_completed = store.get_task(completed_task.meta.id).unwrap().unwrap();
+        assert_eq!(reloaded_completed.meta.status, RecordStatus::Completed);
+        assert_eq!(reloaded_completed.meta.project_id, Some(project.meta.id));
+
+        // ProtectedUser task is not cancelled by Actor::Clara.
+        let reloaded_protected = store.get_task(protected_task.meta.id).unwrap().unwrap();
+        assert_eq!(reloaded_protected.meta.status, RecordStatus::Pending);
+        assert_eq!(reloaded_protected.meta.project_id, Some(project.meta.id));
+
+        // Resume restores InProgress and increments revision.
+        store
+            .resume_project(project.meta.id, &Actor::Clara, t2)
+            .unwrap();
+        let projects_after_resume = store.list_projects().unwrap();
+        let resumed_project = projects_after_resume
+            .iter()
+            .find(|p| p.meta.id == project.meta.id)
+            .unwrap();
+        assert_eq!(resumed_project.meta.status, RecordStatus::InProgress);
+        assert_eq!(resumed_project.meta.revision, Revision(3));
+        assert_eq!(resumed_project.meta.updated_at, t2);
+
+        // Audit trail recorded stop_project and resume_project.
+        let audits = store.audit_history(project.meta.id).unwrap();
+        let actions: Vec<&str> = audits.iter().map(|a| a.action.as_str()).collect();
+        assert!(actions.contains(&"stop_project"));
+        assert!(actions.contains(&"resume_project"));
+    }
+
+    #[test]
+    fn init_adds_status_column_to_legacy_uto_projects_table() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("legacy_uto.sqlite3");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE uto_projects (
+                    id TEXT PRIMARY KEY,
+                    meta_json TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    goal TEXT NOT NULL,
+                    termination_condition TEXT
+                );",
+            )
+            .unwrap();
+        }
+
+        let store = TemporalStore::open(&db).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 11, 20, 14, 0, 0).unwrap();
+        let project = Project {
+            meta: RecordMeta::new(Ownership::ClaraOwned, Actor::Clara, now),
+            title: "Migrated Project".into(),
+            goal: "Verify status column".into(),
+            termination_condition: None,
+        };
+        store.create_project(&project).unwrap();
+        store
+            .stop_project(project.meta.id, &Actor::Clara, now)
+            .unwrap();
+
+        let projects = store.list_projects().unwrap();
+        assert_eq!(projects[0].meta.status, RecordStatus::Cancelled);
     }
 }

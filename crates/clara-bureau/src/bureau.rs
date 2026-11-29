@@ -63,6 +63,12 @@ impl DreadnoughtBureauExecutor {
             timeout,
         }
     }
+
+    /// Strict fail-closed parser for LLM verifier responses: only explicit `PASS` passes.
+    #[must_use]
+    pub fn is_pass_verdict(content: &str) -> bool {
+        content.trim().to_ascii_uppercase().starts_with("PASS")
+    }
 }
 
 impl BureauExecutor for DreadnoughtBureauExecutor {
@@ -141,9 +147,7 @@ impl BureauExecutor for DreadnoughtBureauExecutor {
                 timeout: self.timeout,
             };
             let resp = self.scheduler.submit(req, cancel_rx).await?;
-            let upper = resp.content.trim().to_ascii_uppercase();
-            let ok = upper.starts_with("PASS")
-                || (!upper.starts_with("FAIL") && !upper.contains("\nFAIL"));
+            let ok = Self::is_pass_verdict(&resp.content);
             Ok((ok, Some(resp.content)))
         })
     }
@@ -789,5 +793,20 @@ mod tests {
             .search_semantic("valid finding", 5, AccessClass::Internal, false, None)
             .unwrap();
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn dreadnought_verifier_fails_closed_on_ambiguous_output() {
+        assert!(!DreadnoughtBureauExecutor::is_pass_verdict("UNCERTAIN"));
+        assert!(!DreadnoughtBureauExecutor::is_pass_verdict(""));
+        assert!(!DreadnoughtBureauExecutor::is_pass_verdict("   \n  "));
+        assert!(!DreadnoughtBureauExecutor::is_pass_verdict("I cannot tell"));
+        assert!(!DreadnoughtBureauExecutor::is_pass_verdict(
+            "FAIL: missing evidence"
+        ));
+        assert!(DreadnoughtBureauExecutor::is_pass_verdict("PASS"));
+        assert!(DreadnoughtBureauExecutor::is_pass_verdict(
+            "  pass: verified "
+        ));
     }
 }

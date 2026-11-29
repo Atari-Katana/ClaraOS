@@ -17,5 +17,5 @@ pub use minivllm::{MiniVllmBackend, MiniVllmConfig};
 pub use scheduler::InferenceScheduler;
 pub use types::{
     ChatMessage, ChatTokenCount, EngineHealth, EngineTelemetry, GenerateRequest, GenerateResponse,
-    InferenceBackend, InferencePriority, MemoryTelemetry, TokenDelta, TokenUsage,
+    InferenceBackend, InferencePriority, MemoryTelemetry, TokenCountMethod, TokenDelta, TokenUsage,
 };

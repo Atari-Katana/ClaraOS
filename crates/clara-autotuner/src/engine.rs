@@ -4,18 +4,19 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use clara_core::ClaraConfig;
 use clara_governor::GovernorStore;
 use clara_inference::{
-    ChatMessage, GenerateRequest, InferencePriority, LlamaCppBackend, LlamaCppConfig,
+    ChatMessage, GenerateRequest, InferencePriority, InferenceScheduler, LlamaCppBackend,
+    LlamaCppConfig,
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::error::Result;
-use crate::registry::{SettingRegistry, TunableSnapshot};
+use crate::registry::{SettingRegistry, SettingValue, TunableSnapshot};
 use crate::store::{AutotunerStore, TrialMetrics, TrialRecord, TrialStatus};
 
 /// Weights for multi-objective trial scoring.
@@ -37,17 +38,56 @@ impl Default for ObjectiveWeights {
 }
 
 impl ObjectiveWeights {
-    /// Compute scalar score (higher is better). Failed trials receive `-1e9`.
+    /// Compute scalar score (higher is better). Invalid or failed trials receive `-1e9`.
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
     pub fn score(&self, m: &TrialMetrics) -> f64 {
-        if !m.succeeded {
+        if !m.succeeded
+            || m.completion_tokens == 0
+            || m.backend_ttft_ms.is_none()
+            || m.engine_decode_tps.unwrap_or(0.0) <= 0.0
+        {
             return -1_000_000_000.0;
         }
-        let vram_pen = m
-            .vram_used_mib
-            .map_or(0.0, |v| (v as f64) * self.vram_mib_penalty);
-        m.decode_tps * self.decode_tps_weight - m.ttft_ms * self.ttft_ms_penalty - vram_pen
+        let decode_tps = m.engine_decode_tps.unwrap_or(0.0);
+        let ttft_ms = m.backend_ttft_ms.unwrap_or(0.0);
+        let vram_pen = m.vram_used_mib.map_or(0.0, |v| v * self.vram_mib_penalty);
+        decode_tps * self.decode_tps_weight - ttft_ms * self.ttft_ms_penalty - vram_pen
+    }
+}
+
+/// Trial execution budget controlling warmup and measured iterations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutotuneConfig {
+    pub warmup_runs: usize,
+    pub measured_runs: usize,
+}
+
+impl Default for AutotuneConfig {
+    fn default() -> Self {
+        Self {
+            warmup_runs: 1,
+            measured_runs: 5,
+        }
+    }
+}
+
+impl AutotuneConfig {
+    /// Fast single-run configuration suitable for unit tests and quick smoke checks.
+    #[must_use]
+    pub const fn fast() -> Self {
+        Self {
+            warmup_runs: 1,
+            measured_runs: 1,
+        }
+    }
+
+    /// High-confidence confirmation configuration with 30 measured runs.
+    #[must_use]
+    pub const fn confirmation() -> Self {
+        Self {
+            warmup_runs: 1,
+            measured_runs: 30,
+        }
     }
 }
 
@@ -61,15 +101,96 @@ pub trait TrialEvaluator: Send + Sync {
 }
 
 /// Live `llama-server` trial evaluator that launches an isolated server per candidate,
-/// runs a short deterministic prompt, captures VRAM/RSS, and cleanly unloads.
+/// routes warmup and measured runs through `InferenceScheduler::submit_stream`,
+/// verifies candidate settings were applied, captures VRAM/RSS, and cleanly unloads.
 pub struct LlamaCppTrialEvaluator {
     pub base_config: LlamaCppConfig,
     pub state_root: std::path::PathBuf,
     pub prompt: String,
     pub max_tokens: usize,
+    pub autotune_config: AutotuneConfig,
+}
+
+fn verify_llamacpp_snapshot_applied(
+    snapshot: &TunableSnapshot,
+    cfg: &LlamaCppConfig,
+) -> std::result::Result<(), String> {
+    for (key, val) in &snapshot.values {
+        let matched = match (key.as_str(), val) {
+            ("inference.max_context_tokens", SettingValue::Int(v)) => {
+                usize::try_from(*v).ok() == Some(cfg.max_ctx)
+            }
+            ("inference.spec_depth", SettingValue::Int(v)) => {
+                usize::try_from(*v).ok() == Some(cfg.spec_depth)
+            }
+            ("inference.llamacpp.n_gpu_layers", SettingValue::Int(v)) => {
+                i32::try_from(*v).ok() == Some(cfg.n_gpu_layers)
+            }
+            ("inference.llamacpp.parallel", SettingValue::Int(v)) => {
+                usize::try_from(*v).ok() == Some(cfg.parallel)
+            }
+            ("inference.llamacpp.flash_attention", SettingValue::Bool(v)) => {
+                *v == cfg.flash_attention
+            }
+            ("inference.llamacpp.kv_unified", SettingValue::Bool(v)) => *v == cfg.kv_unified,
+            ("inference.llamacpp.cache_type_k", SettingValue::Str(v)) => v == &cfg.cache_type_k,
+            ("inference.llamacpp.cache_type_v", SettingValue::Str(v)) => v == &cfg.cache_type_v,
+            ("inference.llamacpp.cuda_graph_opt", SettingValue::Bool(v)) => {
+                *v == cfg.cuda_graph_opt
+            }
+            ("inference.llamacpp.threads", SettingValue::OptionalInt(v)) => {
+                v.and_then(|x| usize::try_from(x).ok()) == cfg.threads
+            }
+            ("inference.llamacpp.batch_size", SettingValue::OptionalInt(v)) => {
+                v.and_then(|x| usize::try_from(x).ok()) == cfg.batch_size
+            }
+            ("inference.llamacpp.ubatch_size", SettingValue::OptionalInt(v)) => {
+                v.and_then(|x| usize::try_from(x).ok()) == cfg.ubatch_size
+            }
+            _ => true,
+        };
+        if !matched {
+            return Err(format!(
+                "candidate setting '{key}' was not applied to LlamaCppConfig"
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn run_scheduled_stream(
+    scheduler: &InferenceScheduler,
+    prompt: &str,
+    max_tokens: usize,
+) -> clara_inference::Result<(clara_inference::GenerateResponse, Option<f64>)> {
+    let (_tx, rx) = watch::channel(false);
+    let req = GenerateRequest {
+        model: "default".to_string(),
+        messages: vec![ChatMessage::user(prompt)],
+        max_tokens,
+        temperature: 0.0,
+        stop_token_ids: Vec::new(),
+        priority: InferencePriority::Background,
+        timeout: Duration::from_secs(120),
+    };
+    let (delta_tx, mut delta_rx) = mpsc::channel::<String>(64);
+    let started = Instant::now();
+    let drain = tokio::spawn(async move {
+        let mut user_ttft_ms = None;
+        while let Some(delta) = delta_rx.recv().await {
+            if user_ttft_ms.is_none() && !delta.is_empty() {
+                user_ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        user_ttft_ms
+    });
+    let resp = scheduler.submit_stream(req, rx, delta_tx).await?;
+    let user_ttft_ms = drain.await.ok().flatten();
+    Ok((resp, user_ttft_ms))
 }
 
 impl TrialEvaluator for LlamaCppTrialEvaluator {
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     fn evaluate<'a>(
         &'a self,
         snapshot: &'a TunableSnapshot,
@@ -83,8 +204,15 @@ impl TrialEvaluator for LlamaCppTrialEvaluator {
             cfg.draft_model.clone_from(&self.base_config.draft_model);
             cfg.startup_timeout = self.base_config.startup_timeout;
             snapshot.apply_to_llamacpp_config(&mut cfg);
+            if let Err(reason) = verify_llamacpp_snapshot_applied(snapshot, &cfg) {
+                return Ok(TrialMetrics {
+                    succeeded: false,
+                    error: Some(reason),
+                    ..TrialMetrics::default()
+                });
+            }
 
-            let backend = LlamaCppBackend::new(cfg);
+            let backend = Arc::new(LlamaCppBackend::new(cfg));
             let cold_load_ms = match backend.start().await {
                 Ok(ms) => ms,
                 Err(e) => {
@@ -97,39 +225,119 @@ impl TrialEvaluator for LlamaCppTrialEvaluator {
                 }
             };
 
-            let (_tx, rx) = watch::channel(false);
-            let req = GenerateRequest {
-                model: "default".to_string(),
-                messages: vec![ChatMessage::user(&self.prompt)],
-                max_tokens: self.max_tokens,
-                temperature: 0.0,
-                stop_token_ids: Vec::new(),
-                priority: InferencePriority::Background,
-                timeout: Duration::from_secs(120),
-            };
-            let res = backend.generate(&req, rx).await;
+            let scheduler = Arc::new(InferenceScheduler::new(Arc::clone(&backend), 8));
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let sched_w = Arc::clone(&scheduler);
+            let worker = tokio::spawn(async move { sched_w.run_worker(stop_rx).await });
+
+            for _ in 0..self.autotune_config.warmup_runs {
+                if let Err(e) =
+                    run_scheduled_stream(&scheduler, &self.prompt, self.max_tokens).await
+                {
+                    let mem = backend.memory_telemetry().await;
+                    let _ = stop_tx.send(true);
+                    let _ = worker.await;
+                    let _ = backend.unload().await;
+                    return Ok(TrialMetrics {
+                        cold_load_ms,
+                        vram_used_mib: mem.gpu_vram_used_mib.map(|v| v as f64),
+                        rss_kib: mem.process_rss_kib,
+                        succeeded: false,
+                        error: Some(format!("warmup failed: {e}")),
+                        ..TrialMetrics::default()
+                    });
+                }
+            }
+
+            let measured_runs = self.autotune_config.measured_runs.max(1);
+            let mut queue_wait_sum = 0.0;
+            let mut backend_ttft_sum = 0.0;
+            let mut backend_ttft_count = 0usize;
+            let mut user_ttft_sum = 0.0;
+            let mut user_ttft_count = 0usize;
+            let mut total_ms_sum = 0.0;
+            let mut e2e_tps_sum = 0.0;
+            let mut e2e_tps_count = 0usize;
+            let mut decode_tps_sum = 0.0;
+            let mut decode_tps_count = 0usize;
+            let mut completion_tokens_sum = 0u64;
+            let mut prompt_tokens_sum = 0u64;
+            let mut reasoning_tokens_sum = 0u64;
+            let mut token_count_method = String::new();
+
+            for _ in 0..measured_runs {
+                match run_scheduled_stream(&scheduler, &self.prompt, self.max_tokens).await {
+                    Ok((resp, user_ttft)) => {
+                        queue_wait_sum += resp.scheduler_queue_wait_ms;
+                        if let Some(bt) = resp.backend_ttft_ms {
+                            backend_ttft_sum += bt;
+                            backend_ttft_count += 1;
+                        }
+                        if let Some(ut) = user_ttft.or(Some(resp.ttft_ms)) {
+                            user_ttft_sum += ut;
+                            user_ttft_count += 1;
+                        }
+                        total_ms_sum += resp.total_ms;
+                        if let Some(e2e) = resp.end_to_end_tps {
+                            e2e_tps_sum += e2e;
+                            e2e_tps_count += 1;
+                        }
+                        if let Some(dt) = resp.engine_decode_tps {
+                            decode_tps_sum += dt;
+                            decode_tps_count += 1;
+                        }
+                        completion_tokens_sum +=
+                            u64::try_from(resp.usage.completion_tokens).unwrap_or(u64::MAX);
+                        prompt_tokens_sum +=
+                            u64::try_from(resp.usage.prompt_tokens).unwrap_or(u64::MAX);
+                        reasoning_tokens_sum += resp.reasoning_tokens;
+                        token_count_method = format!("{:?}", resp.token_count_method);
+                    }
+                    Err(e) => {
+                        let mem = backend.memory_telemetry().await;
+                        let _ = stop_tx.send(true);
+                        let _ = worker.await;
+                        let _ = backend.unload().await;
+                        return Ok(TrialMetrics {
+                            cold_load_ms,
+                            vram_used_mib: mem.gpu_vram_used_mib.map(|v| v as f64),
+                            rss_kib: mem.process_rss_kib,
+                            succeeded: false,
+                            error: Some(e.to_string()),
+                            ..TrialMetrics::default()
+                        });
+                    }
+                }
+            }
+
             let mem = backend.memory_telemetry().await;
+            let _ = stop_tx.send(true);
+            let _ = worker.await;
             let _ = backend.unload().await;
 
-            match res {
-                Ok(resp) => Ok(TrialMetrics {
-                    decode_tps: resp.decode_tps,
-                    ttft_ms: resp.ttft_ms,
-                    cold_load_ms,
-                    vram_used_mib: mem.gpu_vram_used_mib,
-                    rss_kib: mem.process_rss_kib,
-                    succeeded: true,
-                    error: None,
-                }),
-                Err(e) => Ok(TrialMetrics {
-                    cold_load_ms,
-                    vram_used_mib: mem.gpu_vram_used_mib,
-                    rss_kib: mem.process_rss_kib,
-                    succeeded: false,
-                    error: Some(e.to_string()),
-                    ..TrialMetrics::default()
-                }),
-            }
+            let run_count_f64 = measured_runs as f64;
+            let token_divisor = u64::try_from(measured_runs).unwrap_or(1);
+            Ok(TrialMetrics {
+                schema_version: 2,
+                context_prep_ms: 0.0,
+                scheduler_queue_wait_ms: queue_wait_sum / run_count_f64,
+                backend_ttft_ms: (backend_ttft_count > 0)
+                    .then(|| backend_ttft_sum / backend_ttft_count as f64),
+                user_ttft_ms: (user_ttft_count > 0).then(|| user_ttft_sum / user_ttft_count as f64),
+                total_ms: total_ms_sum / run_count_f64,
+                end_to_end_tps: (e2e_tps_count > 0).then(|| e2e_tps_sum / e2e_tps_count as f64),
+                engine_decode_tps: (decode_tps_count > 0)
+                    .then(|| decode_tps_sum / decode_tps_count as f64),
+                completion_tokens: completion_tokens_sum / token_divisor,
+                prompt_tokens: prompt_tokens_sum / token_divisor,
+                reasoning_tokens: reasoning_tokens_sum / token_divisor,
+                token_count_method,
+                vram_used_mib: mem.gpu_vram_used_mib.map(|v| v as f64),
+                rss_kib: mem.process_rss_kib,
+                cold_load_ms,
+                succeeded: true,
+                error: None,
+            })
         })
     }
 }
@@ -278,6 +486,11 @@ impl AutotunerEngine {
         *config = candidate;
         Ok(())
     }
+
+    /// Mark a trial as [`TrialStatus::Reverted`] so it is excluded from [`AutotunerStore::best_trial`].
+    pub fn revert_trial(&self, trial_id: &str) -> Result<()> {
+        self.store.mark_reverted(trial_id)
+    }
 }
 
 #[cfg(test)]
@@ -322,13 +535,20 @@ mod tests {
                     tps += 4.0;
                 }
                 Ok(TrialMetrics {
-                    decode_tps: tps,
-                    ttft_ms: 120.0,
+                    schema_version: 2,
+                    backend_ttft_ms: Some(120.0),
+                    user_ttft_ms: Some(121.0),
+                    total_ms: 1400.0,
+                    end_to_end_tps: Some(tps * 0.9),
+                    engine_decode_tps: Some(tps),
+                    completion_tokens: 64,
+                    prompt_tokens: 16,
+                    token_count_method: "BackendUsage".to_string(),
                     cold_load_ms: 500.0,
-                    vram_used_mib: Some(6000),
+                    vram_used_mib: Some(6000.0),
                     rss_kib: Some(500_000),
                     succeeded: true,
-                    error: None,
+                    ..Default::default()
                 })
             })
         }
@@ -397,5 +617,92 @@ mod tests {
             .unwrap();
         assert_eq!(core.inference.spec_depth, 3);
         assert!(tmp.path().join(".versions").exists());
+    }
+
+    #[test]
+    fn rejects_zero_token_and_missing_ttft_candidates() {
+        let weights = ObjectiveWeights::default();
+
+        // Fast-looking but 0 completion tokens must be rejected
+        let zero_tokens = TrialMetrics {
+            backend_ttft_ms: Some(5.0),
+            engine_decode_tps: Some(500.0),
+            completion_tokens: 0,
+            succeeded: true,
+            ..Default::default()
+        };
+        assert!((weights.score(&zero_tokens) - (-1_000_000_000.0)).abs() < f64::EPSILON);
+
+        // Missing backend_ttft_ms must be rejected
+        let missing_ttft = TrialMetrics {
+            backend_ttft_ms: None,
+            engine_decode_tps: Some(120.0),
+            completion_tokens: 64,
+            succeeded: true,
+            ..Default::default()
+        };
+        assert!((weights.score(&missing_ttft) - (-1_000_000_000.0)).abs() < f64::EPSILON);
+
+        // Non-positive engine_decode_tps must be rejected
+        let zero_tps = TrialMetrics {
+            backend_ttft_ms: Some(50.0),
+            engine_decode_tps: Some(0.0),
+            completion_tokens: 64,
+            succeeded: true,
+            ..Default::default()
+        };
+        assert!((weights.score(&zero_tps) - (-1_000_000_000.0)).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn revert_trial_marks_reverted_and_excludes_from_best_trial() {
+        let store = Arc::new(AutotunerStore::open_in_memory().unwrap());
+        let engine = AutotunerEngine::new(Arc::clone(&store), ObjectiveWeights::default());
+        let snap = TunableSnapshot {
+            values: std::collections::BTreeMap::new(),
+        };
+
+        let baseline = TrialMetrics {
+            backend_ttft_ms: Some(100.0),
+            engine_decode_tps: Some(40.0),
+            completion_tokens: 32,
+            succeeded: true,
+            ..Default::default()
+        };
+        let faster = TrialMetrics {
+            backend_ttft_ms: Some(80.0),
+            engine_decode_tps: Some(80.0),
+            completion_tokens: 32,
+            succeeded: true,
+            ..Default::default()
+        };
+
+        let base_rec = store
+            .record_trial(
+                &snap,
+                &baseline,
+                engine.weights.score(&baseline),
+                TrialStatus::Applied,
+                "baseline",
+                Utc::now(),
+            )
+            .unwrap();
+        let fast_rec = store
+            .record_trial(
+                &snap,
+                &faster,
+                engine.weights.score(&faster),
+                TrialStatus::Applied,
+                "candidate",
+                Utc::now(),
+            )
+            .unwrap();
+
+        assert_eq!(store.best_trial().unwrap().unwrap().id, fast_rec.id);
+
+        engine.revert_trial(&fast_rec.id).unwrap();
+        let reverted = store.get_trial(&fast_rec.id).unwrap().unwrap();
+        assert_eq!(reverted.status, TrialStatus::Reverted);
+        assert_eq!(store.best_trial().unwrap().unwrap().id, base_rec.id);
     }
 }

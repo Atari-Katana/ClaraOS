@@ -12,16 +12,51 @@ use uuid::Uuid;
 use crate::error::{AutotunerError, Result};
 use crate::registry::TunableSnapshot;
 
-/// Measured performance and resource telemetry for a tuning trial.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Measured performance and resource telemetry for a tuning trial (v2 schema).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TrialMetrics {
-    pub decode_tps: f64,
-    pub ttft_ms: f64,
-    pub cold_load_ms: f64,
-    pub vram_used_mib: Option<u64>,
+    pub schema_version: u32,
+    pub context_prep_ms: f64,
+    pub scheduler_queue_wait_ms: f64,
+    pub backend_ttft_ms: Option<f64>,
+    pub user_ttft_ms: Option<f64>,
+    pub total_ms: f64,
+    pub end_to_end_tps: Option<f64>,
+    pub engine_decode_tps: Option<f64>,
+    pub completion_tokens: u64,
+    pub prompt_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub token_count_method: String,
+    pub vram_used_mib: Option<f64>,
     pub rss_kib: Option<u64>,
+    pub cold_load_ms: f64,
     pub succeeded: bool,
     pub error: Option<String>,
+}
+
+impl Default for TrialMetrics {
+    fn default() -> Self {
+        Self {
+            schema_version: 2,
+            context_prep_ms: 0.0,
+            scheduler_queue_wait_ms: 0.0,
+            backend_ttft_ms: None,
+            user_ttft_ms: None,
+            total_ms: 0.0,
+            end_to_end_tps: None,
+            engine_decode_tps: None,
+            completion_tokens: 0,
+            prompt_tokens: 0,
+            reasoning_tokens: 0,
+            token_count_method: String::new(),
+            vram_used_mib: None,
+            rss_kib: None,
+            cold_load_ms: 0.0,
+            succeeded: false,
+            error: None,
+        }
+    }
 }
 
 /// Lifecycle state of an autotuner trial.
@@ -167,7 +202,12 @@ impl AutotunerStore {
         Ok(())
     }
 
-    /// Return the highest-scoring successful trial.
+    /// Mark a trial as [`TrialStatus::Reverted`].
+    pub fn mark_reverted(&self, trial_id: &str) -> Result<()> {
+        self.set_trial_status(trial_id, TrialStatus::Reverted)
+    }
+
+    /// Return the highest-scoring non-failed, non-reverted trial.
     pub fn best_trial(&self) -> Result<Option<TrialRecord>> {
         let conn = self
             .conn
@@ -176,7 +216,7 @@ impl AutotunerStore {
         conn.query_row(
             "SELECT id, snapshot_json, metrics_json, score, status, note, created_at
              FROM autotuner_trials
-             WHERE status != 'failed'
+             WHERE status NOT IN ('failed', 'reverted')
              ORDER BY score DESC, created_at DESC LIMIT 1",
             [],
             row_to_trial,
@@ -304,5 +344,66 @@ mod tests {
         let mut sandbox = SandboxPolicy::strict(tmp_root);
         best.snapshot.apply_to_sandbox_policy(&mut sandbox);
         assert_eq!(sandbox.max_pids, Some(8));
+    }
+
+    #[test]
+    fn v1_trial_metrics_json_deserializes_with_defaults() {
+        let v1_json = r#"{
+            "decode_tps": 42.5,
+            "ttft_ms": 110.0,
+            "cold_load_ms": 500.0,
+            "vram_used_mib": 4096,
+            "rss_kib": 250000,
+            "succeeded": true,
+            "error": null
+        }"#;
+        let metrics: TrialMetrics = serde_json::from_str(v1_json).unwrap();
+        assert_eq!(metrics.schema_version, 2);
+        assert_eq!(metrics.vram_used_mib, Some(4096.0));
+        assert_eq!(metrics.rss_kib, Some(250_000));
+        assert!(metrics.succeeded);
+        assert_eq!(metrics.completion_tokens, 0);
+        assert_eq!(metrics.backend_ttft_ms, None);
+    }
+
+    #[test]
+    fn mark_reverted_excludes_trial_from_best_trial() {
+        let store = AutotunerStore::open_in_memory().unwrap();
+        let snap = TunableSnapshot {
+            values: BTreeMap::new(),
+        };
+        let valid_metrics = TrialMetrics {
+            backend_ttft_ms: Some(100.0),
+            engine_decode_tps: Some(50.0),
+            completion_tokens: 32,
+            succeeded: true,
+            ..Default::default()
+        };
+        let t1 = store
+            .record_trial(
+                &snap,
+                &valid_metrics,
+                100.0,
+                TrialStatus::Applied,
+                "t1",
+                Utc::now(),
+            )
+            .unwrap();
+        let t2 = store
+            .record_trial(
+                &snap,
+                &valid_metrics,
+                200.0,
+                TrialStatus::Applied,
+                "t2",
+                Utc::now(),
+            )
+            .unwrap();
+
+        assert_eq!(store.best_trial().unwrap().unwrap().id, t2.id);
+        store.mark_reverted(&t2.id).unwrap();
+        let updated = store.get_trial(&t2.id).unwrap().unwrap();
+        assert_eq!(updated.status, TrialStatus::Reverted);
+        assert_eq!(store.best_trial().unwrap().unwrap().id, t1.id);
     }
 }

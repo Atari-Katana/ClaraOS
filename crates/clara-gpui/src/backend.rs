@@ -1,5 +1,6 @@
-//! Off-UI-thread Dreadnought & Supervisor adapter with bounded channels and batched streaming.
+//! Off-UI-thread `clara-runtime` adapter with bounded channels and event translation.
 
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -7,30 +8,23 @@ use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use clara_bureau::{
-    AgentResult, BureauExecutor, BureauRole, BureauRuntime, BureauStore, StoredBureauTask,
-};
-use clara_core::temporal::{Actor, Ownership, Project, RecordId, RecordMeta, RecordStatus};
+use clara_core::temporal::RecordId;
 use clara_core::{ClaraConfig, ClaraPaths};
-use clara_curiosity::{CuriosityEngine, CuriosityPolicy};
-use clara_governor::{
-    ActionInitiator, ActionOperation, ApprovalCategory, AutonomyControlState, AutonomyGovernor,
-    EffectfulAction, ExecutionEvidence, GovernorDecision, GovernorStore, ProvenanceKind,
-    WorkStatus,
+use clara_diagnostics::{
+    coverage_manifest, select_checks, CheckOutcome, DiagnosticProgressEvent, DiagnosticsRunner,
+    DiagnosticsStore, ExportFormat, RepairActionKind, RepairEngine, RunProfile, RunnerConfig,
 };
-use clara_inference::{
-    ChatMessage, GenerateRequest, InferenceError, InferencePriority, LlamaCppBackend,
-    LlamaCppConfig,
+use clara_governor::{ApprovalCategory, AutonomyControlState, AutonomyGovernor, GovernorStore};
+use clara_inference::{ChatMessage, InferenceBackend, LlamaCppBackend, LlamaCppConfig};
+use clara_memory::{default_library_dir, LexicalHashEmbedder, LibraryAutoChecker, MemoryEngine};
+use clara_projects::{ManagedProject, ProjectStatus};
+use clara_runtime::{
+    ClaraRuntime, EventSubscription, RuntimeClient, RuntimeEvent, RuntimeEventEnvelope, RuntimeOp,
+    RuntimePayload, RuntimeStatus,
 };
-use clara_memory::{
-    default_library_dir, AccessClass, LexicalHashEmbedder, LibraryAutoChecker, MemoryClass,
-    MemoryEngine, NewMemory, VerificationStatus,
-};
-use clara_observatory::{BehaviorOrigin, NewObservation, ObservationCategory, ObservatoryStore};
-use clara_projects::{ProjectManager, ProjectTaskNode};
-use clara_supervisor::{LifecycleState, SupervisorStore};
-use clara_uto::TemporalStore;
-use tokio::sync::{mpsc, watch, Mutex, Notify};
+use clara_supervisor::LifecycleState;
+use tokio::sync::{broadcast, mpsc, watch, Mutex, Notify};
+use uuid::Uuid;
 
 use crate::state::{AutonomyProjectSummary, BackendEvent, HostResources, PendingApprovalSummary};
 
@@ -38,8 +32,10 @@ const BENCH_PROMPT: &str =
     "Write exactly 50 words explaining why Rust is useful for systems programming.";
 const BENCH_OUTPUT_TOKENS: usize = 64;
 const BENCH_RUNS: usize = 10;
+const RUNTIME_MODE_LABEL: &str = "Runs while ClaraOS is open";
+const LIBRARY_SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Commands sent from the GPUI UI thread to the background worker.
+/// Commands sent from the GPUI UI thread to the background runtime worker.
 #[derive(Debug)]
 pub enum BackendCommand {
     RefreshHealth,
@@ -48,14 +44,20 @@ pub enum BackendCommand {
         core_config: Box<ClaraConfig>,
     },
     SendChat {
+        session_id: Option<RecordId>,
         request_id: u64,
-        model: String,
-        messages: Vec<ChatMessage>,
+        content: String,
         max_tokens: usize,
         temperature: f32,
+        fresh_context: bool,
     },
     CancelChat {
         request_id: u64,
+    },
+    RestoreSession,
+    NewSession {
+        title: Option<String>,
+        fresh_context: bool,
     },
     ToggleEmergencyStop,
     SetAutonomyState(AutonomyControlState),
@@ -64,7 +66,39 @@ pub enum BackendCommand {
         approve: bool,
     },
     StopProject(String),
+    ResumeProject(String),
     RefreshAutonomy,
+    LoadDiagnosticsHistory {
+        source_root: Option<PathBuf>,
+    },
+    StartDiagnostics {
+        run_id: String,
+        profile: RunProfile,
+        source_root: Option<PathBuf>,
+        selected_checks: Vec<String>,
+    },
+    CancelDiagnostics {
+        run_id: String,
+    },
+    RerunFailedDiagnostics {
+        run_id: String,
+        prior_run_id: String,
+        source_root: Option<PathBuf>,
+    },
+    PreviewRepair {
+        action: RepairActionKind,
+        finding_id: Option<String>,
+        source_root: Option<PathBuf>,
+        target_arg: Option<String>,
+    },
+    ApplyRepair {
+        plan_id: String,
+        source_root: Option<PathBuf>,
+    },
+    ExportDiagnosticReport {
+        run_id: String,
+        format: ExportFormat,
+    },
     Shutdown,
 }
 
@@ -146,7 +180,7 @@ impl Drop for BackendBridge {
     }
 }
 
-/// Exercise the actual GPUI command, batching, event, and Dreadnought path without opening a window.
+/// Exercise the actual GPUI command, event, and `ClaraRuntime` path without opening a window.
 pub fn run_headless_throughput_benchmark(
     paths: ClaraPaths,
     config: ClaraConfig,
@@ -195,8 +229,10 @@ pub fn run_headless_throughput_benchmark(
             Some(backend)
         };
 
-        let bench_result =
-            run_headless_benchmark_loop(paths, config, spawned_backend.clone()).await;
+        let dyn_backend: Option<Arc<dyn InferenceBackend>> = spawned_backend
+            .as_ref()
+            .map(|b| Arc::clone(b) as Arc<dyn InferenceBackend>);
+        let bench_result = run_headless_benchmark_loop(paths, config, dyn_backend).await;
 
         if let Some(backend) = spawned_backend {
             let _ = backend.unload().await;
@@ -209,7 +245,7 @@ pub fn run_headless_throughput_benchmark(
 async fn run_headless_benchmark_loop(
     paths: ClaraPaths,
     config: ClaraConfig,
-    prestarted_backend: Option<Arc<LlamaCppBackend>>,
+    prestarted_backend: Option<Arc<dyn InferenceBackend>>,
 ) -> Result<(), String> {
     let (cmd_tx, cmd_rx) = mpsc::channel(16);
     let (evt_tx, mut evt_rx) = mpsc::channel(128);
@@ -228,11 +264,12 @@ async fn run_headless_benchmark_loop(
         let started = Instant::now();
         cmd_tx
             .send(BackendCommand::SendChat {
+                session_id: None,
                 request_id,
-                model: "default".to_string(),
-                messages: vec![ChatMessage::user(BENCH_PROMPT)],
+                content: BENCH_PROMPT.to_string(),
                 max_tokens: BENCH_OUTPUT_TOKENS,
                 temperature: 0.0,
+                fresh_context: true,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -272,7 +309,7 @@ async fn run_headless_benchmark_loop(
             0.0
         };
         let line = serde_json::json!({
-            "path": "claraos_gpui_plus_dreadnought",
+            "path": "claraos_gpui_plus_runtime",
             "run": run,
             "warmup": run == 0,
             "ttft_ms": ttft_ms,
@@ -341,21 +378,7 @@ fn build_backend_from_config(paths: &ClaraPaths, cfg: &ClaraConfig) -> LlamaCppB
     )
 }
 
-struct ActiveStreamHandle {
-    request_id: u64,
-    cancel_tx: watch::Sender<bool>,
-}
-
-#[derive(Default)]
-struct DeltaAccumulator {
-    text: String,
-    chunks: usize,
-    pending_chunks: usize,
-    first_ttft_ms: Option<f64>,
-    had_output: bool,
-    done: bool,
-}
-
+#[allow(dead_code)]
 fn drop_oldest_turn(messages: &mut Vec<ChatMessage>) -> bool {
     let first = usize::from(messages.first().is_some_and(|m| m.role == "system"));
     if first >= messages.len().saturating_sub(1) {
@@ -369,6 +392,7 @@ fn drop_oldest_turn(messages: &mut Vec<ChatMessage>) -> bool {
     true
 }
 
+#[allow(dead_code)]
 async fn fit_chat_context(
     backend: &LlamaCppBackend,
     mut messages: Vec<ChatMessage>,
@@ -414,8 +438,6 @@ async fn fit_chat_context(
         ));
     }
 }
-
-const LIBRARY_SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct InFlightGuard(Arc<AtomicBool>);
 
@@ -476,233 +498,523 @@ async fn run_library_scan_and_ingest(
     }
 }
 
-fn persist_chat_turn(memory: &MemoryEngine, user_text: Option<&str>, assistant_text: &str) {
-    let now = Utc::now();
-    let entries = [
-        user_text
-            .filter(|text| !text.trim().is_empty())
-            .map(|text| (Actor::User, format!("User: {text}"))),
-        (!assistant_text.trim().is_empty())
-            .then(|| (Actor::Clara, format!("Clara: {assistant_text}"))),
-    ];
-    for (actor, content) in entries.into_iter().flatten() {
-        if let Err(err) = memory.write_record(NewMemory {
-            memory_class: MemoryClass::Episodic,
-            content,
-            subject_key: None,
-            actor,
-            source_provenance: "gpui_chat".into(),
-            untrusted_source: false,
-            observed_at: now,
-            valid_from: None,
-            valid_until: None,
-            confidence: 1.0,
-            verification_status: VerificationStatus::Verified,
-            access_class: AccessClass::Internal,
-            project_id: None,
-            event_id: None,
-            idempotency_key: None,
-        }) {
-            tracing::warn!(%err, "failed to persist chat turn to memory");
+#[derive(Clone)]
+enum RuntimeHandle {
+    Remote(Arc<RuntimeClient>),
+    InProcess(Arc<ClaraRuntime>),
+}
+
+fn find_daemon_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let candidate = dir.join("clara-os");
+    candidate.is_file().then_some(candidate)
+}
+
+impl RuntimeHandle {
+    async fn connect_or_start(
+        paths: &ClaraPaths,
+        core_config: &ClaraConfig,
+        prestarted_backend: Option<Arc<dyn InferenceBackend>>,
+    ) -> Result<Self, String> {
+        if let Some(backend) = prestarted_backend {
+            let rt =
+                ClaraRuntime::start_with_backend(paths.clone(), core_config.clone(), Some(backend))
+                    .map_err(|e| e.to_string())?;
+            return Ok(Self::InProcess(rt));
+        }
+
+        if let Some(daemon_bin) = find_daemon_binary() {
+            match RuntimeClient::connect_or_spawn_daemon(paths, &daemon_bin).await {
+                Ok(client) => return Ok(Self::Remote(Arc::new(client))),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        daemon = %daemon_bin.display(),
+                        "failed to connect/spawn clara-os daemon; falling back to in-process runtime"
+                    );
+                }
+            }
+        }
+
+        let backend: Arc<dyn InferenceBackend> =
+            Arc::new(build_backend_from_config(paths, core_config));
+        let rt =
+            ClaraRuntime::start_with_backend(paths.clone(), core_config.clone(), Some(backend))
+                .map_err(|e| e.to_string())?;
+        Ok(Self::InProcess(rt))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn call(&self, op: RuntimeOp) -> Result<RuntimePayload, String> {
+        match self {
+            Self::Remote(client) => client.call(op).await.map_err(|e| e.to_string()),
+            Self::InProcess(rt) => match op {
+                RuntimeOp::Ping => Ok(RuntimePayload::Pong),
+                RuntimeOp::GetStatus => rt
+                    .status()
+                    .map(RuntimePayload::Status)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::SendChat {
+                    session_id,
+                    request_id,
+                    content,
+                    max_tokens,
+                    temperature,
+                    fresh_context,
+                } => rt
+                    .send_chat(
+                        session_id,
+                        request_id,
+                        &content,
+                        max_tokens,
+                        temperature,
+                        fresh_context,
+                    )
+                    .map(|d| RuntimePayload::ChatAccepted {
+                        session_id: d.session_id,
+                        user_turn_id: d.user_turn_id,
+                        request_id: d.request_id,
+                    })
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::CancelChat { request_id } => {
+                    let _ = rt.cancel_chat(&request_id);
+                    Ok(RuntimePayload::Pong)
+                }
+                RuntimeOp::RestoreSession => {
+                    match rt.restore_session().map_err(|e| e.to_string())? {
+                        Some((session, turns)) => Ok(RuntimePayload::SessionRestored {
+                            session: Some(session),
+                            turns,
+                        }),
+                        None => Ok(RuntimePayload::SessionRestored {
+                            session: None,
+                            turns: Vec::new(),
+                        }),
+                    }
+                }
+                RuntimeOp::NewSession {
+                    title,
+                    fresh_context,
+                } => rt
+                    .new_session(title.as_deref(), fresh_context)
+                    .map(RuntimePayload::SessionCreated)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::ListTurns {
+                    session_id,
+                    limit,
+                    offset,
+                } => rt
+                    .list_turns(session_id, limit, offset)
+                    .map(RuntimePayload::Turns)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::ListProjects => rt
+                    .list_projects()
+                    .map(RuntimePayload::Projects)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::StopProject { project_id, reason } => rt
+                    .stop_project(project_id, reason.as_deref())
+                    .map(|run_generation| RuntimePayload::ProjectStopped {
+                        project_id,
+                        run_generation,
+                    })
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::ResumeProject { project_id } => rt
+                    .resume_project(project_id)
+                    .map(|run_generation| RuntimePayload::ProjectResumed {
+                        project_id,
+                        run_generation,
+                    })
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::StepProjects => rt
+                    .evaluate_projects()
+                    .map(
+                        |(advanced_project_id, summary)| RuntimePayload::ProjectStepped {
+                            advanced_project_id,
+                            summary,
+                        },
+                    )
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::ToggleEmergencyStop => rt
+                    .toggle_emergency_stop()
+                    .await
+                    .map(|stopped| RuntimePayload::EmergencyStopState { stopped })
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::SubscribeEvents { .. } => {
+                    Err("SubscribeEvents is only valid over IPC".to_string())
+                }
+                RuntimeOp::Shutdown => Ok(RuntimePayload::ShuttingDown),
+            },
+        }
+    }
+
+    async fn shutdown_if_in_process(&self) {
+        if let Self::InProcess(rt) = self {
+            if let Err(err) = rt.shutdown().await {
+                tracing::warn!(error = %err, "in-process runtime shutdown error");
+            }
         }
     }
 }
 
-const RUNTIME_MODE_LABEL: &str = "Runs while ClaraOS is open";
-
-struct LlamaCppBureauExecutor {
-    backend: Arc<LlamaCppBackend>,
-    model_name: String,
-    timeout: Duration,
-}
-
-impl LlamaCppBureauExecutor {
-    fn new(
-        backend: Arc<LlamaCppBackend>,
-        model_name: impl Into<String>,
-        timeout: Duration,
-    ) -> Self {
-        Self {
-            backend,
-            model_name: model_name.into(),
-            timeout,
+fn spawn_runtime_event_reader(
+    runtime: RuntimeHandle,
+    queue: Arc<StdMutex<VecDeque<RuntimeEventEnvelope>>>,
+    notify: Arc<Notify>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        match runtime {
+            RuntimeHandle::InProcess(rt) => {
+                let mut rx = rt.subscribe();
+                let mut last_seq = 0u64;
+                for env in rt.events_since(last_seq) {
+                    if env.seq > last_seq {
+                        last_seq = env.seq;
+                        queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push_back(env);
+                        notify.notify_one();
+                    }
+                }
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        recv = rx.recv() => match recv {
+                            Ok(env) => {
+                                if env.seq > last_seq {
+                                    last_seq = env.seq;
+                                    queue
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .push_back(env);
+                                    notify.notify_one();
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let missed = rt.events_since(last_seq);
+                                let mut guard = queue
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                for env in missed {
+                                    if env.seq > last_seq {
+                                        last_seq = env.seq;
+                                        guard.push_back(env);
+                                    }
+                                }
+                                notify.notify_one();
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+            RuntimeHandle::Remote(client) => {
+                let Ok(mut sub): Result<EventSubscription, _> = client.subscribe_events(0).await
+                else {
+                    tracing::warn!("failed to subscribe to remote runtime events");
+                    return;
+                };
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        next = sub.next() => match next {
+                            Ok(Some(env)) => {
+                                queue
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .push_back(env);
+                                notify.notify_one();
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                tracing::warn!(error = %err, "remote runtime event stream error");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
-    }
+    })
 }
 
-impl BureauExecutor for LlamaCppBureauExecutor {
-    fn execute_task<'a>(
-        &'a self,
-        task: &'a StoredBureauTask,
-        tool_context: String,
-        cancel_rx: watch::Receiver<bool>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = clara_bureau::Result<AgentResult>> + Send + 'a>,
-    > {
-        Box::pin(async move {
-            let req = GenerateRequest {
-                model: self.model_name.clone(),
-                messages: vec![
-                    ChatMessage::system(format!(
-                        "You are a Bureau {:?} execution context for Clara OS. Produce concise factual findings.",
-                        task.spec.role
-                    )),
-                    ChatMessage::user(format!(
-                        "Goal: {}\nContext:\n{}",
-                        task.spec.goal, tool_context
-                    )),
-                ],
-                max_tokens: task.spec.max_tokens.min(512),
-                temperature: 0.2,
-                stop_token_ids: Vec::new(),
-                priority: InferencePriority::Background,
-                timeout: self.timeout,
+fn spawn_event_forwarder(
+    runtime: RuntimeHandle,
+    paths: ClaraPaths,
+    core_config: ClaraConfig,
+    evt_tx: mpsc::Sender<BackendEvent>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let queue: Arc<StdMutex<VecDeque<RuntimeEventEnvelope>>> =
+        Arc::new(StdMutex::new(VecDeque::new()));
+    let notify = Arc::new(Notify::new());
+    let reader_handle = spawn_runtime_event_reader(
+        runtime,
+        Arc::clone(&queue),
+        Arc::clone(&notify),
+        shutdown_rx.clone(),
+    );
+
+    tokio::spawn(async move {
+        let mut token_counts: HashMap<u64, usize> = HashMap::new();
+        let mut streamed_lens: HashMap<u64, usize> = HashMap::new();
+        loop {
+            let next_env = {
+                queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pop_front()
             };
-            let resp = self
-                .backend
-                .generate(&req, cancel_rx)
-                .await
-                .map_err(|e| clara_bureau::BureauError::PolicyViolation(e.to_string()))?;
-            Ok(AgentResult {
-                task_id: task.spec.id,
-                role: task.spec.role,
-                summary: resp.content.clone(),
-                findings: vec![resp.content],
-                suggested_subtasks: Vec::new(),
-                tokens_used: resp.usage.total_tokens,
-                verified: false,
-                critic_notes: None,
-            })
-        })
-    }
-
-    fn verify_result<'a>(
-        &'a self,
-        _task: &'a StoredBureauTask,
-        draft: &'a AgentResult,
-        _cancel_rx: watch::Receiver<bool>,
-    ) -> clara_bureau::bureau::VerifyFuture<'a> {
-        Box::pin(async move {
-            if draft.summary.trim().is_empty() {
-                return Ok((false, Some("empty summary".to_string())));
+            if let Some(env) = next_env {
+                for ev in translate_runtime_event(
+                    env.event,
+                    &mut token_counts,
+                    &mut streamed_lens,
+                    &paths,
+                    &core_config,
+                ) {
+                    if evt_tx.send(ev).await.is_err() {
+                        return;
+                    }
+                }
+                continue;
             }
-            Ok((true, Some("Verified non-empty output".to_string())))
-        })
+            if *shutdown_rx.borrow() || reader_handle.is_finished() {
+                break;
+            }
+            tokio::select! {
+                () = notify.notified() => {}
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+        reader_handle.abort();
+    })
+}
+
+fn translate_runtime_event(
+    event: RuntimeEvent,
+    token_counts: &mut HashMap<u64, usize>,
+    streamed_lens: &mut HashMap<u64, usize>,
+    _paths: &ClaraPaths,
+    core_config: &ClaraConfig,
+) -> Vec<BackendEvent> {
+    match event {
+        RuntimeEvent::StatusUpdated(status) => {
+            vec![status_to_health_event(&status, core_config, None)]
+        }
+        RuntimeEvent::ChatDelta { request_id, delta } => {
+            let Ok(req_id) = request_id.parse::<u64>() else {
+                return Vec::new();
+            };
+            let count = token_counts.entry(req_id).or_insert(0);
+            *count = count.saturating_add(1);
+            let len = streamed_lens.entry(req_id).or_insert(0);
+            *len = len.saturating_add(delta.len());
+            vec![BackendEvent::StreamDelta {
+                request_id: req_id,
+                text_delta: delta,
+                tokens_so_far: *count,
+                ttft_ms: None,
+            }]
+        }
+        RuntimeEvent::ChatCompleted {
+            request_id,
+            content,
+            ttft_ms,
+            total_ms,
+            completion_tokens,
+            ..
+        } => {
+            let Ok(req_id) = request_id.parse::<u64>() else {
+                return Vec::new();
+            };
+            let count = token_counts.remove(&req_id).unwrap_or(0);
+            let streamed = streamed_lens.remove(&req_id).unwrap_or(0);
+            let mut out = Vec::with_capacity(2);
+            if streamed < content.len() && content.is_char_boundary(streamed) {
+                let remaining = &content[streamed..];
+                if !remaining.is_empty() {
+                    out.push(BackendEvent::StreamDelta {
+                        request_id: req_id,
+                        text_delta: remaining.to_string(),
+                        tokens_so_far: count,
+                        ttft_ms,
+                    });
+                }
+            }
+            out.push(BackendEvent::StreamCompleted {
+                request_id: req_id,
+                tokens_generated: usize::try_from(completion_tokens).unwrap_or(usize::MAX),
+                ttft_ms,
+                total_ms,
+            });
+            out
+        }
+        RuntimeEvent::ChatCancelled {
+            request_id,
+            partial_content,
+        } => {
+            let Ok(req_id) = request_id.parse::<u64>() else {
+                return Vec::new();
+            };
+            streamed_lens.remove(&req_id);
+            let partial_tokens = token_counts
+                .remove(&req_id)
+                .unwrap_or(partial_content.len());
+            vec![BackendEvent::StreamCancelled {
+                request_id: req_id,
+                partial_tokens,
+            }]
+        }
+        RuntimeEvent::ChatFailed {
+            request_id,
+            error,
+            partial_content,
+        } => {
+            let Ok(req_id) = request_id.parse::<u64>() else {
+                return Vec::new();
+            };
+            streamed_lens.remove(&req_id);
+            token_counts.remove(&req_id);
+            vec![BackendEvent::StreamFailed {
+                request_id: req_id,
+                error,
+                had_partial_output: !partial_content.is_empty(),
+            }]
+        }
+        RuntimeEvent::AutonomyActivity { summary } => {
+            vec![BackendEvent::LibraryIngested { summary }]
+        }
+        RuntimeEvent::ProjectUpdated { .. } => Vec::new(),
     }
 }
 
-fn build_bureau_and_projects(
-    paths: &ClaraPaths,
+fn status_to_health_event(
+    status: &RuntimeStatus,
     core_config: &ClaraConfig,
-    backend: &Arc<LlamaCppBackend>,
-    bureau_store: Option<&Arc<BureauStore>>,
-    memory: Option<&Arc<MemoryEngine>>,
-    governor: Option<&Arc<AutonomyGovernor>>,
-    uto: Option<&Arc<TemporalStore>>,
-) -> Option<Arc<ProjectManager>> {
-    let bureau = match (bureau_store, memory) {
-        (Some(bs), Some(mem)) => {
-            let model_name = core_config
-                .inference
-                .default_model
-                .clone()
-                .unwrap_or_else(|| "default".to_string());
-            let exec = Arc::new(LlamaCppBureauExecutor::new(
-                Arc::clone(backend),
-                model_name,
-                Duration::from_secs(core_config.autonomy.per_item_timeout_secs.max(30)),
-            ));
-            let mut rt = BureauRuntime::new(Arc::clone(bs), Arc::clone(mem), exec);
-            if let Some(gov) = governor {
-                rt = rt.with_governor(Arc::clone(gov));
-            }
-            Some(Arc::new(rt))
+    error: Option<String>,
+) -> BackendEvent {
+    let lifecycle_state = if status.emergency_stopped {
+        LifecycleState::Suspended
+    } else if status.active_projects > 0 {
+        LifecycleState::Executing
+    } else {
+        LifecycleState::Idle
+    };
+    let err = error.or_else(|| {
+        if !status.inference_ready {
+            Some("Inference scheduler unavailable".to_string())
+        } else if !status.degraded_subsystems.is_empty() {
+            Some(format!(
+                "Degraded subsystems: {}",
+                status.degraded_subsystems.join(", ")
+            ))
+        } else {
+            None
         }
+    });
+    BackendEvent::HealthUpdated {
+        connected: status.inference_ready,
+        model_id: core_config.inference.default_model.clone(),
+        speculative_enabled: core_config.inference.spec_enabled,
+        spec_depth: core_config.inference.spec_depth,
+        radix_hit_rate: None,
+        kv_free_pages: None,
+        kv_utilization_ratio: None,
+        emergency_stopped: status.emergency_stopped,
+        lifecycle_state,
+        error: err,
+    }
+}
+
+fn managed_projects_to_summaries(
+    paths: &ClaraPaths,
+    projects: Vec<ManagedProject>,
+) -> Vec<AutonomyProjectSummary> {
+    projects
+        .into_iter()
+        .map(|proj| {
+            let dir = paths.data_dir.join("artifacts").join(proj.id.to_string());
+            let mut artifact_paths = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        artifact_paths.push(p.display().to_string());
+                    }
+                }
+            }
+            artifact_paths.sort();
+            let status = match proj.status {
+                ProjectStatus::Active => "Active",
+                ProjectStatus::Suspended => "Suspended",
+                ProjectStatus::Stopped => "Stopped",
+                ProjectStatus::Completed => "Completed",
+                ProjectStatus::Abandoned => "Abandoned",
+            }
+            .to_string();
+            let next_action = match proj.status {
+                ProjectStatus::Completed => "Completed".to_string(),
+                ProjectStatus::Abandoned => "Abandoned".to_string(),
+                ProjectStatus::Stopped => "Stopped (click Resume to continue)".to_string(),
+                ProjectStatus::Suspended => "Suspended / waiting".to_string(),
+                ProjectStatus::Active => "Advance next milestone".to_string(),
+            };
+            let last_verified_result = artifact_paths
+                .last()
+                .map(|a| format!("Artifact saved: {a}"));
+            let evidence_summary = Some(format!("Versioned artifacts: {}", artifact_paths.len()));
+            AutonomyProjectSummary {
+                id: proj.id.to_string(),
+                title: proj.title,
+                goal: proj.goal,
+                ownership_label: "Managed".to_string(),
+                status,
+                next_action,
+                last_verified_result,
+                artifact_paths,
+                evidence_summary,
+            }
+        })
+        .collect()
+}
+
+async fn build_autonomy_snapshot(
+    runtime: &RuntimeHandle,
+    paths: &ClaraPaths,
+    governor: Option<&AutonomyGovernor>,
+    last_activity_summary: &str,
+) -> BackendEvent {
+    let status = match runtime.call(RuntimeOp::GetStatus).await {
+        Ok(RuntimePayload::Status(s)) => Some(s),
         _ => None,
     };
-    match (uto, bureau.as_ref()) {
-        (Some(u), Some(b)) => ProjectManager::open(
-            &paths.data_dir.join("projects.sqlite3"),
-            paths.data_dir.join("artifacts"),
-            Arc::clone(u),
-            Arc::clone(b),
-        )
-        .ok()
-        .map(Arc::new),
-        _ => None,
-    }
-}
-
-#[derive(Clone)]
-struct AutonomyRuntimeContext {
-    paths: ClaraPaths,
-    governor: Option<Arc<AutonomyGovernor>>,
-    uto: Option<Arc<TemporalStore>>,
-    curiosity: Option<Arc<CuriosityEngine>>,
-    projects: Option<Arc<ProjectManager>>,
-    observatory: Option<Arc<ObservatoryStore>>,
-    last_activity_summary: Arc<StdMutex<String>>,
-}
-
-impl AutonomyRuntimeContext {
-    fn set_summary(&self, summary: impl Into<String>) {
-        if let Ok(mut guard) = self.last_activity_summary.lock() {
-            *guard = summary.into();
-        }
-    }
-
-    fn summary(&self) -> String {
-        self.last_activity_summary
-            .lock()
-            .map_or_else(|_| "Autonomy idle".to_string(), |g| g.clone())
-    }
-}
-
-fn collect_project_artifacts(
-    paths: &ClaraPaths,
-    projects: Option<&ProjectManager>,
-    project_id: RecordId,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(mgr) = projects {
-        if let Ok(list) = mgr.list_artifacts(project_id) {
-            for p in list {
-                let s = p.display().to_string();
-                if !out.contains(&s) {
-                    out.push(s);
-                }
-            }
-        }
-    }
-    let dir = paths
-        .data_dir
-        .join("artifacts")
-        .join(project_id.to_string());
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                let s = p.display().to_string();
-                if !out.contains(&s) {
-                    out.push(s);
-                }
-            }
-        }
-    }
-    out.sort();
-    out
-}
-
-fn build_autonomy_snapshot(ctx: &AutonomyRuntimeContext) -> BackendEvent {
-    let control_state = ctx
-        .governor
-        .as_deref()
+    let control_state = governor
         .and_then(|g| g.control_state().ok())
-        .unwrap_or(AutonomyControlState::Paused);
-
-    let pending_approvals = ctx
-        .governor
-        .as_deref()
+        .unwrap_or_else(|| {
+            if status.as_ref().is_some_and(|s| s.autonomy_enabled) {
+                AutonomyControlState::Enabled
+            } else {
+                AutonomyControlState::Paused
+            }
+        });
+    let pending_approvals = governor
         .and_then(|g| g.pending_approvals().ok())
         .unwrap_or_default()
         .into_iter()
@@ -723,434 +1035,63 @@ fn build_autonomy_snapshot(ctx: &AutonomyRuntimeContext) -> BackendEvent {
         })
         .collect();
 
-    let projects = ctx
-        .uto
-        .as_deref()
-        .and_then(|u| u.list_projects().ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|proj| {
-            let pid = proj.meta.id;
-            let artifacts = collect_project_artifacts(&ctx.paths, ctx.projects.as_deref(), pid);
-            let ownership_label = match proj.meta.ownership {
-                Ownership::ClaraOwned => "Self-selected".to_string(),
-                Ownership::ProtectedUser | Ownership::Shared => "Requested".to_string(),
-            };
-            let status = if proj.meta.status == RecordStatus::Cancelled {
-                "Stopped".to_string()
-            } else if proj.meta.status == RecordStatus::Completed {
-                "Completed".to_string()
-            } else {
-                "Active".to_string()
-            };
-            let next_action = if status == "Completed" {
-                "Completed".to_string()
-            } else {
-                "Advance next milestone".to_string()
-            };
-            let last_verified_result = artifacts.last().map(|a| format!("Artifact saved: {a}"));
-            let evidence_summary = Some(format!("Versioned artifacts: {}", artifacts.len()));
-            AutonomyProjectSummary {
-                id: pid.to_string(),
-                title: proj.title,
-                goal: proj.goal,
-                ownership_label,
-                status,
-                next_action,
-                last_verified_result,
-                artifact_paths: artifacts,
-                evidence_summary,
-            }
-        })
-        .collect();
+    let projects = match runtime.call(RuntimeOp::ListProjects).await {
+        Ok(RuntimePayload::Projects(list)) => managed_projects_to_summaries(paths, list),
+        _ => Vec::new(),
+    };
 
     BackendEvent::AutonomySnapshot {
         control_state,
         projects,
         pending_approvals,
-        last_activity_summary: ctx.summary(),
+        last_activity_summary: last_activity_summary.to_string(),
         runtime_mode: RUNTIME_MODE_LABEL.to_string(),
     }
 }
 
-async fn emit_autonomy_snapshot(ctx: &AutonomyRuntimeContext, evt_tx: &mpsc::Sender<BackendEvent>) {
-    let _ = evt_tx.send(build_autonomy_snapshot(ctx)).await;
-}
-
-fn write_governed_project_artifact(
-    ctx: &AutonomyRuntimeContext,
-    project_id: RecordId,
-    filename: &str,
-    content: &str,
-) -> Result<Option<PathBuf>, String> {
-    let Some(ref gov) = ctx.governor else {
-        return Err("AutonomyGovernor unavailable".to_string());
-    };
-    let dir = ctx
-        .paths
-        .data_dir
-        .join("artifacts")
-        .join(project_id.to_string());
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let target = dir.join(filename);
-    let now = Utc::now();
-    let action = EffectfulAction {
-        tool_name: "write_governed_artifact".to_string(),
-        operation: ActionOperation::VersionedEdit {
-            target_id: target.display().to_string(),
-            prior_hash: None,
-        },
-        initiator: ActionInitiator::BackgroundAutonomy,
-        capability_available: true,
-        explicit_grant: None,
-    };
-    match gov.evaluate(&action, now).map_err(|e| e.to_string())? {
-        GovernorDecision::Allow { .. } => {
-            gov.versioned_write(&target, content.as_bytes(), now)
-                .map_err(|e| e.to_string())?;
-            Ok(Some(target))
+async fn emit_session_restored(runtime: &RuntimeHandle, evt_tx: &mpsc::Sender<BackendEvent>) {
+    match runtime.call(RuntimeOp::RestoreSession).await {
+        Ok(RuntimePayload::SessionRestored { session, turns }) => {
+            let _ = evt_tx
+                .send(BackendEvent::SessionRestored { session, turns })
+                .await;
         }
-        GovernorDecision::ApprovalRequired { reason, .. } => {
-            ctx.set_summary(format!(
-                "Approval required before writing artifact: {reason}"
-            ));
-            Ok(None)
-        }
-        GovernorDecision::EvidenceRequired { reason, .. }
-        | GovernorDecision::Unavailable { reason, .. } => Err(reason),
-    }
-}
-
-fn stop_project_by_id(ctx: &AutonomyRuntimeContext, project_id: &str) {
-    let Some(ref uto) = ctx.uto else {
-        return;
-    };
-    let projects = match uto.list_projects() {
-        Ok(projects) => projects,
+        Ok(_) => {}
         Err(err) => {
-            ctx.set_summary(format!("Warning: failed to list projects: {err}"));
-            return;
+            tracing::warn!(error = %err, "failed to restore session from runtime");
         }
-    };
-    let Some(proj) = projects
-        .into_iter()
-        .find(|p| p.meta.id.to_string() == project_id)
-    else {
-        return;
-    };
-    let pid = proj.meta.id;
-    let actor = match proj.meta.ownership {
-        Ownership::ClaraOwned => Actor::Clara,
-        Ownership::ProtectedUser | Ownership::Shared => Actor::User,
-    };
-    let delete_result = match uto.delete_project(pid, &actor) {
-        Ok(()) => Ok(()),
-        Err(_) if actor != Actor::User => uto.delete_project(pid, &Actor::User),
-        Err(err) => Err(err),
-    };
-    match delete_result {
-        Ok(()) => {
-            if let Some(ref mgr) = ctx.projects {
-                if let Err(err) = mgr.stop_project(pid, Utc::now()) {
-                    if !matches!(err, clara_projects::ProjectError::NotFound(_)) {
-                        ctx.set_summary(format!(
-                            "Stopped project '{}' in UTO, but ProjectManager stop failed: {err}",
-                            proj.title
-                        ));
-                        return;
-                    }
-                }
-            }
-            ctx.set_summary(format!("Stopped project: {}", proj.title));
-        }
-        Err(err) => ctx.set_summary(format!(
-            "Warning: failed to stop project '{}': {err}",
-            proj.title
-        )),
     }
 }
 
-fn parse_proposed_project(raw: &str) -> Option<(String, String)> {
-    let mut title = None;
-    let mut goal = None;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("Title:")
-            .or_else(|| trimmed.strip_prefix("TITLE:"))
-        {
-            let t = rest.trim().trim_matches('"').to_string();
-            if !t.is_empty() {
-                title = Some(t);
-            }
-        } else if let Some(rest) = trimmed
-            .strip_prefix("Goal:")
-            .or_else(|| trimmed.strip_prefix("GOAL:"))
-        {
-            let g = rest.trim().trim_matches('"').to_string();
-            if !g.is_empty() {
-                goal = Some(g);
-            }
-        }
-    }
-    match (title, goal) {
-        (Some(t), Some(g)) => Some((t, g)),
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-async fn run_autonomy_cycle(
-    ctx: AutonomyRuntimeContext,
-    backend: Arc<LlamaCppBackend>,
-    core_config: ClaraConfig,
-    cancel_rx: watch::Receiver<bool>,
-    evt_tx: mpsc::Sender<BackendEvent>,
+async fn emit_health(
+    runtime: &RuntimeHandle,
+    core_config: &ClaraConfig,
+    evt_tx: &mpsc::Sender<BackendEvent>,
 ) {
-    let now = Utc::now();
-    let Some(ref gov) = ctx.governor else {
-        return;
-    };
-    let Some(ref uto) = ctx.uto else {
-        return;
-    };
-
-    let model = core_config
-        .inference
-        .default_model
-        .clone()
-        .unwrap_or_else(|| "default".to_string());
-    let policy_section =
-        clara_core::config::authoritative_autonomy_policy_section(&core_config.autonomy);
-    let max_tokens = core_config.autonomy.per_item_max_tokens.clamp(128, 512);
-    let timeout = Duration::from_secs(core_config.autonomy.per_item_timeout_secs.max(30));
-
-    let existing_projects = uto.list_projects().unwrap_or_default();
-    let active_projects: Vec<Project> = existing_projects
-        .into_iter()
-        .filter(|p| {
-            !matches!(
-                p.meta.status,
-                RecordStatus::Completed | RecordStatus::Cancelled | RecordStatus::Deleted
-            )
-        })
-        .collect();
-
-    // Prefer advancing an existing active project (ClaraOwned first).
-    let target_project = active_projects
-        .iter()
-        .find(|p| p.meta.ownership == Ownership::ClaraOwned)
-        .or_else(|| active_projects.first())
-        .cloned();
-
-    if let Some(proj) = target_project {
-        let step_desc = format!("Advance milestone for {}", proj.title);
-        let req = GenerateRequest {
-            model,
-            messages: vec![
-                ChatMessage::system(format!(
-                    "{policy_section}\n\nProduce a concise, factual progress note and concrete findings for the active project."
-                )),
-                ChatMessage::user(format!(
-                    "Project: {}\nGoal: {}\nCurrent step: {}\nWrite a short, verifiable progress summary in Markdown.",
-                    proj.title, proj.goal, step_desc
-                )),
-            ],
-            max_tokens,
-            temperature: 0.2,
-            stop_token_ids: Vec::new(),
-            priority: InferencePriority::Background,
-            timeout,
-        };
-        match backend.generate(&req, cancel_rx).await {
-            Ok(resp) if !resp.content.trim().is_empty() => {
-                let body = format!(
-                    "# {}\n\nStep: {}\nRecorded: {}\n\n{}\n",
-                    proj.title,
-                    step_desc,
-                    now.to_rfc3339(),
-                    resp.content.trim()
-                );
-                match write_governed_project_artifact(&ctx, proj.meta.id, "progress.md", &body) {
-                    Ok(Some(path)) => {
-                        if let Ok(work) = gov.create_work_record(
-                            &proj.meta.id.to_string(),
-                            &step_desc,
-                            WorkStatus::Attempted,
-                            ProvenanceKind::Factual,
-                            now,
-                        ) {
-                            let _ = gov.verify_completion(
-                                &work.id,
-                                &ExecutionEvidence {
-                                    execution_id: format!("auto-{}", now.timestamp()),
-                                    tool_name: "write_governed_artifact".to_string(),
-                                    observed_outcome: format!("Wrote {}", path.display()),
-                                    artifact_ref: Some(path.display().to_string()),
-                                    source_ref: Some(proj.title.clone()),
-                                    verified: true,
-                                    timestamp: Utc::now(),
-                                },
-                            );
-                        }
-                        if let Some(ref obs) = ctx.observatory {
-                            let _ = obs.record(NewObservation {
-                                recorded_at: Utc::now(),
-                                origin: BehaviorOrigin::AutonomousChoice,
-                                category: ObservationCategory::ProjectOutcome,
-                                actor: Actor::Clara,
-                                summary: format!("Advanced '{}': {}", proj.title, step_desc),
-                                tokens_cost: resp.usage.total_tokens as u64,
-                            });
-                        }
-                        let _ = gov.store().record_background_cycle(Utc::now(), true);
-                        ctx.set_summary(format!("Advanced '{}' ({})", proj.title, step_desc));
-                    }
-                    Ok(None) => {
-                        let _ = gov.store().record_background_cycle(Utc::now(), false);
-                    }
-                    Err(err) => {
-                        let _ = gov.store().record_background_cycle(Utc::now(), false);
-                        ctx.set_summary(format!("Autonomy artifact skipped: {err}"));
-                    }
-                }
-            }
-            Ok(_) => {
-                let _ = gov.store().record_background_cycle(Utc::now(), false);
-                ctx.set_summary("Background cycle produced empty output; no work recorded.");
-            }
-            Err(InferenceError::Cancelled) => {
-                let _ = gov.store().record_background_cycle(Utc::now(), false);
-                ctx.set_summary("Background autonomy preempted by user chat.");
-            }
-            Err(err) => {
-                let _ = gov.store().record_background_cycle(Utc::now(), false);
-                ctx.set_summary(format!("Background cycle skipped: {err}"));
-            }
+    match runtime.call(RuntimeOp::GetStatus).await {
+        Ok(RuntimePayload::Status(status)) => {
+            let _ = evt_tx
+                .send(status_to_health_event(&status, core_config, None))
+                .await;
         }
-        emit_autonomy_snapshot(&ctx, &evt_tx).await;
-        return;
-    }
-
-    // No active project yet: respect max_active_projects cap before proposing a new self-selected one.
-    if active_projects.len() >= core_config.autonomy.max_active_projects.max(1) {
-        let _ = gov.store().record_background_cycle(Utc::now(), false);
-        ctx.set_summary("Active project limit reached; waiting for completion.");
-        emit_autonomy_snapshot(&ctx, &evt_tx).await;
-        return;
-    }
-
-    if let Some(ref cur) = ctx.curiosity {
-        let _ = cur.form_interests_from_memory_gaps(now);
-    }
-
-    let req = GenerateRequest {
-        model,
-        messages: vec![
-            ChatMessage::system(format!(
-                "{policy_section}\n\nPropose one concrete, local, zero-cost research or engineering project you can pursue independently."
-            )),
-            ChatMessage::user(
-                "Reply with exactly two lines:\nTitle: <concise project title>\nGoal: <one-sentence verifiable goal>",
-            ),
-        ],
-        max_tokens: max_tokens.min(256),
-        temperature: 0.3,
-        stop_token_ids: Vec::new(),
-        priority: InferencePriority::Background,
-        timeout,
-    };
-
-    match backend.generate(&req, cancel_rx).await {
-        Ok(resp) => {
-            if let Some((title, goal)) = parse_proposed_project(&resp.content) {
-                let proj_id = if let (Some(ref cur), Some(ref mgr)) =
-                    (&ctx.curiosity, &ctx.projects)
-                {
-                    match cur.propose_candidate(
-                        &title,
-                        &goal,
-                        vec!["autonomous".into(), "self-selected".into()],
-                        0.8,
-                        now,
-                    ) {
-                        Ok(interest) => match mgr.propose_from_interest(
-                            cur,
-                            &interest,
-                            &[ProjectTaskNode {
-                                title: format!("Initial investigation: {title}"),
-                                role: BureauRole::Researcher,
-                                estimated_minutes: 20,
-                                depends_on_indices: Vec::new(),
-                            }],
-                            1000,
-                            now,
-                        ) {
-                            Ok(p) => Some(p.id),
-                            Err(err) => {
-                                ctx.set_summary(format!(
-                                    "Autonomy proposal '{title}' skipped: {err}"
-                                ));
-                                None
-                            }
-                        },
-                        Err(err) => {
-                            ctx.set_summary(format!(
-                                "Autonomy proposal '{title}' rejected by curiosity: {err}"
-                            ));
-                            None
-                        }
-                    }
-                } else {
-                    let mut meta = RecordMeta::new(Ownership::ClaraOwned, Actor::Clara, now);
-                    let id = meta.id;
-                    meta.project_id = Some(id);
-                    let _ = uto.create_project(&Project {
-                        meta,
-                        title: title.clone(),
-                        goal: goal.clone(),
-                        termination_condition: Some("Initial milestone artifact written".into()),
-                    });
-                    Some(id)
-                };
-
-                if let Some(proj_id) = proj_id {
-                    let brief = format!(
-                        "# {title}\n\nGoal: {goal}\n\nProposed: {}\n",
-                        now.to_rfc3339()
-                    );
-                    let _ = write_governed_project_artifact(&ctx, proj_id, "brief.md", &brief);
-                    if let Some(ref obs) = ctx.observatory {
-                        let _ = obs.record(NewObservation {
-                            recorded_at: Utc::now(),
-                            origin: BehaviorOrigin::AutonomousChoice,
-                            category: ObservationCategory::InterestFormation,
-                            actor: Actor::Clara,
-                            summary: format!("Started self-selected project: {title}"),
-                            tokens_cost: resp.usage.total_tokens as u64,
-                        });
-                    }
-                    let _ = gov.store().record_background_cycle(Utc::now(), true);
-                    ctx.set_summary(format!("Started self-selected project: {title}"));
-                } else {
-                    let _ = gov.store().record_background_cycle(Utc::now(), false);
-                }
-            } else {
-                let _ = gov.store().record_background_cycle(Utc::now(), false);
-                ctx.set_summary("Background cycle idle: no new project proposed.");
-            }
-        }
-        Err(InferenceError::Cancelled) => {
-            let _ = gov.store().record_background_cycle(Utc::now(), false);
-            ctx.set_summary("Background autonomy preempted by user chat.");
-        }
+        Ok(_) => {}
         Err(err) => {
-            let _ = gov.store().record_background_cycle(Utc::now(), false);
-            ctx.set_summary(format!("Background cycle skipped: {err}"));
+            let _ = evt_tx
+                .send(BackendEvent::HealthUpdated {
+                    connected: false,
+                    model_id: core_config.inference.default_model.clone(),
+                    speculative_enabled: core_config.inference.spec_enabled,
+                    spec_depth: core_config.inference.spec_depth,
+                    radix_hit_rate: None,
+                    kv_free_pages: None,
+                    kv_utilization_ratio: None,
+                    emergency_stopped: false,
+                    lifecycle_state: LifecycleState::Idle,
+                    error: Some(err),
+                })
+                .await;
         }
     }
-
-    emit_autonomy_snapshot(&ctx, &evt_tx).await;
 }
 
 async fn run_backend_loop(
@@ -1170,51 +1111,56 @@ async fn run_backend_loop_with_backend(
     mut cmd_rx: mpsc::Receiver<BackendCommand>,
     evt_tx: mpsc::Sender<BackendEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
-    prestarted_backend: Option<Arc<LlamaCppBackend>>,
+    prestarted_backend: Option<Arc<dyn InferenceBackend>>,
 ) {
-    let supervisor = SupervisorStore::open(&paths.data_dir.join("supervisor.sqlite3"))
+    let runtime =
+        match RuntimeHandle::connect_or_start(&paths, &core_config, prestarted_backend).await {
+            Ok(rt) => rt,
+            Err(err) => {
+                let _ = evt_tx
+                    .send(BackendEvent::HealthUpdated {
+                        connected: false,
+                        model_id: core_config.inference.default_model.clone(),
+                        speculative_enabled: core_config.inference.spec_enabled,
+                        spec_depth: core_config.inference.spec_depth,
+                        radix_hit_rate: None,
+                        kv_free_pages: None,
+                        kv_utilization_ratio: None,
+                        emergency_stopped: false,
+                        lifecycle_state: LifecycleState::Idle,
+                        error: Some(format!("Runtime initialization failed: {err}")),
+                    })
+                    .await;
+                return;
+            }
+        };
+
+    let governor = GovernorStore::open(&paths.data_dir.join("governor.sqlite3"))
         .ok()
-        .map(Arc::new);
-    let memory = match MemoryEngine::open(
+        .map(|s| AutonomyGovernor::new(Arc::new(s)));
+    let memory = MemoryEngine::open(
         &paths.data_dir.join("memory.sqlite3"),
         Arc::new(LexicalHashEmbedder::default()),
-    ) {
-        Ok(engine) => {
-            if let Err(err) = engine.supersede_obsolete_permission_denials(Utc::now()) {
-                tracing::warn!(%err, "failed to supersede obsolete permission denials");
-            }
-            Some(Arc::new(engine))
-        }
-        Err(err) => {
-            tracing::warn!(%err, "failed to open memory store");
-            None
-        }
-    };
-    let mut backend = prestarted_backend
-        .unwrap_or_else(|| Arc::new(build_backend_from_config(&paths, &core_config)));
-    let active_stream: Arc<Mutex<Option<ActiveStreamHandle>>> = Arc::new(Mutex::new(None));
-
-    let governor_store = GovernorStore::open(&paths.data_dir.join("governor.sqlite3"))
-        .ok()
-        .map(Arc::new);
-    let governor = governor_store
-        .as_ref()
-        .map(|s| Arc::new(AutonomyGovernor::new(Arc::clone(s))));
-    let uto = TemporalStore::open(&paths.data_dir.join("uto.sqlite3"))
-        .ok()
-        .map(Arc::new);
-    let bureau_store = BureauStore::open(&paths.data_dir.join("bureau.sqlite3"))
-        .ok()
-        .map(Arc::new);
-    let observatory = ObservatoryStore::open(&paths.data_dir.join("observatory.sqlite3"))
-        .ok()
-        .map(Arc::new);
+    )
+    .ok()
+    .map(Arc::new);
     let library_checker = LibraryAutoChecker::open(
         &paths.data_dir.join("library_checker.sqlite3"),
         default_library_dir(),
     )
     .ok()
     .map(Arc::new);
+    let diagnostics_store = match DiagnosticsStore::open(&paths.state_dir.join("diagnostics")) {
+        Ok(store) => Some(Arc::new(store)),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to open diagnostics store");
+            None
+        }
+    };
+    let active_diagnostics: Arc<StdMutex<HashMap<String, watch::Sender<bool>>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
+    let run_id_map: Arc<StdMutex<HashMap<String, String>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
     let library_scan_in_flight = Arc::new(AtomicBool::new(false));
     let mut library_scan_task =
         if let (Some(ref checker), Some(ref mem)) = (&library_checker, &memory) {
@@ -1227,53 +1173,28 @@ async fn run_backend_loop_with_backend(
         } else {
             None
         };
-    let curiosity = memory.as_ref().and_then(|mem| {
-        CuriosityEngine::open(
-            &paths.data_dir.join("curiosity.sqlite3"),
-            Arc::clone(mem),
-            CuriosityPolicy::default(),
-        )
-        .ok()
-        .map(Arc::new)
-    });
-    let projects = build_bureau_and_projects(
-        &paths,
-        &core_config,
-        &backend,
-        bureau_store.as_ref(),
-        memory.as_ref(),
-        governor.as_ref(),
-        uto.as_ref(),
-    );
 
-    let mut autonomy_ctx = AutonomyRuntimeContext {
-        paths: paths.clone(),
-        governor: governor.clone(),
-        uto: uto.clone(),
-        curiosity: curiosity.clone(),
-        projects: projects.clone(),
-        observatory: observatory.clone(),
-        last_activity_summary: Arc::new(StdMutex::new(
-            "Autonomy standing by while ClaraOS is open.".to_string(),
-        )),
-    };
-    let active_autonomy_cancel: Arc<Mutex<Option<watch::Sender<bool>>>> =
-        Arc::new(Mutex::new(None));
-    let mut autonomy_task: Option<tokio::task::JoinHandle<()>> = None;
-
-    // Initial probes on startup.
-    let mut health_probe = Some(spawn_health_probe(
-        Arc::clone(&backend),
-        supervisor.clone(),
+    let (fwd_shutdown_tx, fwd_shutdown_rx) = watch::channel(false);
+    let event_forwarder = spawn_event_forwarder(
+        runtime.clone(),
+        paths.clone(),
         core_config.clone(),
         evt_tx.clone(),
-    ));
+        fwd_shutdown_rx,
+    );
+
+    let mut last_activity_summary = "Autonomy standing by while ClaraOS is open.".to_string();
+
+    // Initial startup sync: restore latest session, emit health, resources, and autonomy snapshot.
+    emit_session_restored(&runtime, &evt_tx).await;
+    emit_health(&runtime, &core_config, &evt_tx).await;
     let mut resource_probe = Some(spawn_resource_probe(evt_tx.clone()));
-    emit_autonomy_snapshot(&autonomy_ctx, &evt_tx).await;
+    let snapshot =
+        build_autonomy_snapshot(&runtime, &paths, governor.as_ref(), &last_activity_summary).await;
+    let _ = evt_tx.send(snapshot).await;
 
     let mut autonomy_tick = tokio::time::interval(Duration::from_secs(10));
     autonomy_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Consume the immediate first tick so startup tests don't trigger a cycle at t=0.
     autonomy_tick.tick().await;
 
     loop {
@@ -1310,61 +1231,21 @@ async fn run_backend_loop_with_backend(
                         }
                     }
                 }
-                let emergency_stopped = supervisor
-                    .as_deref()
-                    .and_then(|s| s.is_emergency_stopped().ok())
-                    .unwrap_or(false);
-                let chat_active = active_stream.lock().await.is_some();
-                let cycle_running = autonomy_task
-                    .as_ref()
-                    .is_some_and(|t| !t.is_finished());
-
-                if !emergency_stopped
-                    && !chat_active
-                    && !cycle_running
-                    && core_config.autonomy.enabled
-                {
-                    if let Some(ref gov) = governor {
-                        let enabled = gov
-                            .control_state()
-                            .is_ok_and(|s| s == AutonomyControlState::Enabled);
-                        if enabled {
-                            if let Ok((last_user, last_cycle, _)) = gov.store().timing_state() {
-                                let now = Utc::now();
-                                let min_inactivity = i64::try_from(
-                                    core_config.autonomy.inactivity_eligibility_secs,
-                                )
-                                .unwrap_or(60);
-                                let min_interval = i64::try_from(
-                                    core_config.autonomy.background_cycle_interval_secs,
-                                )
-                                .unwrap_or(300);
-                                let inactivity_ok = last_user
-                                    .is_none_or(|t| (now - t).num_seconds() >= min_inactivity);
-                                let cooldown_ok = last_cycle
-                                    .is_none_or(|t| (now - t).num_seconds() >= min_interval);
-                                if inactivity_ok && cooldown_ok {
-                                    let (cancel_tx, cancel_rx) = watch::channel(false);
-                                    *active_autonomy_cancel.lock().await = Some(cancel_tx);
-                                    let ctx_clone = autonomy_ctx.clone();
-                                    let backend_clone = Arc::clone(&backend);
-                                    let cfg_clone = core_config.clone();
-                                    let evt_clone = evt_tx.clone();
-                                    let cancel_holder = Arc::clone(&active_autonomy_cancel);
-                                    autonomy_task = Some(tokio::spawn(async move {
-                                        run_autonomy_cycle(
-                                            ctx_clone,
-                                            backend_clone,
-                                            cfg_clone,
-                                            cancel_rx,
-                                            evt_clone,
-                                        )
-                                        .await;
-                                        *cancel_holder.lock().await = None;
-                                    }));
-                                }
-                            }
-                        }
+                if core_config.autonomy.enabled {
+                    if let Ok(RuntimePayload::ProjectStepped {
+                        advanced_project_id: Some(_),
+                        summary,
+                    }) = runtime.call(RuntimeOp::StepProjects).await
+                    {
+                        last_activity_summary = summary;
+                        let snap = build_autonomy_snapshot(
+                            &runtime,
+                            &paths,
+                            governor.as_ref(),
+                            &last_activity_summary,
+                        )
+                        .await;
+                        let _ = evt_tx.send(snap).await;
                     }
                 }
                 continue;
@@ -1376,17 +1257,7 @@ async fn run_backend_loop_with_backend(
                 break;
             }
             BackendCommand::RefreshHealth => {
-                if health_probe
-                    .as_ref()
-                    .is_none_or(tokio::task::JoinHandle::is_finished)
-                {
-                    health_probe = Some(spawn_health_probe(
-                        Arc::clone(&backend),
-                        supervisor.clone(),
-                        core_config.clone(),
-                        evt_tx.clone(),
-                    ));
-                }
+                emit_health(&runtime, &core_config, &evt_tx).await;
             }
             BackendCommand::RefreshResources => {
                 if resource_probe
@@ -1400,47 +1271,68 @@ async fn run_backend_loop_with_backend(
                 core_config: new_cfg,
             } => {
                 core_config = *new_cfg;
-                backend = Arc::new(build_backend_from_config(&paths, &core_config));
-                autonomy_ctx.projects = build_bureau_and_projects(
+                emit_health(&runtime, &core_config, &evt_tx).await;
+                let snap = build_autonomy_snapshot(
+                    &runtime,
                     &paths,
-                    &core_config,
-                    &backend,
-                    bureau_store.as_ref(),
-                    memory.as_ref(),
                     governor.as_ref(),
-                    uto.as_ref(),
-                );
-                if let Some(probe) = health_probe.take() {
-                    probe.abort();
+                    &last_activity_summary,
+                )
+                .await;
+                let _ = evt_tx.send(snap).await;
+            }
+            BackendCommand::RestoreSession => {
+                emit_session_restored(&runtime, &evt_tx).await;
+            }
+            BackendCommand::NewSession {
+                title,
+                fresh_context,
+            } => {
+                match runtime
+                    .call(RuntimeOp::NewSession {
+                        title,
+                        fresh_context,
+                    })
+                    .await
+                {
+                    Ok(RuntimePayload::SessionCreated(session)) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::SessionRestored {
+                                session: Some(session),
+                                turns: Vec::new(),
+                            })
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to create new session");
+                    }
                 }
-                health_probe = Some(spawn_health_probe(
-                    Arc::clone(&backend),
-                    supervisor.clone(),
-                    core_config.clone(),
-                    evt_tx.clone(),
-                ));
-                emit_autonomy_snapshot(&autonomy_ctx, &evt_tx).await;
             }
             BackendCommand::SetAutonomyState(state) => {
                 if let Some(ref gov) = governor {
                     if let Err(err) = gov.set_control_state(state, Utc::now()) {
-                        autonomy_ctx.set_summary(format!("Failed to update autonomy state: {err}"));
+                        last_activity_summary = format!("Failed to update autonomy state: {err}");
                     } else {
-                        autonomy_ctx.set_summary(match state {
+                        last_activity_summary = match state {
                             AutonomyControlState::Enabled => {
-                                "Autonomy enabled (runs while ClaraOS is open)."
+                                "Autonomy enabled (runs while ClaraOS is open).".to_string()
                             }
-                            AutonomyControlState::Paused => "Autonomy paused by user.",
-                            AutonomyControlState::Stopped => "Autonomy stopped by user.",
-                        });
+                            AutonomyControlState::Paused => "Autonomy paused by user.".to_string(),
+                            AutonomyControlState::Stopped => {
+                                "Autonomy stopped by user.".to_string()
+                            }
+                        };
                     }
                 }
-                if state != AutonomyControlState::Enabled {
-                    if let Some(tx) = active_autonomy_cancel.lock().await.take() {
-                        let _ = tx.send(true);
-                    }
-                }
-                emit_autonomy_snapshot(&autonomy_ctx, &evt_tx).await;
+                let snap = build_autonomy_snapshot(
+                    &runtime,
+                    &paths,
+                    governor.as_ref(),
+                    &last_activity_summary,
+                )
+                .await;
+                let _ = evt_tx.send(snap).await;
             }
             BackendCommand::DecideApproval {
                 approval_id,
@@ -1450,294 +1342,469 @@ async fn run_backend_loop_with_backend(
                     match gov.decide_approval(&approval_id, approve, "David", Utc::now()) {
                         Ok(rec) => {
                             let verb = if approve { "Approved" } else { "Declined" };
-                            autonomy_ctx.set_summary(format!("{verb} request: {}", rec.purpose));
+                            last_activity_summary = format!("{verb} request: {}", rec.purpose);
                         }
                         Err(err) => {
-                            autonomy_ctx.set_summary(format!("Approval decision failed: {err}"));
+                            last_activity_summary = format!("Approval decision failed: {err}");
                         }
                     }
                 }
-                emit_autonomy_snapshot(&autonomy_ctx, &evt_tx).await;
+                let snap = build_autonomy_snapshot(
+                    &runtime,
+                    &paths,
+                    governor.as_ref(),
+                    &last_activity_summary,
+                )
+                .await;
+                let _ = evt_tx.send(snap).await;
             }
             BackendCommand::StopProject(project_id) => {
-                stop_project_by_id(&autonomy_ctx, &project_id);
-                emit_autonomy_snapshot(&autonomy_ctx, &evt_tx).await;
-            }
-            BackendCommand::RefreshAutonomy => {
-                emit_autonomy_snapshot(&autonomy_ctx, &evt_tx).await;
-            }
-            BackendCommand::ToggleEmergencyStop => {
-                if let Some(ref sup) = supervisor {
-                    let current = sup.is_emergency_stopped().unwrap_or(false);
-                    let current_lifecycle = sup
-                        .get_lifecycle_state()
-                        .ok()
-                        .flatten()
-                        .unwrap_or(LifecycleState::Idle);
-                    let next = !current;
-                    let now = Utc::now();
-                    let mut err = sup
-                        .set_emergency_stop(next, now)
-                        .err()
-                        .map(|e| e.to_string());
-                    if next {
-                        if let Some(active) = active_stream.lock().await.take() {
-                            let _ = active.cancel_tx.send(true);
-                        }
-                        if let Some(tx) = active_autonomy_cancel.lock().await.take() {
-                            let _ = tx.send(true);
-                        }
-                        let _ = sup.cancel_all_active_events();
-                        if let Err(e) = sup.set_lifecycle_state(
-                            Some(current_lifecycle),
-                            LifecycleState::Suspended,
-                            Some("gpui emergency stop"),
-                            now,
-                        ) {
-                            if err.is_none() {
-                                err = Some(e.to_string());
+                match Uuid::parse_str(&project_id) {
+                    Ok(uuid) => {
+                        let pid = RecordId(uuid);
+                        match runtime
+                            .call(RuntimeOp::StopProject {
+                                project_id: pid,
+                                reason: Some("Stopped from GPUI".to_string()),
+                            })
+                            .await
+                        {
+                            Ok(_) => {
+                                last_activity_summary = format!("Stopped project {project_id}");
+                            }
+                            Err(err) => {
+                                last_activity_summary =
+                                    format!("Warning: failed to stop project {project_id}: {err}");
                             }
                         }
-                    } else if let Err(e) = sup.set_lifecycle_state(
-                        Some(current_lifecycle),
-                        LifecycleState::Idle,
-                        Some("gpui emergency stop cleared"),
-                        now,
-                    ) {
-                        if err.is_none() {
-                            err = Some(e.to_string());
+                    }
+                    Err(err) => {
+                        last_activity_summary = format!("Invalid project ID '{project_id}': {err}");
+                    }
+                }
+                let snap = build_autonomy_snapshot(
+                    &runtime,
+                    &paths,
+                    governor.as_ref(),
+                    &last_activity_summary,
+                )
+                .await;
+                let _ = evt_tx.send(snap).await;
+            }
+            BackendCommand::ResumeProject(project_id) => {
+                match Uuid::parse_str(&project_id) {
+                    Ok(uuid) => {
+                        let pid = RecordId(uuid);
+                        match runtime
+                            .call(RuntimeOp::ResumeProject { project_id: pid })
+                            .await
+                        {
+                            Ok(_) => {
+                                last_activity_summary = format!("Resumed project {project_id}");
+                            }
+                            Err(err) => {
+                                last_activity_summary = format!(
+                                    "Warning: failed to resume project {project_id}: {err}"
+                                );
+                            }
                         }
                     }
-                    let lifecycle = sup
-                        .get_lifecycle_state()
-                        .ok()
-                        .flatten()
-                        .unwrap_or(LifecycleState::Idle);
-                    let _ = evt_tx
-                        .send(BackendEvent::EmergencyStopUpdated {
-                            active: sup.is_emergency_stopped().unwrap_or(next),
-                            lifecycle_state: lifecycle,
-                            error: err,
-                        })
-                        .await;
-                } else {
-                    let _ = evt_tx
-                        .send(BackendEvent::EmergencyStopUpdated {
-                            active: false,
-                            lifecycle_state: LifecycleState::Idle,
-                            error: Some("Supervisor store unavailable".to_string()),
-                        })
-                        .await;
+                    Err(err) => {
+                        last_activity_summary = format!("Invalid project ID '{project_id}': {err}");
+                    }
+                }
+                let snap = build_autonomy_snapshot(
+                    &runtime,
+                    &paths,
+                    governor.as_ref(),
+                    &last_activity_summary,
+                )
+                .await;
+                let _ = evt_tx.send(snap).await;
+            }
+            BackendCommand::RefreshAutonomy => {
+                let snap = build_autonomy_snapshot(
+                    &runtime,
+                    &paths,
+                    governor.as_ref(),
+                    &last_activity_summary,
+                )
+                .await;
+                let _ = evt_tx.send(snap).await;
+            }
+            BackendCommand::ToggleEmergencyStop => {
+                match runtime.call(RuntimeOp::ToggleEmergencyStop).await {
+                    Ok(RuntimePayload::EmergencyStopState { stopped }) => {
+                        let lifecycle_state = if stopped {
+                            LifecycleState::Suspended
+                        } else {
+                            LifecycleState::Idle
+                        };
+                        let _ = evt_tx
+                            .send(BackendEvent::EmergencyStopUpdated {
+                                active: stopped,
+                                lifecycle_state,
+                                error: None,
+                            })
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::EmergencyStopUpdated {
+                                active: false,
+                                lifecycle_state: LifecycleState::Idle,
+                                error: Some(err),
+                            })
+                            .await;
+                    }
                 }
             }
             BackendCommand::CancelChat { request_id } => {
-                let guard = active_stream.lock().await;
-                if let Some(ref active) = *guard {
-                    if active.request_id == request_id {
-                        let _ = active.cancel_tx.send(true);
+                let _ = runtime
+                    .call(RuntimeOp::CancelChat {
+                        request_id: request_id.to_string(),
+                    })
+                    .await;
+            }
+            BackendCommand::SendChat {
+                session_id,
+                request_id,
+                content,
+                max_tokens,
+                temperature,
+                fresh_context,
+            } => {
+                if let Err(err) = runtime
+                    .call(RuntimeOp::SendChat {
+                        session_id,
+                        request_id: request_id.to_string(),
+                        content,
+                        max_tokens,
+                        temperature,
+                        fresh_context,
+                    })
+                    .await
+                {
+                    let _ = evt_tx
+                        .send(BackendEvent::StreamFailed {
+                            request_id,
+                            error: err,
+                            had_partial_output: false,
+                        })
+                        .await;
+                }
+            }
+            BackendCommand::LoadDiagnosticsHistory { source_root } => {
+                let store = diagnostics_store.clone();
+                let evt_tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        let actions = RepairEngine::list_actions(source_root.as_deref());
+                        let manifest = coverage_manifest();
+                        let mut runs = Vec::new();
+                        if let Some(store) = store {
+                            if let Ok(ids) = store.list_run_ids(50) {
+                                for id in ids {
+                                    if let Ok(Some(run)) = store.get_run(&id) {
+                                        runs.push(run);
+                                    }
+                                }
+                            }
+                        }
+                        (runs, Vec::new(), actions, manifest)
+                    })
+                    .await;
+                    if let Ok((runs, repairs, actions, manifest)) = res {
+                        let _ = evt_tx
+                            .send(BackendEvent::DiagnosticsHistoryLoaded {
+                                runs,
+                                repairs,
+                                actions,
+                                manifest,
+                            })
+                            .await;
+                    }
+                });
+            }
+            BackendCommand::StartDiagnostics {
+                run_id,
+                profile,
+                source_root,
+                selected_checks,
+            } => {
+                let Some(store) = diagnostics_store.clone() else {
+                    let _ = evt_tx
+                        .send(BackendEvent::DiagnosticsFailed {
+                            run_id: Some(run_id),
+                            error: "Diagnostics store is unavailable".to_string(),
+                        })
+                        .await;
+                    continue;
+                };
+                spawn_diagnostic_run(
+                    run_id,
+                    profile,
+                    source_root,
+                    selected_checks,
+                    None,
+                    paths.clone(),
+                    store,
+                    evt_tx.clone(),
+                    Arc::clone(&active_diagnostics),
+                    Arc::clone(&run_id_map),
+                );
+            }
+            BackendCommand::CancelDiagnostics { run_id } => {
+                if let Ok(guard) = active_diagnostics.lock() {
+                    if let Some(tx) = guard.get(&run_id) {
+                        let _ = tx.send(true);
                     }
                 }
             }
-            BackendCommand::SendChat {
-                request_id,
-                model,
-                messages,
-                max_tokens,
-                temperature,
+            BackendCommand::RerunFailedDiagnostics {
+                run_id,
+                prior_run_id,
+                source_root,
             } => {
-                // Record user chat activity and immediately preempt any background autonomy inference.
-                if let Some(ref gov) = governor {
-                    let _ = gov.store().record_user_activity(Utc::now());
-                }
-                if let Some(tx) = active_autonomy_cancel.lock().await.take() {
-                    let _ = tx.send(true);
-                }
-
-                if let Some(ref sup) = supervisor {
-                    if sup.is_emergency_stopped().unwrap_or(false) {
-                        let _ = evt_tx
-                            .send(BackendEvent::StreamFailed {
-                                request_id,
-                                error: "Supervisor Emergency Stop is active".to_string(),
-                                had_partial_output: false,
-                            })
-                            .await;
-                        continue;
-                    }
-                }
-
-                let (cancel_tx, cancel_rx) = watch::channel(false);
-                *active_stream.lock().await = Some(ActiveStreamHandle {
-                    request_id,
-                    cancel_tx,
-                });
-
-                let backend_clone = Arc::clone(&backend);
-                let evt_clone = evt_tx.clone();
-                let active_clone = Arc::clone(&active_stream);
-                let memory_clone = memory.clone();
-                let user_turn = messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == "user")
-                    .map(|m| m.content.clone());
-
-                tokio::spawn(async move {
-                    let (messages, max_tokens) =
-                        if std::env::var("CLARA_STRICT_CONTEXT").is_ok_and(|value| value == "1") {
-                            match fit_chat_context(&backend_clone, messages, max_tokens, request_id)
-                                .await
-                            {
-                                Ok(fitted) => fitted,
-                                Err(error) => {
-                                    let mut guard = active_clone.lock().await;
-                                    if guard.as_ref().is_some_and(|a| a.request_id == request_id) {
-                                        *guard = None;
-                                    }
-                                    let _ = evt_clone
-                                        .send(BackendEvent::StreamFailed {
-                                            request_id,
-                                            error,
-                                            had_partial_output: false,
-                                        })
-                                        .await;
-                                    return;
-                                }
-                            }
-                        } else {
-                            (messages, max_tokens)
-                        };
-                    let req = GenerateRequest {
-                        model,
-                        messages,
-                        max_tokens,
-                        temperature,
-                        stop_token_ids: Vec::new(),
-                        priority: InferencePriority::UserInterrupt,
-                        timeout: Duration::from_secs(180),
-                    };
-
-                    // Keep text in one owned accumulator; notifications coalesce when the UI is slow.
-                    let deltas = Arc::new(StdMutex::new(DeltaAccumulator::default()));
-                    let delta_notify = Arc::new(Notify::new());
-                    let batch_deltas = Arc::clone(&deltas);
-                    let batch_notify = Arc::clone(&delta_notify);
-                    let evt_batch = evt_clone.clone();
-                    let batcher = tokio::spawn(async move {
-                        let mut interval = tokio::time::interval(Duration::from_millis(20));
-                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        loop {
-                            tokio::select! {
-                                () = batch_notify.notified() => {}
-                                _ = interval.tick() => {}
-                            }
-                            let (text, chunks, first_ttft, had_output, done) = {
-                                let mut pending = batch_deltas
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                pending.pending_chunks = 0;
-                                (
-                                    std::mem::take(&mut pending.text),
-                                    pending.chunks,
-                                    pending.first_ttft_ms,
-                                    pending.had_output,
-                                    pending.done,
-                                )
-                            };
-                            if !text.is_empty() {
-                                let _ = evt_batch
-                                    .send(BackendEvent::StreamDelta {
-                                        request_id,
-                                        text_delta: text,
-                                        tokens_so_far: chunks,
-                                        ttft_ms: first_ttft,
-                                    })
-                                    .await;
-                            }
-                            if done {
-                                break (had_output, chunks, first_ttft);
-                            }
-                        }
-                    });
-
-                    let started = Instant::now();
-                    let stream_res = backend_clone
-                        .generate_stream(&req, cancel_rx, |delta| {
-                            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-                            let should_notify = {
-                                let mut pending = deltas
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                pending.chunks += 1;
-                                pending.pending_chunks += 1;
-                                if !delta.text.is_empty() {
-                                    pending.had_output = true;
-                                    if pending.first_ttft_ms.is_none() {
-                                        pending.first_ttft_ms = Some(elapsed);
-                                    }
-                                    pending.text.push_str(&delta.text);
-                                }
-                                pending.pending_chunks >= 16
-                            };
-                            if should_notify {
-                                delta_notify.notify_one();
-                            }
+                let Some(store) = diagnostics_store.clone() else {
+                    let _ = evt_tx
+                        .send(BackendEvent::DiagnosticsFailed {
+                            run_id: Some(run_id),
+                            error: "Diagnostics store is unavailable".to_string(),
                         })
                         .await;
-                    deltas
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .done = true;
-                    delta_notify.notify_one();
-                    let (had_output, last_tokens, first_ttft) =
-                        batcher.await.unwrap_or((false, 0, None));
-
-                    {
-                        let mut guard = active_clone.lock().await;
-                        if guard.as_ref().is_some_and(|a| a.request_id == request_id) {
-                            *guard = None;
+                    continue;
+                };
+                let store_prior_id = run_id_map
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&prior_run_id).cloned())
+                    .unwrap_or(prior_run_id);
+                let paths = paths.clone();
+                let evt_tx = evt_tx.clone();
+                let active_diagnostics = Arc::clone(&active_diagnostics);
+                let run_id_map = Arc::clone(&run_id_map);
+                tokio::spawn(async move {
+                    let store_for_lookup = Arc::clone(&store);
+                    let prior_lookup_id = store_prior_id.clone();
+                    let prior_res = tokio::task::spawn_blocking(move || {
+                        store_for_lookup.get_run(&prior_lookup_id)
+                    })
+                    .await;
+                    let failed_ids = match prior_res {
+                        Ok(Ok(Some(prior))) => prior
+                            .results
+                            .into_iter()
+                            .filter(|r| {
+                                !matches!(
+                                    r.outcome,
+                                    CheckOutcome::Pass | CheckOutcome::NotApplicable
+                                )
+                            })
+                            .map(|r| r.check_id)
+                            .collect::<Vec<_>>(),
+                        Ok(Ok(None)) => {
+                            let _ = evt_tx
+                                .send(BackendEvent::DiagnosticsFailed {
+                                    run_id: Some(run_id),
+                                    error: format!("Prior run '{store_prior_id}' not found"),
+                                })
+                                .await;
+                            return;
                         }
+                        Ok(Err(err)) => {
+                            let _ = evt_tx
+                                .send(BackendEvent::DiagnosticsFailed {
+                                    run_id: Some(run_id),
+                                    error: format!("Failed to load prior run: {err}"),
+                                })
+                                .await;
+                            return;
+                        }
+                        Err(err) => {
+                            let _ = evt_tx
+                                .send(BackendEvent::DiagnosticsFailed {
+                                    run_id: Some(run_id),
+                                    error: format!("Task join error: {err}"),
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+                    if failed_ids.is_empty() {
+                        let _ = evt_tx
+                            .send(BackendEvent::DiagnosticsFailed {
+                                run_id: Some(run_id),
+                                error: "No failed or incomplete checks to rerun.".to_string(),
+                            })
+                            .await;
+                        return;
                     }
-
-                    match stream_res {
-                        Ok(resp) => {
-                            if let Some(ref mem) = memory_clone {
-                                let mem = Arc::clone(mem);
-                                let user_turn = user_turn.clone();
-                                let assistant_text = resp.content.clone();
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    persist_chat_turn(&mem, user_turn.as_deref(), &assistant_text);
-                                })
-                                .await;
-                            }
-                            let ttft = if resp.ttft_ms > 0.0 {
-                                Some(resp.ttft_ms)
-                            } else {
-                                first_ttft
-                            };
-                            let _ = evt_clone
-                                .send(BackendEvent::StreamCompleted {
-                                    request_id,
-                                    tokens_generated: resp.usage.completion_tokens,
-                                    ttft_ms: ttft,
-                                    total_ms: resp.total_ms,
-                                })
-                                .await;
+                    spawn_diagnostic_run(
+                        run_id,
+                        RunProfile::RerunFailures,
+                        source_root,
+                        failed_ids,
+                        Some(store_prior_id),
+                        paths,
+                        store,
+                        evt_tx,
+                        active_diagnostics,
+                        run_id_map,
+                    );
+                });
+            }
+            BackendCommand::PreviewRepair {
+                action,
+                finding_id,
+                source_root,
+                target_arg,
+            } => {
+                let Some(store) = diagnostics_store.clone() else {
+                    let _ = evt_tx
+                        .send(BackendEvent::DiagnosticsFailed {
+                            run_id: None,
+                            error: "Diagnostics store is unavailable".to_string(),
+                        })
+                        .await;
+                    continue;
+                };
+                let paths = paths.clone();
+                let evt_tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        RepairEngine::preview(
+                            action,
+                            finding_id,
+                            &paths,
+                            source_root.as_deref(),
+                            target_arg.as_deref().map(Path::new),
+                            &store,
+                        )
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(plan)) => {
+                            let _ = evt_tx.send(BackendEvent::RepairPreviewed { plan }).await;
                         }
-                        Err(InferenceError::Cancelled) => {
-                            let _ = evt_clone
-                                .send(BackendEvent::StreamCancelled {
-                                    request_id,
-                                    partial_tokens: last_tokens,
+                        Ok(Err(err)) => {
+                            let _ = evt_tx
+                                .send(BackendEvent::DiagnosticsFailed {
+                                    run_id: None,
+                                    error: format!("Repair preview failed: {err}"),
                                 })
                                 .await;
                         }
                         Err(err) => {
-                            let _ = evt_clone
-                                .send(BackendEvent::StreamFailed {
-                                    request_id,
-                                    error: err.to_string(),
-                                    had_partial_output: had_output,
+                            let _ = evt_tx
+                                .send(BackendEvent::DiagnosticsFailed {
+                                    run_id: None,
+                                    error: format!("Repair preview task failed: {err}"),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            BackendCommand::ApplyRepair {
+                plan_id,
+                source_root,
+            } => {
+                let Some(store) = diagnostics_store.clone() else {
+                    let _ = evt_tx
+                        .send(BackendEvent::DiagnosticsFailed {
+                            run_id: None,
+                            error: "Diagnostics store is unavailable".to_string(),
+                        })
+                        .await;
+                    continue;
+                };
+                let paths = paths.clone();
+                let evt_tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        RepairEngine::apply(&plan_id, &paths, source_root.as_deref(), &store)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(outcome)) => {
+                            let _ = evt_tx.send(BackendEvent::RepairApplied { outcome }).await;
+                        }
+                        Ok(Err(err)) => {
+                            let _ = evt_tx
+                                .send(BackendEvent::DiagnosticsFailed {
+                                    run_id: None,
+                                    error: format!("Repair apply failed: {err}"),
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = evt_tx
+                                .send(BackendEvent::DiagnosticsFailed {
+                                    run_id: None,
+                                    error: format!("Repair apply task failed: {err}"),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            BackendCommand::ExportDiagnosticReport { run_id, format } => {
+                let Some(store) = diagnostics_store.clone() else {
+                    let _ = evt_tx
+                        .send(BackendEvent::DiagnosticsFailed {
+                            run_id: Some(run_id),
+                            error: "Diagnostics store is unavailable".to_string(),
+                        })
+                        .await;
+                    continue;
+                };
+                let store_run_id = run_id_map
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&run_id).cloned())
+                    .unwrap_or_else(|| run_id.clone());
+                let ext = match format {
+                    ExportFormat::Markdown => "md",
+                    ExportFormat::Json => "json",
+                    ExportFormat::JunitXml => "xml",
+                };
+                let out_path = paths
+                    .state_dir
+                    .join("diagnostics")
+                    .join("exports")
+                    .join(format!("report-{store_run_id}.{ext}"));
+                let evt_tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let export_path = out_path.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        store.export_report(&store_run_id, format, Some(&export_path))
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(_)) => {
+                            let _ = evt_tx
+                                .send(BackendEvent::DiagnosticReportExported {
+                                    run_id,
+                                    path: out_path,
+                                    format,
+                                })
+                                .await;
+                        }
+                        Ok(Err(err)) => {
+                            let _ = evt_tx
+                                .send(BackendEvent::DiagnosticsFailed {
+                                    run_id: Some(run_id),
+                                    error: format!("Export failed: {err}"),
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = evt_tx
+                                .send(BackendEvent::DiagnosticsFailed {
+                                    run_id: Some(run_id),
+                                    error: format!("Export task failed: {err}"),
                                 })
                                 .await;
                         }
@@ -1747,57 +1814,174 @@ async fn run_backend_loop_with_backend(
         }
     }
 
-    if let Some(probe) = health_probe.take() {
-        probe.abort();
+    if let Ok(mut guard) = active_diagnostics.lock() {
+        for (_, tx) in guard.drain() {
+            let _ = tx.send(true);
+        }
     }
+    let _ = fwd_shutdown_tx.send(true);
+    event_forwarder.abort();
     if let Some(probe) = resource_probe.take() {
         probe.abort();
-    }
-    if let Some(active) = active_stream.lock().await.take() {
-        let _ = active.cancel_tx.send(true);
-    }
-    if let Some(tx) = active_autonomy_cancel.lock().await.take() {
-        let _ = tx.send(true);
     }
     if let Some(task) = library_scan_task.take() {
         task.abort();
     }
-    if let Some(task) = autonomy_task.take() {
-        task.abort();
-    }
+    runtime.shutdown_if_in_process().await;
 }
 
-fn spawn_health_probe(
-    backend: Arc<LlamaCppBackend>,
-    supervisor: Option<Arc<SupervisorStore>>,
-    core_config: ClaraConfig,
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn spawn_diagnostic_run(
+    ui_run_id: String,
+    profile: RunProfile,
+    source_root: Option<PathBuf>,
+    selected_checks: Vec<String>,
+    parent_run_id: Option<String>,
+    paths: ClaraPaths,
+    store: Arc<DiagnosticsStore>,
     evt_tx: mpsc::Sender<BackendEvent>,
-) -> tokio::task::JoinHandle<()> {
+    active_diagnostics: Arc<StdMutex<HashMap<String, watch::Sender<bool>>>>,
+    run_id_map: Arc<StdMutex<HashMap<String, String>>>,
+) {
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    if let Ok(mut guard) = active_diagnostics.lock() {
+        guard.insert(ui_run_id.clone(), cancel_tx);
+    }
+
+    let planned_checks: Vec<String> =
+        select_checks(profile, source_root.as_deref(), &selected_checks)
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+
     tokio::spawn(async move {
-        if tokio::time::timeout(
-            Duration::from_secs(2),
-            emit_health_snapshot(&backend, supervisor.as_deref(), &core_config, &evt_tx),
-        )
-        .await
-        .is_err()
-        {
-            let _ = evt_tx.try_send(BackendEvent::HealthUpdated {
-                connected: false,
-                model_id: core_config.inference.default_model,
-                speculative_enabled: false,
-                spec_depth: core_config.inference.spec_depth,
-                radix_hit_rate: None,
-                kv_free_pages: None,
-                kv_utilization_ratio: None,
-                emergency_stopped: supervisor
-                    .as_deref()
-                    .and_then(|s| s.is_emergency_stopped().ok())
-                    .unwrap_or(false),
-                lifecycle_state: LifecycleState::Idle,
-                error: Some("llama.cpp health probe timed out after 2 seconds".to_string()),
-            });
+        let mut cfg = RunnerConfig::new(paths);
+        cfg.source_root = source_root;
+        cfg.parent_run_id = parent_run_id;
+        let runner = DiagnosticsRunner::new(cfg);
+
+        let (prog_tx, mut prog_rx) = mpsc::channel::<DiagnosticProgressEvent>(128);
+        let fwd_ui_id = ui_run_id.clone();
+        let fwd_evt_tx = evt_tx.clone();
+        let fwd_id_map = Arc::clone(&run_id_map);
+        let fwd_planned = planned_checks.clone();
+        let forwarder = tokio::spawn(async move {
+            let mut last_completed: usize = 0;
+            let mut last_total: usize = fwd_planned.len();
+            let mut last_check: Option<String> = None;
+
+            while let Some(ev) = prog_rx.recv().await {
+                match ev {
+                    DiagnosticProgressEvent::RunStarted {
+                        run_id: store_run_id,
+                        profile,
+                        planned_count,
+                    } => {
+                        if let Ok(mut map) = fwd_id_map.lock() {
+                            map.insert(fwd_ui_id.clone(), store_run_id);
+                        }
+                        last_total = planned_count;
+                        let _ = fwd_evt_tx
+                            .send(BackendEvent::DiagnosticsStarted {
+                                run_id: fwd_ui_id.clone(),
+                                profile,
+                                planned_total: planned_count,
+                                planned_checks: fwd_planned.clone(),
+                            })
+                            .await;
+                    }
+                    DiagnosticProgressEvent::CheckStarted {
+                        check_id,
+                        index,
+                        total,
+                        ..
+                    } => {
+                        last_completed = index;
+                        last_total = total;
+                        last_check = Some(check_id.clone());
+                        let _ = fwd_evt_tx.try_send(BackendEvent::DiagnosticsProgress {
+                            run_id: fwd_ui_id.clone(),
+                            completed: index,
+                            total,
+                            current_check: Some(check_id),
+                            result: None,
+                            log_line: None,
+                        });
+                    }
+                    DiagnosticProgressEvent::CheckCompleted {
+                        result,
+                        index,
+                        total,
+                        ..
+                    } => {
+                        last_completed = index.saturating_add(1);
+                        last_total = total;
+                        last_check = Some(result.check_id.clone());
+                        let _ = fwd_evt_tx
+                            .send(BackendEvent::DiagnosticsProgress {
+                                run_id: fwd_ui_id.clone(),
+                                completed: last_completed,
+                                total,
+                                current_check: last_check.clone(),
+                                result: Some(result),
+                                log_line: None,
+                            })
+                            .await;
+                    }
+                    DiagnosticProgressEvent::LogLine { check_id, line, .. } => {
+                        let formatted = match check_id {
+                            Some(id) => format!("[{id}] {line}"),
+                            None => line,
+                        };
+                        let _ = fwd_evt_tx.try_send(BackendEvent::DiagnosticsProgress {
+                            run_id: fwd_ui_id.clone(),
+                            completed: last_completed,
+                            total: last_total,
+                            current_check: last_check.clone(),
+                            result: None,
+                            log_line: Some(formatted),
+                        });
+                    }
+                    DiagnosticProgressEvent::RunFinished { .. } => {}
+                }
+            }
+        });
+
+        let outcome = runner
+            .run(
+                profile,
+                &selected_checks,
+                &store,
+                Some(cancel_rx),
+                Some(prog_tx),
+            )
+            .await;
+
+        let _ = forwarder.await;
+        if let Ok(mut guard) = active_diagnostics.lock() {
+            guard.remove(&ui_run_id);
         }
-    })
+
+        match outcome {
+            Ok(mut record) => {
+                if let Ok(mut map) = run_id_map.lock() {
+                    map.insert(ui_run_id.clone(), record.run_id.clone());
+                }
+                record.run_id = ui_run_id;
+                let _ = evt_tx
+                    .send(BackendEvent::DiagnosticsFinished { run: record })
+                    .await;
+            }
+            Err(err) => {
+                let _ = evt_tx
+                    .send(BackendEvent::DiagnosticsFailed {
+                        run_id: Some(ui_run_id),
+                        error: err.to_string(),
+                    })
+                    .await;
+            }
+        }
+    });
 }
 
 fn spawn_resource_probe(evt_tx: mpsc::Sender<BackendEvent>) -> tokio::task::JoinHandle<()> {
@@ -1808,65 +1992,6 @@ fn spawn_resource_probe(evt_tx: mpsc::Sender<BackendEvent>) -> tokio::task::Join
             let _ = evt_tx.send(BackendEvent::ResourcesUpdated(resources)).await;
         }
     })
-}
-
-async fn emit_health_snapshot(
-    backend: &LlamaCppBackend,
-    supervisor: Option<&SupervisorStore>,
-    core_config: &ClaraConfig,
-    evt_tx: &mpsc::Sender<BackendEvent>,
-) {
-    let emergency_stopped = supervisor
-        .and_then(|s| s.is_emergency_stopped().ok())
-        .unwrap_or(false);
-    let lifecycle_state = supervisor
-        .and_then(|s| s.get_lifecycle_state().ok().flatten())
-        .unwrap_or(LifecycleState::Idle);
-
-    match backend.health().await {
-        Ok(health) => {
-            let telem = backend.telemetry().await.ok();
-            let spec_active = health.draft_model.is_some()
-                && !health
-                    .speculation_status
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_ascii_lowercase()
-                    .contains("disabled");
-            let _ = evt_tx
-                .send(BackendEvent::HealthUpdated {
-                    connected: true,
-                    model_id: health
-                        .target_model
-                        .or_else(|| core_config.inference.default_model.clone()),
-                    speculative_enabled: spec_active,
-                    spec_depth: core_config.inference.spec_depth,
-                    radix_hit_rate: telem.as_ref().map(|t| t.radix_hit_rate),
-                    kv_free_pages: telem.as_ref().map(|t| t.kv_free_pages),
-                    kv_utilization_ratio: telem.as_ref().map(|t| t.kv_utilization_ratio),
-                    emergency_stopped,
-                    lifecycle_state,
-                    error: None,
-                })
-                .await;
-        }
-        Err(err) => {
-            let _ = evt_tx
-                .send(BackendEvent::HealthUpdated {
-                    connected: false,
-                    model_id: core_config.inference.default_model.clone(),
-                    speculative_enabled: core_config.inference.spec_enabled,
-                    spec_depth: core_config.inference.spec_depth,
-                    radix_hit_rate: None,
-                    kv_free_pages: None,
-                    kv_utilization_ratio: None,
-                    emergency_stopped,
-                    lifecycle_state,
-                    error: Some(err.to_string()),
-                })
-                .await;
-        }
-    }
 }
 
 async fn sample_host_resources() -> HostResources {
@@ -1954,6 +2079,7 @@ async fn query_nvidia_vram_mib_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clara_conversation::{SessionStore, TurnStatus};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -2123,15 +2249,16 @@ mod tests {
 
         cmd_tx
             .send(BackendCommand::SendChat {
+                session_id: None,
                 request_id: 1,
-                model: "test".to_string(),
-                messages: vec![ChatMessage::user("hello")],
+                content: "hello".to_string(),
                 max_tokens: 8,
                 temperature: 0.0,
+                fresh_context: false,
             })
             .await
             .unwrap();
-        let completed = tokio::time::timeout(Duration::from_millis(350), async {
+        let completed = tokio::time::timeout(Duration::from_millis(500), async {
             loop {
                 if matches!(
                     evt_rx.recv().await,
@@ -2147,7 +2274,7 @@ mod tests {
             "chat was blocked by a stalled health probe"
         );
         let _ = cmd_tx.send(BackendCommand::Shutdown).await;
-        worker.abort();
+        let _ = worker.await;
         server.abort();
     }
 
@@ -2194,11 +2321,12 @@ mod tests {
         let worker = tokio::spawn(run_backend_loop(paths, config, cmd_rx, evt_tx, shutdown_rx));
         cmd_tx
             .send(BackendCommand::SendChat {
+                session_id: None,
                 request_id: 7,
-                model: "test".to_string(),
-                messages: vec![ChatMessage::user("hello")],
+                content: "hello".to_string(),
                 max_tokens: 600,
                 temperature: 0.0,
+                fresh_context: false,
             })
             .await
             .unwrap();
@@ -2224,12 +2352,12 @@ mod tests {
         .unwrap();
         assert_eq!(text, "x".repeat(500));
         let _ = cmd_tx.send(BackendCommand::Shutdown).await;
-        worker.abort();
+        let _ = worker.await;
         server.abort();
     }
 
     #[tokio::test]
-    async fn completed_chat_persists_user_and_assistant_turns_to_memory() {
+    async fn completed_chat_persists_user_and_assistant_turns_to_session_store() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2286,11 +2414,12 @@ mod tests {
 
         cmd_tx
             .send(BackendCommand::SendChat {
+                session_id: None,
                 request_id: 9,
-                model: "test".to_string(),
-                messages: vec![ChatMessage::user("Remember my favorite color is cobalt.")],
+                content: "Remember my favorite color is cobalt.".to_string(),
                 max_tokens: 32,
                 temperature: 0.0,
+                fresh_context: false,
             })
             .await
             .unwrap();
@@ -2312,23 +2441,14 @@ mod tests {
         let _ = worker.await;
         server.abort();
 
-        let mem = MemoryEngine::open(
-            &paths.data_dir.join("memory.sqlite3"),
-            Arc::new(LexicalHashEmbedder::default()),
-        )
-        .unwrap();
-        let hits = mem
-            .search_semantic(
-                "Remember",
-                10,
-                clara_memory::AccessClass::PrivateUser,
-                false,
-                None,
-            )
-            .unwrap();
-        assert_eq!(hits.len(), 2);
-        let contents: Vec<&str> = hits.iter().map(|h| h.record.content.as_str()).collect();
-        assert!(contents.contains(&"User: Remember my favorite color is cobalt."));
-        assert!(contents.contains(&"Clara: Remembered reply."));
+        let sessions = SessionStore::open(&paths.data_dir.join("sessions.sqlite3")).unwrap();
+        let (_session, turns) = sessions.restore_latest_session().unwrap().unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].role, "user");
+        assert_eq!(turns[0].content, "Remember my favorite color is cobalt.");
+        assert_eq!(turns[0].status, TurnStatus::Completed);
+        assert_eq!(turns[1].role, "assistant");
+        assert_eq!(turns[1].content, "Remembered reply.");
+        assert_eq!(turns[1].status, TurnStatus::Completed);
     }
 }

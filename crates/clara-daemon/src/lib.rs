@@ -7,17 +7,14 @@ use chrono::Utc;
 use clara_cognition::{CognitiveBudget, CognitiveLoop, CycleOutcome, DreadnoughtReasoner};
 use clara_core::temporal::Actor;
 use clara_core::{ClaraConfig, ClaraPaths, PersonaIdentity, Result};
-use clara_governor::{AutonomyControlState, AutonomyGovernor, GovernorStore};
-use clara_inference::{InferenceScheduler, LlamaCppBackend};
-use clara_memory::{default_library_dir, LexicalHashEmbedder, LibraryAutoChecker, MemoryEngine};
+use clara_governor::AutonomyControlState;
+use clara_memory::{LibraryAutoChecker, MemoryEngine};
 use clara_observatory::{BehaviorOrigin, NewObservation, ObservationCategory, ObservatoryStore};
-use clara_supervisor::{ResourceQuota, Supervisor, SupervisorStore};
-use clara_uto::TemporalStore;
+use clara_runtime::{ClaraRuntime, RuntimeError, RuntimeServer};
+use clara_supervisor::Supervisor;
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
-const DEFAULT_LLAMA_SERVER_URL: &str = "http://127.0.0.1:8080";
-const LLAMA_PROBE_TIMEOUT_MS: u64 = 500;
 const COGNITIVE_MAX_TOKENS: usize = 512;
 const COGNITIVE_TIMEOUT_SECS: u64 = 30;
 
@@ -42,45 +39,8 @@ pub fn bootstrap() -> Result<(ClaraPaths, ClaraConfig, PersonaIdentity)> {
     Ok((paths, config, identity))
 }
 
-type DaemonStores = (
-    Arc<MemoryEngine>,
-    Arc<TemporalStore>,
-    Arc<ObservatoryStore>,
-    Arc<AutonomyGovernor>,
-    Arc<LibraryAutoChecker>,
-);
-
-fn open_daemon_stores(
-    paths: &ClaraPaths,
-) -> std::result::Result<DaemonStores, Box<dyn std::error::Error + Send + Sync>> {
-    let memory = Arc::new(MemoryEngine::open(
-        &paths.data_dir.join("memory.sqlite3"),
-        Arc::new(LexicalHashEmbedder::default()),
-    )?);
-    let superseded_denials = memory.supersede_obsolete_permission_denials(Utc::now())?;
-    if superseded_denials > 0 {
-        info!(
-            superseded_denials,
-            "superseded obsolete permission-denial memories on startup"
-        );
-    }
-    let temporal = Arc::new(TemporalStore::open(&paths.data_dir.join("uto.sqlite3"))?);
-    let observatory = Arc::new(ObservatoryStore::open(
-        &paths.data_dir.join("observatory.sqlite3"),
-    )?);
-    let governor_store = Arc::new(GovernorStore::open(
-        &paths.data_dir.join("governor.sqlite3"),
-    )?);
-    let governor = Arc::new(AutonomyGovernor::new(governor_store));
-    let library_checker = Arc::new(LibraryAutoChecker::open(
-        &paths.data_dir.join("library_checker.sqlite3"),
-        default_library_dir(),
-    )?);
-    Ok((memory, temporal, observatory, governor, library_checker))
-}
-
-/// Run the Stage 1 Persistent Cognitive Supervisor loop until `shutdown_rx` receives `true`
-/// or `once` is set.
+/// Run the Stage 1 Persistent Cognitive Supervisor loop until `shutdown_rx` receives `true`,
+/// `RuntimeOp::Shutdown` is received over IPC, or `once` is set.
 #[allow(clippy::too_many_lines)]
 pub async fn run_loop(
     paths: &ClaraPaths,
@@ -89,30 +49,39 @@ pub async fn run_loop(
     mut shutdown_rx: watch::Receiver<bool>,
     once: bool,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let db_path = paths.data_dir.join("supervisor.sqlite3");
-    let store = Arc::new(SupervisorStore::open(&db_path)?);
-    let quota = ResourceQuota {
-        max_queued_inference: config.inference.max_queued_requests,
-        ..ResourceQuota::default()
+    let runtime = match ClaraRuntime::start(paths.clone(), config.clone()).await {
+        Ok(rt) => rt,
+        Err(RuntimeError::AlreadyOwned(msg)) => {
+            warn!(
+                reason = %msg,
+                state_dir = %paths.state_dir.display(),
+                "clara-os daemon already owns this namespace; exiting without starting a second instance"
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(Box::new(err)),
     };
-    let (supervisor, recovery) = Supervisor::start(store, quota)?;
-    let supervisor = Arc::new(supervisor);
 
-    let (memory, _temporal, observatory, governor, library_checker) =
-        match open_daemon_stores(paths) {
-            Ok(stores) => stores,
-            Err(err) => {
-                let _ = supervisor.shutdown().await;
-                return Err(err);
-            }
-        };
-    run_library_check(&library_checker, &memory, &observatory).await;
+    let server = match RuntimeServer::bind(&paths.state_dir, Arc::clone(&runtime)) {
+        Ok(srv) => srv,
+        Err(err) => {
+            let _ = runtime.shutdown().await;
+            return Err(Box::new(err));
+        }
+    };
+    let sock_path = server.sock_path().to_path_buf();
+    let server_handle = server.spawn();
 
-    let (base_url, health_url) = resolve_llama_urls(config);
-    let llama_reachable = probe_llama_server(&health_url).await;
+    run_library_check(
+        runtime.library_checker(),
+        runtime.memory(),
+        runtime.observatory(),
+    )
+    .await;
 
-    let initial_state = supervisor.state().await;
-    let mode_label = if llama_reachable {
+    let inference_ready = runtime.scheduler().is_some();
+    let initial_state = runtime.supervisor().state().await;
+    let mode_label = if inference_ready {
         "cognitive (llama-server connected)"
     } else {
         "supervisor-only (no LLM reachable)"
@@ -121,16 +90,14 @@ pub async fn run_loop(
         persona = %identity.name,
         engine = %config.inference.engine,
         idle_tick_ms = config.limits.idle_tick_ms,
-        requeued = recovery.requeued_in_flight,
-        checkpoints = recovery.checkpoints_restored,
         state = %initial_state,
-        llama_url = %base_url,
+        sock = %sock_path.display(),
         mode = mode_label,
         "clara-os daemon initialized"
     );
 
     record_observation(
-        &observatory,
+        runtime.observatory(),
         BehaviorOrigin::Scripted,
         ObservationCategory::IdlePeriod,
         Actor::System,
@@ -143,9 +110,11 @@ pub async fn run_loop(
     .await;
 
     if once {
-        supervisor.shutdown().await?;
+        server_handle.abort();
+        runtime.shutdown().await?;
+        remove_socket_file(&sock_path);
         record_observation(
-            &observatory,
+            runtime.observatory(),
             BehaviorOrigin::Scripted,
             ObservationCategory::IdlePeriod,
             Actor::System,
@@ -153,25 +122,11 @@ pub async fn run_loop(
             0,
         )
         .await;
-        info!("--once flag set; supervisor shut down cleanly");
+        info!("--once flag set; runtime shut down cleanly");
         return Ok(());
     }
 
-    let (cognitive_loop, worker_handle) = if llama_reachable {
-        let backend = Arc::new(LlamaCppBackend::connect_existing(
-            base_url,
-            config.inference.max_context_tokens,
-        ));
-        let scheduler = Arc::new(InferenceScheduler::new(
-            backend,
-            config.inference.max_queued_requests,
-        ));
-        let worker_scheduler = Arc::clone(&scheduler);
-        let worker_shutdown = shutdown_rx.clone();
-        let handle = tokio::spawn(async move {
-            worker_scheduler.run_worker(worker_shutdown).await;
-        });
-
+    let cognitive_loop = runtime.scheduler().map(|scheduler| {
         let model_name = config
             .inference
             .default_model
@@ -179,7 +134,7 @@ pub async fn run_loop(
             .unwrap_or_else(|| "default".to_string());
         let reasoner = Arc::new(
             DreadnoughtReasoner::with_persona(
-                scheduler,
+                Arc::clone(scheduler),
                 model_name,
                 COGNITIVE_MAX_TOKENS,
                 Duration::from_secs(COGNITIVE_TIMEOUT_SECS),
@@ -188,86 +143,100 @@ pub async fn run_loop(
             )
             .with_autonomy(config.autonomy.clone()),
         );
-        let loop_ctl = CognitiveLoop::new(
-            Arc::clone(&supervisor),
-            Arc::clone(&memory),
+        CognitiveLoop::new(
+            Arc::clone(runtime.supervisor()),
+            Arc::clone(runtime.memory()),
             reasoner,
             CognitiveBudget::default(),
             Utc::now(),
-        );
-        (Some(loop_ctl), Some(handle))
-    } else {
-        (None, None)
-    };
+        )
+    });
 
+    let mut runtime_shutdown_rx = runtime.shutdown_rx();
     let tick = Duration::from_millis(config.limits.idle_tick_ms);
     let mut interval = tokio::time::interval(tick);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut library_tick_counter: u64 = 0;
 
     let shutdown_reason = loop {
+        if *shutdown_rx.borrow() {
+            break "shutdown signal received";
+        }
+        if *runtime_shutdown_rx.borrow() {
+            break "runtime IPC shutdown";
+        }
         tokio::select! {
             _ = interval.tick() => {
                 library_tick_counter = library_tick_counter.wrapping_add(1);
                 if library_tick_counter % 10 == 0 {
-                    run_library_check(&library_checker, &memory, &observatory).await;
+                    run_library_check(
+                        runtime.library_checker(),
+                        runtime.memory(),
+                        runtime.observatory(),
+                    )
+                    .await;
                 }
-                if let Some(ref cog) = cognitive_loop {
-                    let gov = Arc::clone(&governor);
-                    let control_state_res =
-                        tokio::task::spawn_blocking(move || gov.control_state()).await;
-                    match control_state_res {
-                        Ok(Ok(AutonomyControlState::Enabled)) => {
-                            run_cognitive_tick(cog, &observatory).await;
+
+                let gov = Arc::clone(runtime.governor());
+                let control_state_res =
+                    tokio::task::spawn_blocking(move || gov.control_state()).await;
+                match control_state_res {
+                    Ok(Ok(AutonomyControlState::Enabled)) => {
+                        if let Some(ref cog) = cognitive_loop {
+                            run_cognitive_tick(cog, runtime.observatory()).await;
+                        } else {
+                            run_supervisor_tick(runtime.supervisor()).await;
                         }
-                        Ok(Ok(state @ (AutonomyControlState::Paused | AutonomyControlState::Stopped))) => {
-                            debug!(
-                                control_state = state.as_str(),
-                                "autonomy governor non-enabled; skipping cognitive tick"
-                            );
-                        }
-                        Ok(Err(err)) => {
-                            error!(error = %err, "failed to read autonomy governor control state");
-                        }
-                        Err(err) => {
-                            error!(error = %err, "autonomy governor control state task failed");
-                        }
+                        evaluate_projects_tick(&runtime).await;
                     }
-                } else {
-                    run_supervisor_tick(&supervisor).await;
+                    Ok(Ok(state @ (AutonomyControlState::Paused | AutonomyControlState::Stopped))) => {
+                        debug!(
+                            control_state = state.as_str(),
+                            "autonomy governor non-enabled; skipping cognitive and project ticks"
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        error!(error = %err, "failed to read autonomy governor control state");
+                    }
+                    Err(err) => {
+                        error!(error = %err, "autonomy governor control state task failed");
+                    }
                 }
             }
             changed = shutdown_rx.changed() => {
                 match changed {
                     Ok(()) if *shutdown_rx.borrow() => {
-                        info!("shutdown signal received; shutting down supervisor");
+                        info!("shutdown signal received; shutting down runtime");
                         break "shutdown signal received";
                     }
                     Ok(()) => {}
                     Err(_) => {
-                        warn!("shutdown channel closed; shutting down supervisor");
+                        warn!("shutdown channel closed; shutting down runtime");
                         break "shutdown channel closed";
+                    }
+                }
+            }
+            changed = runtime_shutdown_rx.changed() => {
+                match changed {
+                    Ok(()) if *runtime_shutdown_rx.borrow() => {
+                        info!("runtime IPC shutdown received; shutting down daemon");
+                        break "runtime IPC shutdown";
+                    }
+                    Ok(()) => {}
+                    Err(_) => {
+                        warn!("runtime shutdown channel closed; shutting down daemon");
+                        break "runtime shutdown channel closed";
                     }
                 }
             }
         }
     };
 
-    if let Some(handle) = worker_handle {
-        match tokio::time::timeout(Duration::from_secs(5), handle).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                warn!(error = %err, "inference scheduler worker join error");
-            }
-            Err(_) => {
-                warn!("inference scheduler worker did not exit within 5s; continuing shutdown");
-            }
-        }
-    }
-
-    supervisor.shutdown().await?;
+    server_handle.abort();
+    runtime.shutdown().await?;
+    remove_socket_file(&sock_path);
     record_observation(
-        &observatory,
+        runtime.observatory(),
         BehaviorOrigin::Scripted,
         ObservationCategory::IdlePeriod,
         Actor::System,
@@ -279,44 +248,28 @@ pub async fn run_loop(
     Ok(())
 }
 
-fn resolve_llama_urls(config: &ClaraConfig) -> (String, String) {
-    let raw = ["LLAMA_SERVER_URL", "DREADNOUGHT_URL"]
-        .into_iter()
-        .find_map(|key| {
-            std::env::var(key)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            config
-                .inference
-                .endpoint
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| DEFAULT_LLAMA_SERVER_URL.to_string());
-
-    if let Some(base) = raw.strip_suffix("/health") {
-        let base_url = base.trim_end_matches('/').to_string();
-        (base_url, raw)
-    } else {
-        let base_url = raw.trim_end_matches('/').to_string();
-        let health_url = format!("{base_url}/health");
-        (base_url, health_url)
+fn remove_socket_file(sock_path: &std::path::Path) {
+    if sock_path.exists() {
+        if let Err(err) = std::fs::remove_file(sock_path) {
+            warn!(path = %sock_path.display(), error = %err, "failed to remove runtime.sock");
+        }
     }
 }
 
-async fn probe_llama_server(health_url: &str) -> bool {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_millis(LLAMA_PROBE_TIMEOUT_MS))
-        .build()
-    else {
-        return false;
-    };
-    matches!(client.get(health_url).send().await, Ok(resp) if resp.status().is_success())
+async fn evaluate_projects_tick(runtime: &Arc<ClaraRuntime>) {
+    let rt = Arc::clone(runtime);
+    match tokio::task::spawn_blocking(move || rt.evaluate_projects()).await {
+        Ok(Ok((Some(project_id), summary))) => {
+            info!(project_id = %project_id, summary = %summary, "advanced managed project");
+        }
+        Ok(Ok((None, _))) => {}
+        Ok(Err(err)) => {
+            warn!(error = %err, "project evaluation tick failed");
+        }
+        Err(err) => {
+            warn!(error = %err, "project evaluation task join error");
+        }
+    }
 }
 
 async fn run_cognitive_tick(cognitive_loop: &CognitiveLoop, observatory: &Arc<ObservatoryStore>) {
@@ -452,12 +405,11 @@ fn record_observation_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clara_runtime::RuntimeClient;
     use std::collections::BTreeMap;
     use tempfile::TempDir;
 
-    #[tokio::test]
-    async fn daemon_starts_and_shuts_down_cleanly() {
-        let tmp = TempDir::new().unwrap();
+    fn test_paths(tmp: &TempDir) -> ClaraPaths {
         let mut env = BTreeMap::new();
         env.insert(
             "CLARA_CONFIG_HOME".into(),
@@ -475,46 +427,38 @@ mod tests {
             "CLARA_CACHE_HOME".into(),
             tmp.path().join("cache").display().to_string(),
         );
-
         let paths = ClaraPaths::resolve_with_env(&env).unwrap();
         paths.ensure_dirs().unwrap();
+        paths
+    }
+
+    #[tokio::test]
+    async fn daemon_starts_and_shuts_down_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
         let cfg = ClaraConfig::load_or_default(paths.clone()).unwrap();
         let id = PersonaIdentity::default();
 
         let (tx, rx) = watch::channel(false);
+        let paths_clone = paths.clone();
         let handle = tokio::spawn(async move {
-            run_loop(&paths, &cfg, &id, rx, false)
+            run_loop(&paths_clone, &cfg, &id, rx, false)
                 .await
                 .map_err(|e| e.to_string())
         });
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(paths.state_dir.join("runtime.lock").exists());
+        assert!(paths.state_dir.join("runtime.sock").exists());
+
         tx.send(true).unwrap();
         handle.await.unwrap().unwrap();
+        assert!(!paths.state_dir.join("runtime.sock").exists());
     }
 
     #[tokio::test]
     async fn daemon_once_opens_subsystems_and_records_observations() {
         let tmp = TempDir::new().unwrap();
-        let mut env = BTreeMap::new();
-        env.insert(
-            "CLARA_CONFIG_HOME".into(),
-            tmp.path().join("cfg").display().to_string(),
-        );
-        env.insert(
-            "CLARA_DATA_HOME".into(),
-            tmp.path().join("data").display().to_string(),
-        );
-        env.insert(
-            "CLARA_STATE_HOME".into(),
-            tmp.path().join("state").display().to_string(),
-        );
-        env.insert(
-            "CLARA_CACHE_HOME".into(),
-            tmp.path().join("cache").display().to_string(),
-        );
-
-        let paths = ClaraPaths::resolve_with_env(&env).unwrap();
-        paths.ensure_dirs().unwrap();
+        let paths = test_paths(&tmp);
         let cfg = ClaraConfig::load_or_default(paths.clone()).unwrap();
         let id = PersonaIdentity::default();
 
@@ -526,12 +470,79 @@ mod tests {
         assert!(paths.data_dir.join("uto.sqlite3").exists());
         assert!(paths.data_dir.join("observatory.sqlite3").exists());
         assert!(paths.data_dir.join("governor.sqlite3").exists());
+        assert!(paths.data_dir.join("projects.sqlite3").exists());
+        assert!(!paths.state_dir.join("runtime.sock").exists());
 
         let obs = ObservatoryStore::open(&paths.data_dir.join("observatory.sqlite3")).unwrap();
         let count = obs.verify_chain().unwrap();
-        assert_eq!(count, 2);
+        assert!(count >= 2);
         let records = obs.list_all().unwrap();
-        assert!(records[0].summary.contains("daemon started"));
-        assert!(records[1].summary.contains("daemon shut down cleanly"));
+        assert!(records.iter().any(|r| r.summary.contains("daemon started")));
+        assert!(records
+            .iter()
+            .any(|r| r.summary.contains("daemon shut down cleanly")));
+    }
+
+    #[tokio::test]
+    async fn daemon_exits_cleanly_when_namespace_already_owned() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let cfg = ClaraConfig::load_or_default(paths.clone()).unwrap();
+        let id = PersonaIdentity::default();
+
+        let first_runtime = ClaraRuntime::start_with_backend(paths.clone(), cfg.clone(), None)
+            .expect("first runtime should acquire namespace");
+
+        let (_tx, rx) = watch::channel(false);
+        // Second owner should log and return Ok(()) without starting a duplicate runtime.
+        run_loop(&paths, &cfg, &id, rx, false).await.unwrap();
+
+        first_runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_shuts_down_on_ipc_shutdown_op() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let cfg = ClaraConfig::load_or_default(paths.clone()).unwrap();
+        let id = PersonaIdentity::default();
+
+        let (_tx, rx) = watch::channel(false);
+        let paths_clone = paths.clone();
+        let handle = tokio::spawn(async move {
+            run_loop(&paths_clone, &cfg, &id, rx, false)
+                .await
+                .map_err(|e| e.to_string())
+        });
+
+        // Wait for runtime.sock to be bound.
+        let sock_path = paths.state_dir.join("runtime.sock");
+        for _ in 0..40 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(sock_path.exists());
+
+        let client = RuntimeClient::connect(&sock_path).await.unwrap();
+        let payload = client
+            .call(clara_runtime::RuntimeOp::GetStatus)
+            .await
+            .unwrap();
+        match payload {
+            clara_runtime::RuntimePayload::Status(status) => {
+                assert!(!status.inference_ready);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        let shut = client
+            .call(clara_runtime::RuntimeOp::Shutdown)
+            .await
+            .unwrap();
+        assert!(matches!(shut, clara_runtime::RuntimePayload::ShuttingDown));
+
+        handle.await.unwrap().unwrap();
+        assert!(!sock_path.exists());
     }
 }

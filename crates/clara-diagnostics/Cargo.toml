@@ -1,0 +1,42 @@
+[package]
+name = "clara-diagnostics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clara OS self-diagnostics, verification harness, and bounded repair engine"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "clara-doctor"
+path = "src/bin/clara_doctor.rs"
+
+[dependencies]
+clara-core = { workspace = true }
+clara-governor = { workspace = true }
+clara-supervisor = { workspace = true }
+clara-inference = { workspace = true }
+clara-memory = { workspace = true }
+clara-bureau = { workspace = true }
+clara-uto = { workspace = true }
+clara-curiosity = { workspace = true }
+clara-projects = { workspace = true }
+clara-observatory = { workspace = true }
+clara-conversation = { workspace = true }
+clara-runtime = { workspace = true }
+rusqlite = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

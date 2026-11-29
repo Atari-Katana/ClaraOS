@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
-use clara_bureau::{AgentLifecycle, BureauRole, BureauRuntime, BureauTaskSpec, ToolCapability};
+use clara_bureau::{
+    AgentLifecycle, BureauRole, BureauRuntime, BureauTaskSpec, CompletionPredicate,
+    EvidenceVerifier, ToolCapability,
+};
 use clara_core::temporal::{
     Actor, Dependency, Ownership, Project, RecordId, RecordMeta, RecordStatus, Revision, Task,
 };
@@ -29,6 +32,7 @@ use crate::error::{ProjectError, Result};
 pub enum ProjectStatus {
     Active,
     Suspended,
+    Stopped,
     Completed,
     Abandoned,
 }
@@ -39,6 +43,7 @@ impl ProjectStatus {
         match self {
             Self::Active => "active",
             Self::Suspended => "suspended",
+            Self::Stopped => "stopped",
             Self::Completed => "completed",
             Self::Abandoned => "abandoned",
         }
@@ -49,6 +54,7 @@ impl ProjectStatus {
         match s {
             "active" => Some(Self::Active),
             "suspended" => Some(Self::Suspended),
+            "stopped" => Some(Self::Stopped),
             "completed" => Some(Self::Completed),
             "abandoned" => Some(Self::Abandoned),
             _ => None,
@@ -96,6 +102,7 @@ pub struct ProjectManager {
 type ProjectNodesTuple = (
     String,
     ProjectStatus,
+    u64,
     u64,
     u64,
     Vec<(RecordId, BureauRole, Vec<RecordId>, Option<RecordId>)>,
@@ -152,6 +159,11 @@ impl ProjectManager {
                 completion_criterion TEXT NOT NULL DEFAULT '',
                 evidence_refs_json TEXT NOT NULL DEFAULT '[]',
                 approval_ids_json TEXT NOT NULL DEFAULT '[]',
+                run_generation INTEGER NOT NULL DEFAULT 1,
+                stopped_at TEXT,
+                stop_reason TEXT,
+                cooldown_until TEXT,
+                last_error TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -217,11 +229,50 @@ impl ProjectManager {
                 "approval_ids_json",
                 "ALTER TABLE managed_projects ADD COLUMN approval_ids_json TEXT NOT NULL DEFAULT '[]'",
             ),
+            (
+                "run_generation",
+                "ALTER TABLE managed_projects ADD COLUMN run_generation INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "stopped_at",
+                "ALTER TABLE managed_projects ADD COLUMN stopped_at TEXT",
+            ),
+            (
+                "stop_reason",
+                "ALTER TABLE managed_projects ADD COLUMN stop_reason TEXT",
+            ),
+            (
+                "cooldown_until",
+                "ALTER TABLE managed_projects ADD COLUMN cooldown_until TEXT",
+            ),
+            (
+                "last_error",
+                "ALTER TABLE managed_projects ADD COLUMN last_error TEXT",
+            ),
         ] {
             if !existing_cols.contains(col) {
                 conn.execute(ddl, [])?;
             }
         }
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS project_action_ledger (
+                action_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                run_generation INTEGER NOT NULL,
+                attempt INTEGER NOT NULL,
+                idempotency_key TEXT UNIQUE,
+                action_kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                input_ref TEXT,
+                outcome_summary TEXT,
+                evidence_json TEXT,
+                artifact_path TEXT,
+                started_at TEXT NOT NULL,
+                ended_at TEXT
+            );",
+        )?;
 
         let mut node_cols = HashSet::new();
         {
@@ -455,20 +506,207 @@ impl ProjectManager {
         now: DateTime<Utc>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<ProjectStatus> {
-        let (title, status, budget, spent, nodes) = self.load_project_nodes(project_id)?;
+        let (title, status, budget, spent, expected_gen, nodes) =
+            self.load_project_nodes(project_id)?;
         if status != ProjectStatus::Active {
             return Ok(status);
         }
         if spent >= budget {
-            self.set_project_status(project_id, ProjectStatus::Abandoned, now)?;
+            self.set_project_status_fenced(
+                project_id,
+                expected_gen,
+                ProjectStatus::Abandoned,
+                now,
+            )?;
             return Ok(ProjectStatus::Abandoned);
         }
 
-        // Find first pending task whose predecessors are all Completed
+        let (ready_task, all_completed) = self.find_ready_task(&nodes)?;
+
+        if all_completed {
+            self.set_project_status_fenced(
+                project_id,
+                expected_gen,
+                ProjectStatus::Completed,
+                now,
+            )?;
+            return Ok(ProjectStatus::Completed);
+        }
+
+        let Some((task_id, role, task, existing_bureau_task_id)) = ready_task else {
+            self.set_project_status_fenced(
+                project_id,
+                expected_gen,
+                ProjectStatus::Suspended,
+                now,
+            )?;
+            return Ok(ProjectStatus::Suspended);
+        };
+
+        self.execute_ready_task(
+            project_id,
+            expected_gen,
+            &title,
+            task_id,
+            role,
+            &task,
+            existing_bureau_task_id,
+            now,
+            cancel_rx,
+        )
+        .await?;
+
+        // Re-check if all tasks are now completed without overriding a concurrent stop/gen change.
+        if self.complete_project_if_all_tasks_done(project_id, expected_gen, now)? {
+            return Ok(ProjectStatus::Completed);
+        }
+
+        let (_, updated_status, _, _, _, _) = self.load_project_nodes(project_id)?;
+        Ok(updated_status)
+    }
+
+    fn complete_project_if_all_tasks_done(
+        &self,
+        project_id: RecordId,
+        expected_gen: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let (_, updated_status, _, _, updated_gen, updated_nodes) =
+            self.load_project_nodes(project_id)?;
+        if updated_status != ProjectStatus::Active || updated_gen != expected_gen {
+            return Ok(false);
+        }
+        let now_done = updated_nodes.iter().all(|(tid, _, _, _)| {
+            self.uto
+                .get_task(*tid)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.meta.status == RecordStatus::Completed)
+        });
+        if now_done {
+            self.set_project_status_fenced(
+                project_id,
+                expected_gen,
+                ProjectStatus::Completed,
+                now,
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Execute the next ready task synchronously using `AutonomyGovernor` for versioned
+    /// artifact writes and `EvidenceVerifier::evaluate_completion` for completion predicates.
+    pub fn step_project_governed(
+        &self,
+        project_id: RecordId,
+        governor: &AutonomyGovernor,
+        now: DateTime<Utc>,
+    ) -> Result<ManagedProject> {
+        let (_title, status, budget, spent, expected_gen, nodes) =
+            self.load_project_nodes(project_id)?;
+        if status != ProjectStatus::Active {
+            return self.get_project(project_id);
+        }
+        if spent >= budget {
+            self.set_project_status_fenced(
+                project_id,
+                expected_gen,
+                ProjectStatus::Abandoned,
+                now,
+            )?;
+            return self.get_project(project_id);
+        }
+
+        let (ready_task, all_completed) = self.find_ready_task(&nodes)?;
+        if all_completed {
+            self.set_project_status_fenced(
+                project_id,
+                expected_gen,
+                ProjectStatus::Completed,
+                now,
+            )?;
+            return self.get_project(project_id);
+        }
+
+        let Some((task_id, _role, task, _bureau_task_id)) = ready_task else {
+            self.set_project_status_fenced(
+                project_id,
+                expected_gen,
+                ProjectStatus::Suspended,
+                now,
+            )?;
+            return self.get_project(project_id);
+        };
+
+        let action_id = self.begin_ledger_entry(
+            project_id,
+            task_id,
+            expected_gen,
+            "governed_step",
+            None,
+            now,
+        )?;
+        let filename = safe_artifact_filename(&task.title, task_id);
+        let content = format!(
+            "# {}\n\nRecorded: {}\n\n{}\n",
+            task.title,
+            now.to_rfc3339(),
+            task.description.as_deref().unwrap_or(&task.title)
+        );
+        let artifact_path = match self.write_governed_artifact(
+            governor,
+            project_id,
+            &filename,
+            content.as_bytes(),
+            now,
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = self.finish_ledger_entry(
+                    &action_id,
+                    "failed",
+                    Some(&err.to_string()),
+                    None,
+                    None,
+                    now,
+                );
+                return Err(err);
+            }
+        };
+
+        let (verified_ok, outcomes) =
+            EvidenceVerifier::evaluate_completion(&[CompletionPredicate::ArtifactValid {
+                claim: format!("Task '{}' produced governed artifact", task.title),
+                path: artifact_path.clone(),
+                min_bytes: 1,
+                required_substrings: vec![task.title.clone()],
+            }]);
+        self.apply_verified_artifact_outcome(
+            project_id,
+            expected_gen,
+            task_id,
+            &task,
+            &action_id,
+            &artifact_path,
+            verified_ok,
+            &outcomes,
+            None,
+            now,
+        )?;
+        let _ = self.complete_project_if_all_tasks_done(project_id, expected_gen, now)?;
+        self.get_project(project_id)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn find_ready_task(
+        &self,
+        nodes: &[(RecordId, BureauRole, Vec<RecordId>, Option<RecordId>)],
+    ) -> Result<(Option<(RecordId, BureauRole, Task, Option<RecordId>)>, bool)> {
         let mut ready_task: Option<(RecordId, BureauRole, Task, Option<RecordId>)> = None;
         let mut all_completed = true;
 
-        for (task_id, role, dep_ids, bureau_task_id) in &nodes {
+        for (task_id, role, dep_ids, bureau_task_id) in nodes {
             let task = self
                 .uto
                 .get_task(*task_id)?
@@ -493,49 +731,14 @@ impl ProjectManager {
             }
         }
 
-        if all_completed {
-            self.set_project_status(project_id, ProjectStatus::Completed, now)?;
-            return Ok(ProjectStatus::Completed);
-        }
-
-        let Some((task_id, role, task, existing_bureau_task_id)) = ready_task else {
-            self.set_project_status(project_id, ProjectStatus::Suspended, now)?;
-            return Ok(ProjectStatus::Suspended);
-        };
-
-        self.execute_ready_task(
-            project_id,
-            &title,
-            task_id,
-            role,
-            &task,
-            existing_bureau_task_id,
-            now,
-            cancel_rx,
-        )
-        .await?;
-
-        // Re-check if all tasks are now completed
-        let (_, _, _, _, updated_nodes) = self.load_project_nodes(project_id)?;
-        let now_done = updated_nodes.iter().all(|(tid, _, _, _)| {
-            self.uto
-                .get_task(*tid)
-                .ok()
-                .flatten()
-                .is_some_and(|t| t.meta.status == RecordStatus::Completed)
-        });
-        if now_done {
-            self.set_project_status(project_id, ProjectStatus::Completed, now)?;
-            return Ok(ProjectStatus::Completed);
-        }
-
-        Ok(ProjectStatus::Active)
+        Ok((ready_task, all_completed))
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn execute_ready_task(
         &self,
         project_id: RecordId,
+        expected_gen: u64,
         project_title: &str,
         task_id: RecordId,
         role: BureauRole,
@@ -544,60 +747,227 @@ impl ProjectManager {
         now: DateTime<Utc>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<()> {
+        self.ensure_active_generation(project_id, expected_gen)?;
+
         // Delegate to Bureau only if no active/pending Bureau task is already tracked for this node.
-        let bureau_task_id = if let Some(bid) = existing_bureau_task_id {
-            bid
-        } else {
-            let bid = RecordId::new();
-            self.bureau.delegate(&BureauTaskSpec {
-                id: bid,
-                role,
-                goal: format!("Project '{project_title}': {}", task.title),
-                allowed_tools: vec![ToolCapability::ReadMemory],
-                max_tokens: 256,
-                deadline: now + Duration::minutes(15),
-                parent_task_id: Some(project_id),
-                max_retries: 1,
-            })?;
-            self.set_node_bureau_task_id(task_id, Some(bid))?;
-            bid
-        };
+        let bureau_task_id = self.ensure_bureau_task_delegated(
+            project_id,
+            project_title,
+            task_id,
+            role,
+            task,
+            existing_bureau_task_id,
+            now,
+        )?;
+
+        let action_id = self.begin_ledger_entry(
+            project_id,
+            task_id,
+            expected_gen,
+            "bureau_task_execution",
+            Some(&bureau_task_id.to_string()),
+            now,
+        )?;
 
         for _ in 0..64 {
             let Some(res) = self.bureau.process_next(cancel_rx.clone()).await? else {
-                self.handle_empty_bureau_poll(task_id, bureau_task_id, task.meta.revision)?;
+                if let Err(err) = self.ensure_active_generation(project_id, expected_gen) {
+                    let _ = self.finish_ledger_entry(
+                        &action_id,
+                        "failed",
+                        Some("stale run_generation after empty Bureau poll"),
+                        None,
+                        None,
+                        now,
+                    );
+                    return Err(err);
+                }
+                self.handle_empty_bureau_poll(
+                    task_id,
+                    bureau_task_id,
+                    task.meta.revision,
+                    &action_id,
+                    now,
+                )?;
                 break;
             };
             if res.task_id != bureau_task_id {
                 continue;
             }
-            self.add_tokens_spent(project_id, res.tokens_used as u64, now)?;
-            self.set_node_bureau_task_id(task_id, None)?;
+            self.handle_bureau_task_result(
+                project_id,
+                expected_gen,
+                task_id,
+                task,
+                &action_id,
+                &res,
+                now,
+            )?;
+            break;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_bureau_task_delegated(
+        &self,
+        project_id: RecordId,
+        project_title: &str,
+        task_id: RecordId,
+        role: BureauRole,
+        task: &Task,
+        existing_bureau_task_id: Option<RecordId>,
+        now: DateTime<Utc>,
+    ) -> Result<RecordId> {
+        if let Some(bid) = existing_bureau_task_id {
+            return Ok(bid);
+        }
+        let bid = RecordId::new();
+        self.bureau.delegate(&BureauTaskSpec {
+            id: bid,
+            role,
+            goal: format!("Project '{project_title}': {}", task.title),
+            allowed_tools: vec![ToolCapability::ReadMemory],
+            max_tokens: 256,
+            deadline: now + Duration::minutes(15),
+            parent_task_id: Some(project_id),
+            max_retries: 1,
+        })?;
+        self.bureau.store().set_task_project(bid, project_id)?;
+        self.set_node_bureau_task_id(task_id, Some(bid))?;
+        Ok(bid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_bureau_task_result(
+        &self,
+        project_id: RecordId,
+        expected_gen: u64,
+        task_id: RecordId,
+        task: &Task,
+        action_id: &str,
+        res: &clara_bureau::AgentResult,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        if let Err(err) = self.ensure_active_generation(project_id, expected_gen) {
+            let _ = self.finish_ledger_entry(
+                action_id,
+                "failed",
+                Some("stale run_generation after Bureau task execution"),
+                None,
+                None,
+                now,
+            );
+            return Err(err);
+        }
+        self.add_tokens_spent(project_id, res.tokens_used as u64, now)?;
+        self.set_node_bureau_task_id(task_id, None)?;
+        if res.verified {
+            let artifact_path =
+                self.write_artifact(project_id, task_id, &task.title, &res.summary, now)?;
+            let artifact_claim = EvidenceVerifier::verify_artifact_claim(
+                &format!("Task '{}' artifact written", task.title),
+                &format!("project:{project_id}/task:{task_id}"),
+                "artifact_valid",
+                &artifact_path,
+                1,
+                &[&task.title],
+            );
+            let (verified_ok, outcomes) =
+                EvidenceVerifier::evaluate_completion(&[CompletionPredicate::CustomOutcome(
+                    artifact_claim,
+                )]);
+            self.apply_verified_artifact_outcome(
+                project_id,
+                expected_gen,
+                task_id,
+                task,
+                action_id,
+                &artifact_path,
+                verified_ok,
+                &outcomes,
+                Some(&res.summary),
+                now,
+            )?;
+        } else {
             let current_rev = self
                 .uto
                 .get_task(task_id)?
                 .map_or(task.meta.revision, |t| t.meta.revision);
-            if res.verified {
-                self.write_artifact(project_id, task_id, &task.title, &res.summary, now)?;
-                self.uto.update_task(
-                    task_id,
-                    current_rev,
-                    &Actor::Clara,
-                    None,
-                    Some(RecordStatus::Completed),
-                    Some("verified Bureau completion"),
-                )?;
-            } else {
-                self.uto.update_task(
-                    task_id,
-                    current_rev,
-                    &Actor::Clara,
-                    None,
-                    Some(RecordStatus::Suspended),
-                    Some("Bureau verification failed; task blocked"),
-                )?;
-            }
-            break;
+            self.finish_ledger_entry(action_id, "failed", Some(&res.summary), None, None, now)?;
+            self.uto.update_task(
+                task_id,
+                current_rev,
+                &Actor::Clara,
+                None,
+                Some(RecordStatus::Suspended),
+                Some("Bureau verification failed; task blocked"),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_verified_artifact_outcome(
+        &self,
+        project_id: RecordId,
+        expected_gen: u64,
+        task_id: RecordId,
+        task: &Task,
+        action_id: &str,
+        artifact_path: &Path,
+        verified_ok: bool,
+        outcomes: &[clara_bureau::ClaimOutcome],
+        summary_override: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let evidence_json = serde_json::to_string(outcomes).ok();
+        let artifact_str = artifact_path.display().to_string();
+
+        self.ensure_active_generation(project_id, expected_gen)?;
+
+        let current_rev = self
+            .uto
+            .get_task(task_id)?
+            .map_or(task.meta.revision, |t| t.meta.revision);
+        if verified_ok {
+            let summary = summary_override.map_or_else(
+                || format!("Artifact verified at {artifact_str}"),
+                str::to_string,
+            );
+            self.finish_ledger_entry(
+                action_id,
+                "completed",
+                Some(&summary),
+                evidence_json.as_deref(),
+                Some(&artifact_str),
+                now,
+            )?;
+            self.uto.update_task(
+                task_id,
+                current_rev,
+                &Actor::Clara,
+                None,
+                Some(RecordStatus::Completed),
+                Some("verified artifact completion"),
+            )?;
+        } else {
+            self.finish_ledger_entry(
+                action_id,
+                "failed",
+                Some("artifact completion predicate failed"),
+                evidence_json.as_deref(),
+                Some(&artifact_str),
+                now,
+            )?;
+            self.uto.update_task(
+                task_id,
+                current_rev,
+                &Actor::Clara,
+                None,
+                Some(RecordStatus::Suspended),
+                Some("Artifact verification failed; task blocked"),
+            )?;
         }
         Ok(())
     }
@@ -607,11 +977,21 @@ impl ProjectManager {
         task_id: RecordId,
         bureau_task_id: RecordId,
         fallback_revision: Revision,
+        action_id: &str,
+        now: DateTime<Utc>,
     ) -> Result<()> {
         match self.bureau.store().get_lifecycle(bureau_task_id)? {
             Some(AgentLifecycle::Completed) => {
                 // Already completed concurrently; clear tracking and ensure UTO task is Completed.
                 self.set_node_bureau_task_id(task_id, None)?;
+                self.finish_ledger_entry(
+                    action_id,
+                    "completed",
+                    Some("Bureau task already completed concurrently"),
+                    None,
+                    None,
+                    now,
+                )?;
                 if let Some(current_task) = self.uto.get_task(task_id)? {
                     if current_task.meta.status != RecordStatus::Completed {
                         self.uto.update_task(
@@ -635,6 +1015,14 @@ impl ProjectManager {
                 | AgentLifecycle::AwaitingAuthorization,
             ) => {
                 // Requeued for retry or still active; preserve bureau_task_id and UTO task status.
+                self.finish_ledger_entry(
+                    action_id,
+                    "failed",
+                    Some("Bureau task requeued or still active"),
+                    None,
+                    None,
+                    now,
+                )?;
             }
             Some(
                 AgentLifecycle::Failed | AgentLifecycle::Cancelled | AgentLifecycle::Suspended,
@@ -645,6 +1033,14 @@ impl ProjectManager {
                     .get_task(task_id)?
                     .map_or(fallback_revision, |t| t.meta.revision);
                 self.set_node_bureau_task_id(task_id, None)?;
+                self.finish_ledger_entry(
+                    action_id,
+                    "failed",
+                    Some("Bureau returned no task result; task suspended"),
+                    None,
+                    None,
+                    now,
+                )?;
                 self.uto.update_task(
                     task_id,
                     current_rev,
@@ -671,24 +1067,13 @@ impl ProjectManager {
             path: proj_dir.display().to_string(),
             source,
         })?;
-        let safe_name: String = task_title
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .take(40)
-            .collect();
-        let short_id: String = task_id
-            .to_string()
-            .chars()
-            .filter(|c| *c != '-')
-            .rev()
-            .take(8)
-            .collect();
-        let file_path = proj_dir.join(format!("{safe_name}_{short_id}.md"));
+        let filename = safe_artifact_filename(task_title, task_id);
+        let file_path = proj_dir.join(&filename);
         let body = format!(
             "# {task_title}\n\nRecorded: {}\n\n{content}\n",
             now.to_rfc3339()
         );
-        let tmp_path = proj_dir.join(format!(".{safe_name}_{short_id}.{}.tmp", RecordId::new()));
+        let tmp_path = proj_dir.join(format!(".{filename}.{}.tmp", RecordId::new()));
         std::fs::write(&tmp_path, body).map_err(|source| ClaraError::Io {
             path: tmp_path.display().to_string(),
             source,
@@ -821,6 +1206,14 @@ impl ProjectManager {
         Ok(projects)
     }
 
+    /// Fetch a single managed project by ID.
+    pub fn get_project(&self, project_id: RecordId) -> Result<ManagedProject> {
+        self.list_projects()?
+            .into_iter()
+            .find(|p| p.id == project_id)
+            .ok_or_else(|| ProjectError::NotFound(project_id.to_string()))
+    }
+
     /// Count currently active managed projects.
     pub fn count_active_projects(&self) -> Result<usize> {
         let conn = self
@@ -835,44 +1228,162 @@ impl ProjectManager {
         Ok(count)
     }
 
-    /// Stop a project by marking it `Abandoned` while preserving all records and artifacts.
+    /// Stop a project by marking it `Stopped` while preserving all records, tasks, and artifacts.
     pub fn stop_project(&self, project_id: RecordId, now: DateTime<Utc>) -> Result<()> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let updated = conn.execute(
-            "UPDATE managed_projects SET status = ?1, updated_at = ?2 WHERE id = ?3",
-            params![
-                ProjectStatus::Abandoned.as_str(),
-                now.to_rfc3339(),
-                project_id.to_string(),
-            ],
-        )?;
-        if updated == 0 {
-            return Err(ProjectError::NotFound(project_id.to_string()));
-        }
-        Ok(())
+        self.stop_project_with_reason(project_id, &Actor::Clara, None, now)
+            .map(|_| ())
     }
 
-    fn ensure_project_active(&self, project_id: RecordId) -> Result<()> {
+    /// Stop a project with an explicit actor and optional reason, incrementing `run_generation`
+    /// to fence any in-flight callbacks, and cancelling open UTO and Bureau tasks while
+    /// preserving all rows and artifacts.
+    pub fn stop_project_with_reason(
+        &self,
+        project_id: RecordId,
+        actor: &Actor,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<u64> {
+        let new_gen = {
+            let mut conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current_gen: Option<u64> = tx
+                .query_row(
+                    "SELECT run_generation FROM managed_projects WHERE id = ?1",
+                    params![project_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(gen_val) = current_gen else {
+                return Err(ProjectError::NotFound(project_id.to_string()));
+            };
+            let next_gen = gen_val + 1;
+            let now_str = now.to_rfc3339();
+            tx.execute(
+                "UPDATE managed_projects
+                 SET status = ?1,
+                     run_generation = ?2,
+                     stopped_at = ?3,
+                     stop_reason = ?4,
+                     updated_at = ?3
+                 WHERE id = ?5",
+                params![
+                    ProjectStatus::Stopped.as_str(),
+                    next_gen,
+                    now_str,
+                    reason,
+                    project_id.to_string(),
+                ],
+            )?;
+            tx.commit()?;
+            next_gen
+        };
+
+        match self.uto.stop_project(project_id, actor, now) {
+            Ok(()) | Err(clara_uto::UtoError::NotFound(_)) => {}
+            Err(err) => return Err(err.into()),
+        }
+        self.bureau.store().cancel_project_tasks(project_id, now)?;
+        Ok(new_gen)
+    }
+
+    /// Explicitly resume a `Stopped` project back to `Active`, incrementing `run_generation`.
+    pub fn resume_project(
+        &self,
+        project_id: RecordId,
+        actor: &Actor,
+        now: DateTime<Utc>,
+    ) -> Result<u64> {
+        let new_gen = {
+            let mut conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(String, u64)> = tx
+                .query_row(
+                    "SELECT status, run_generation FROM managed_projects WHERE id = ?1",
+                    params![project_id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((status_s, gen_val)) = row else {
+                return Err(ProjectError::NotFound(project_id.to_string()));
+            };
+            if status_s != ProjectStatus::Stopped.as_str() {
+                return Err(ProjectError::PolicyViolation(format!(
+                    "project {project_id} cannot be resumed from status '{status_s}'"
+                )));
+            }
+            let next_gen = gen_val + 1;
+            tx.execute(
+                "UPDATE managed_projects
+                 SET status = ?1,
+                     run_generation = ?2,
+                     stopped_at = NULL,
+                     stop_reason = NULL,
+                     updated_at = ?3
+                 WHERE id = ?4 AND status = 'stopped'",
+                params![
+                    ProjectStatus::Active.as_str(),
+                    next_gen,
+                    now.to_rfc3339(),
+                    project_id.to_string(),
+                ],
+            )?;
+            tx.commit()?;
+            next_gen
+        };
+
+        match self.uto.resume_project(project_id, actor, now) {
+            Ok(()) | Err(clara_uto::UtoError::NotFound(_)) => {}
+            Err(err) => return Err(err.into()),
+        }
+        Ok(new_gen)
+    }
+
+    fn ensure_project_active(&self, project_id: RecordId) -> Result<u64> {
         let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let status: Option<String> = tx
+        let row: Option<(String, u64)> = tx
             .query_row(
-                "SELECT status FROM managed_projects WHERE id = ?1",
+                "SELECT status, run_generation FROM managed_projects WHERE id = ?1",
                 params![project_id.to_string()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        match status.as_deref() {
+        match row {
             None => Err(ProjectError::NotFound(project_id.to_string())),
-            Some("active") => Ok(()),
-            Some(other) => Err(ProjectError::PolicyViolation(format!(
+            Some((s, gen_val)) if s == "active" => Ok(gen_val),
+            Some((other, _)) => Err(ProjectError::PolicyViolation(format!(
                 "project {project_id} is not active (status: {other})"
+            ))),
+        }
+    }
+
+    fn ensure_active_generation(&self, project_id: RecordId, expected_gen: u64) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let row: Option<(String, u64)> = conn
+            .query_row(
+                "SELECT status, run_generation FROM managed_projects WHERE id = ?1",
+                params![project_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            None => Err(ProjectError::NotFound(project_id.to_string())),
+            Some((s, g)) if s == "active" && g == expected_gen => Ok(()),
+            Some((s, g)) => Err(ProjectError::PolicyViolation(format!(
+                "fenced project {project_id}: expected active generation {expected_gen}, found status '{s}' generation {g}"
             ))),
         }
     }
@@ -895,7 +1406,7 @@ impl ProjectManager {
                 ProjectError::PolicyViolation(format!("invalid artifact filename '{filename}'"))
             })?;
 
-        self.ensure_project_active(project_id)?;
+        let expected_gen = self.ensure_project_active(project_id)?;
 
         let proj_dir = self.artifacts_root.join(project_id.to_string());
         let file_path = proj_dir.join(clean_name);
@@ -965,7 +1476,13 @@ impl ProjectManager {
 
         let active_path_str = outcome.active_path.display().to_string();
         let new_ref = format!("{}@v{}", outcome.active_path.display(), outcome.version);
-        self.record_governed_artifact_commit(project_id, &active_path_str, new_ref, now)?;
+        self.record_governed_artifact_commit(
+            project_id,
+            expected_gen,
+            &active_path_str,
+            new_ref,
+            now,
+        )?;
 
         Ok(outcome.active_path)
     }
@@ -973,6 +1490,7 @@ impl ProjectManager {
     fn record_governed_artifact_commit(
         &self,
         project_id: RecordId,
+        expected_gen: u64,
         active_path_str: &str,
         new_ref: String,
         now: DateTime<Utc>,
@@ -982,17 +1500,17 @@ impl ProjectManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (status, existing_evidence_json): (String, String) = tx
+        let (status, run_gen, existing_evidence_json): (String, u64, String) = tx
             .query_row(
-                "SELECT status, evidence_refs_json FROM managed_projects WHERE id = ?1",
+                "SELECT status, run_generation, evidence_refs_json FROM managed_projects WHERE id = ?1",
                 params![project_id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
             .ok_or_else(|| ProjectError::NotFound(project_id.to_string()))?;
-        if status != "active" {
+        if status != "active" || run_gen != expected_gen {
             return Err(ProjectError::PolicyViolation(format!(
-                "project {project_id} is not active (status: {status})"
+                "project {project_id} is fenced (status: {status}, generation: {run_gen}, expected: {expected_gen})"
             )));
         }
         let mut evidence_refs: Vec<String> =
@@ -1002,14 +1520,22 @@ impl ProjectManager {
             serde_json::to_string(&evidence_refs).unwrap_or_else(|_| "[]".into());
 
         record_artifact_path_in_tx(&tx, project_id, active_path_str, now)?;
-        tx.execute(
-            "UPDATE managed_projects SET evidence_refs_json = ?1, updated_at = ?2 WHERE id = ?3",
+        let updated = tx.execute(
+            "UPDATE managed_projects
+             SET evidence_refs_json = ?1, updated_at = ?2
+             WHERE id = ?3 AND run_generation = ?4 AND status = 'active'",
             params![
                 updated_evidence_json,
                 now.to_rfc3339(),
-                project_id.to_string()
+                project_id.to_string(),
+                expected_gen,
             ],
         )?;
+        if updated == 0 {
+            return Err(ProjectError::PolicyViolation(format!(
+                "project {project_id} generation {expected_gen} became stale during artifact commit"
+            )));
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1019,14 +1545,15 @@ impl ProjectManager {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let proj_row: Option<(String, String, u64, u64)> = conn
+        let proj_row: Option<(String, String, u64, u64, u64)> = conn
             .query_row(
-                "SELECT title, status, token_budget, tokens_spent FROM managed_projects WHERE id = ?1",
+                "SELECT title, status, token_budget, tokens_spent, run_generation
+                 FROM managed_projects WHERE id = ?1",
                 params![project_id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let Some((title, status_s, budget, spent)) = proj_row else {
+        let Some((title, status_s, budget, spent, run_gen)) = proj_row else {
             return Err(ProjectError::NotFound(project_id.to_string()));
         };
         let status = ProjectStatus::from_db_str(&status_s).unwrap_or(ProjectStatus::Active);
@@ -1059,7 +1586,7 @@ impl ProjectManager {
             nodes.push((tid, role, deps, bureau_task_id));
         }
 
-        Ok((title, status, budget, spent, nodes))
+        Ok((title, status, budget, spent, run_gen, nodes))
     }
 
     fn set_node_bureau_task_id(
@@ -1078,9 +1605,10 @@ impl ProjectManager {
         Ok(())
     }
 
-    fn set_project_status(
+    fn set_project_status_fenced(
         &self,
         project_id: RecordId,
+        expected_gen: u64,
         status: ProjectStatus,
         now: DateTime<Utc>,
     ) -> Result<()> {
@@ -1088,9 +1616,95 @@ impl ProjectManager {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let updated = conn.execute(
+            "UPDATE managed_projects
+             SET status = ?1, updated_at = ?2
+             WHERE id = ?3 AND run_generation = ?4 AND status = 'active'",
+            params![
+                status.as_str(),
+                now.to_rfc3339(),
+                project_id.to_string(),
+                expected_gen,
+            ],
+        )?;
+        if updated == 0 {
+            return Err(ProjectError::PolicyViolation(format!(
+                "stale run_generation {expected_gen} for project {project_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn begin_ledger_entry(
+        &self,
+        project_id: RecordId,
+        task_id: RecordId,
+        run_generation: u64,
+        action_kind: &str,
+        input_ref: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<String> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prior_attempts: u64 = conn.query_row(
+            "SELECT COUNT(*) FROM project_action_ledger WHERE project_id = ?1 AND task_id = ?2",
+            params![project_id.to_string(), task_id.to_string()],
+            |r| r.get(0),
+        )?;
+        let attempt = prior_attempts + 1;
+        let action_id = RecordId::new().to_string();
+        let idempotency_key = format!("{project_id}:{task_id}:{run_generation}:{attempt}");
         conn.execute(
-            "UPDATE managed_projects SET status = ?1, updated_at = ?2 WHERE id = ?3",
-            params![status.as_str(), now.to_rfc3339(), project_id.to_string()],
+            "INSERT INTO project_action_ledger (
+                action_id, project_id, task_id, run_generation, attempt,
+                idempotency_key, action_kind, status, input_ref, started_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8, ?9)",
+            params![
+                action_id,
+                project_id.to_string(),
+                task_id.to_string(),
+                run_generation,
+                attempt,
+                idempotency_key,
+                action_kind,
+                input_ref,
+                now.to_rfc3339(),
+            ],
+        )?;
+        Ok(action_id)
+    }
+
+    fn finish_ledger_entry(
+        &self,
+        action_id: &str,
+        status: &str,
+        outcome_summary: Option<&str>,
+        evidence_json: Option<&str>,
+        artifact_path: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "UPDATE project_action_ledger
+             SET status = ?1,
+                 outcome_summary = ?2,
+                 evidence_json = ?3,
+                 artifact_path = ?4,
+                 ended_at = ?5
+             WHERE action_id = ?6",
+            params![
+                status,
+                outcome_summary,
+                evidence_json,
+                artifact_path,
+                now.to_rfc3339(),
+                action_id,
+            ],
         )?;
         Ok(())
     }
@@ -1111,6 +1725,22 @@ impl ProjectManager {
         )?;
         Ok(())
     }
+}
+
+fn safe_artifact_filename(task_title: &str, task_id: RecordId) -> String {
+    let safe_name: String = task_title
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(40)
+        .collect();
+    let short_id: String = task_id
+        .to_string()
+        .chars()
+        .filter(|c| *c != '-')
+        .rev()
+        .take(8)
+        .collect();
+    format!("{safe_name}_{short_id}.md")
 }
 
 fn record_artifact_path_in_tx(
@@ -1406,12 +2036,12 @@ mod tests {
         assert_eq!(path1, path2);
         assert_eq!(std::fs::read(&path2).unwrap(), b"v2 content");
 
-        // Stop project marks Abandoned while keeping records & artifacts
+        // Stop project marks Stopped while keeping records & artifacts
         mgr.stop_project(proj.id, now).unwrap();
         assert_eq!(mgr.count_active_projects().unwrap(), 0);
         let after_stop = mgr.list_projects().unwrap();
         assert_eq!(after_stop.len(), 1);
-        assert_eq!(after_stop[0].status, ProjectStatus::Abandoned);
+        assert_eq!(after_stop[0].status, ProjectStatus::Stopped);
         assert_eq!(after_stop[0].artifact_paths.len(), 1);
         assert_eq!(after_stop[0].evidence_refs.len(), 2);
         assert!(path2.exists());
@@ -1633,7 +2263,7 @@ mod tests {
         );
         let task_after_attempt_1 = fail_uto.get_task(fail_proj.task_ids[0]).unwrap().unwrap();
         assert_eq!(task_after_attempt_1.meta.status, RecordStatus::Pending);
-        let (_, _, _, _, nodes_after_attempt_1) =
+        let (_, _, _, _, _, nodes_after_attempt_1) =
             fail_mgr.load_project_nodes(fail_proj.id).unwrap();
         assert!(nodes_after_attempt_1[0].3.is_some());
 
@@ -1644,7 +2274,7 @@ mod tests {
             .unwrap();
         let task = fail_uto.get_task(fail_proj.task_ids[0]).unwrap().unwrap();
         assert_eq!(task.meta.status, RecordStatus::Suspended);
-        let (_, _, _, _, nodes_after_attempt_2) =
+        let (_, _, _, _, _, nodes_after_attempt_2) =
             fail_mgr.load_project_nodes(fail_proj.id).unwrap();
         assert!(nodes_after_attempt_2[0].3.is_none());
         // Subsequent step_project does not re-delegate.
@@ -1753,5 +2383,390 @@ mod tests {
             .join(proj.id.to_string())
             .join("blocked.md")
             .exists());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn stop_project_preserves_records_cancels_tasks_survives_reopen_and_resume_restores_active(
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let now = Utc::now();
+
+        let mem_path = tmp.path().join("mem.sqlite3");
+        let uto_path = tmp.path().join("uto.sqlite3");
+        let bureau_path = tmp.path().join("bureau.sqlite3");
+        let proj_path = tmp.path().join("projects.sqlite3");
+        let artifacts_dir = tmp.path().join("artifacts");
+
+        let mem = Arc::new(
+            MemoryEngine::open(&mem_path, Arc::new(LexicalHashEmbedder::default())).unwrap(),
+        );
+        let curiosity = CuriosityEngine::open(
+            &tmp.path().join("curiosity.sqlite3"),
+            mem.clone(),
+            CuriosityPolicy::default(),
+        )
+        .unwrap();
+        let interest = curiosity
+            .propose_candidate(
+                "Stop Preservation Test",
+                "Ensure stop preserves all project, task, artifact, and ledger data.",
+                vec!["durability".into()],
+                0.9,
+                now,
+            )
+            .unwrap();
+
+        let uto = Arc::new(TemporalStore::open(&uto_path).unwrap());
+        let bureau_store = Arc::new(BureauStore::open(&bureau_path).unwrap());
+        let bureau = Arc::new(BureauRuntime::new(
+            bureau_store.clone(),
+            mem.clone(),
+            Arc::new(PassExecutor),
+        ));
+        let mgr = ProjectManager::open(
+            &proj_path,
+            artifacts_dir.clone(),
+            uto.clone(),
+            bureau.clone(),
+        )
+        .unwrap();
+
+        let proj = mgr
+            .propose_from_interest(
+                &curiosity,
+                &interest,
+                &[
+                    ProjectTaskNode {
+                        title: "First phase".into(),
+                        role: BureauRole::Researcher,
+                        estimated_minutes: 10,
+                        depends_on_indices: vec![],
+                    },
+                    ProjectTaskNode {
+                        title: "Second phase".into(),
+                        role: BureauRole::Engineer,
+                        estimated_minutes: 20,
+                        depends_on_indices: vec![0],
+                    },
+                ],
+                1000,
+                now,
+            )
+            .unwrap();
+
+        let (_tx, rx) = watch::channel(false);
+        assert_eq!(
+            mgr.step_project(proj.id, now, rx).await.unwrap(),
+            ProjectStatus::Active
+        );
+
+        // Enqueue an open Bureau task associated with this project so stop_project cancels it.
+        let open_bureau_id = RecordId::new();
+        bureau
+            .delegate(&BureauTaskSpec {
+                id: open_bureau_id,
+                role: BureauRole::Engineer,
+                goal: "Open task for stop test".into(),
+                allowed_tools: vec![],
+                max_tokens: 128,
+                deadline: now + Duration::minutes(15),
+                parent_task_id: Some(proj.id),
+                max_retries: 0,
+            })
+            .unwrap();
+        bureau_store
+            .set_task_project(open_bureau_id, proj.id)
+            .unwrap();
+
+        let stop_gen = mgr
+            .stop_project_with_reason(proj.id, &Actor::Clara, Some("user requested stop"), now)
+            .unwrap();
+        assert_eq!(stop_gen, 2);
+
+        // Bureau open task was failed/cancelled without deleting its row.
+        assert_eq!(
+            bureau_store.get_lifecycle(open_bureau_id).unwrap(),
+            Some(AgentLifecycle::Failed)
+        );
+        // UTO project and tasks preserved; open task cancelled, completed task preserved.
+        assert_eq!(
+            uto.list_projects()
+                .unwrap()
+                .into_iter()
+                .find(|p| p.meta.id == proj.id)
+                .unwrap()
+                .meta
+                .status,
+            RecordStatus::Cancelled
+        );
+        assert_eq!(
+            uto.get_task(proj.task_ids[0]).unwrap().unwrap().meta.status,
+            RecordStatus::Completed
+        );
+        assert_eq!(
+            uto.get_task(proj.task_ids[1]).unwrap().unwrap().meta.status,
+            RecordStatus::Cancelled
+        );
+
+        // Verify ledger and managed_projects columns directly in SQLite.
+        {
+            let conn = mgr.conn.lock().unwrap();
+            let (status_s, gen_val, stopped_at, stop_reason): (
+                String,
+                u64,
+                Option<String>,
+                Option<String>,
+            ) = conn
+                .query_row(
+                    "SELECT status, run_generation, stopped_at, stop_reason
+                     FROM managed_projects WHERE id = ?1",
+                    params![proj.id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(status_s, "stopped");
+            assert_eq!(gen_val, 2);
+            assert!(stopped_at.is_some());
+            assert_eq!(stop_reason.as_deref(), Some("user requested stop"));
+
+            let node_count: usize = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM project_task_nodes WHERE project_id = ?1",
+                    params![proj.id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(node_count, 2);
+
+            let ledger_count: usize = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM project_action_ledger WHERE project_id = ?1 AND status = 'completed'",
+                    params![proj.id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(ledger_count, 1);
+        }
+
+        // Reopen ProjectManager from disk and verify Stopped state + artifacts + tasks survive.
+        drop(mgr);
+        drop(bureau);
+        drop(bureau_store);
+        drop(uto);
+
+        let uto2 = Arc::new(TemporalStore::open(&uto_path).unwrap());
+        let bureau_store2 = Arc::new(BureauStore::open(&bureau_path).unwrap());
+        let bureau2 = Arc::new(BureauRuntime::new(
+            bureau_store2,
+            mem,
+            Arc::new(PassExecutor),
+        ));
+        let mgr2 = ProjectManager::open(&proj_path, artifacts_dir, uto2.clone(), bureau2).unwrap();
+
+        let loaded = mgr2.get_project(proj.id).unwrap();
+        assert_eq!(loaded.status, ProjectStatus::Stopped);
+        assert_eq!(loaded.task_ids.len(), 2);
+        assert_eq!(loaded.artifact_paths.len(), 1);
+        assert!(loaded.artifact_paths[0].exists());
+
+        // Resume explicitly restores Active and increments run_generation.
+        let resume_gen = mgr2.resume_project(proj.id, &Actor::Clara, now).unwrap();
+        assert_eq!(resume_gen, 3);
+        assert_eq!(
+            mgr2.get_project(proj.id).unwrap().status,
+            ProjectStatus::Active
+        );
+        assert_eq!(
+            uto2.list_projects()
+                .unwrap()
+                .into_iter()
+                .find(|p| p.meta.id == proj.id)
+                .unwrap()
+                .meta
+                .status,
+            RecordStatus::InProgress
+        );
+    }
+
+    type StopTarget = Arc<std::sync::Mutex<Option<(Arc<ProjectManager>, RecordId)>>>;
+
+    struct SharedStopExecutor(StopTarget);
+
+    impl BureauExecutor for SharedStopExecutor {
+        fn execute_task<'a>(
+            &'a self,
+            task: &'a StoredBureauTask,
+            _tool_context: String,
+            _cancel_rx: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = clara_bureau::Result<AgentResult>> + Send + 'a>> {
+            Box::pin(async move {
+                if let Some((mgr, pid)) = self.0.lock().unwrap().clone() {
+                    let _ = mgr.stop_project_with_reason(
+                        pid,
+                        &Actor::Clara,
+                        Some("concurrent stop"),
+                        Utc::now(),
+                    );
+                }
+                Ok(AgentResult {
+                    task_id: task.spec.id,
+                    role: task.spec.role,
+                    summary: "Late result".into(),
+                    findings: vec![],
+                    suggested_subtasks: Vec::new(),
+                    tokens_used: 15,
+                    verified: false,
+                    critic_notes: None,
+                })
+            })
+        }
+
+        fn verify_result<'a>(
+            &'a self,
+            _task: &'a StoredBureauTask,
+            _draft: &'a AgentResult,
+            _cancel_rx: watch::Receiver<bool>,
+        ) -> clara_bureau::bureau::VerifyFuture<'a> {
+            Box::pin(async move { Ok((true, Some("PASS".into()))) })
+        }
+    }
+
+    #[tokio::test]
+    async fn fencing_prevents_stale_run_generation_from_overwriting_stopped_project() {
+        let tmp = TempDir::new().unwrap();
+        let now = Utc::now();
+        let mem = Arc::new(
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap(),
+        );
+        let curiosity =
+            CuriosityEngine::open_in_memory(mem.clone(), CuriosityPolicy::default()).unwrap();
+        let interest = curiosity
+            .propose_candidate(
+                "Fencing Test",
+                "Ensure stale run_generation cannot overwrite Stopped.",
+                vec!["fencing".into()],
+                0.9,
+                now,
+            )
+            .unwrap();
+
+        let uto = Arc::new(TemporalStore::open_in_memory().unwrap());
+        let bureau_store = Arc::new(BureauStore::open_in_memory().unwrap());
+
+        let target_slot: StopTarget = Arc::new(std::sync::Mutex::new(None));
+        let bureau = Arc::new(BureauRuntime::new(
+            bureau_store,
+            mem,
+            Arc::new(SharedStopExecutor(target_slot.clone())),
+        ));
+        let mgr = Arc::new(
+            ProjectManager::open(
+                &tmp.path().join("fencing.sqlite3"),
+                tmp.path().join("artifacts"),
+                uto,
+                bureau,
+            )
+            .unwrap(),
+        );
+
+        let proj = mgr
+            .propose_from_interest(
+                &curiosity,
+                &interest,
+                &[ProjectTaskNode {
+                    title: "Fenced task".into(),
+                    role: BureauRole::Researcher,
+                    estimated_minutes: 5,
+                    depends_on_indices: vec![],
+                }],
+                500,
+                now,
+            )
+            .unwrap();
+        *target_slot.lock().unwrap() = Some((mgr.clone(), proj.id));
+
+        let (_tx, rx) = watch::channel(false);
+        let step_err = mgr.step_project(proj.id, now, rx).await.unwrap_err();
+        assert!(matches!(
+            step_err,
+            ProjectError::PolicyViolation(_) | ProjectError::Bureau(_)
+        ));
+        assert_eq!(
+            mgr.get_project(proj.id).unwrap().status,
+            ProjectStatus::Stopped
+        );
+
+        // Stale run_generation (1) cannot commit governed artifact or mark project Completed.
+        let commit_err = mgr
+            .record_governed_artifact_commit(proj.id, 1, "/tmp/stale.md", "stale@v1".into(), now)
+            .unwrap_err();
+        assert!(matches!(commit_err, ProjectError::PolicyViolation(_)));
+
+        let status_err = mgr
+            .set_project_status_fenced(proj.id, 1, ProjectStatus::Completed, now)
+            .unwrap_err();
+        assert!(matches!(status_err, ProjectError::PolicyViolation(_)));
+        assert_eq!(
+            mgr.get_project(proj.id).unwrap().status,
+            ProjectStatus::Stopped
+        );
+    }
+
+    #[test]
+    fn step_project_governed_writes_artifact_and_verifies_completion_predicate() {
+        let tmp = TempDir::new().unwrap();
+        let now = Utc::now();
+        let mem = Arc::new(
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap(),
+        );
+        let curiosity =
+            CuriosityEngine::open_in_memory(mem.clone(), CuriosityPolicy::default()).unwrap();
+        let interest = curiosity
+            .propose_candidate(
+                "Governed Step Test",
+                "Verify step_project_governed writes artifact and evaluates completion.",
+                vec!["governance".into()],
+                0.8,
+                now,
+            )
+            .unwrap();
+        let uto = Arc::new(TemporalStore::open_in_memory().unwrap());
+        let bureau_store = Arc::new(BureauStore::open_in_memory().unwrap());
+        let bureau = Arc::new(BureauRuntime::new(
+            bureau_store,
+            mem,
+            Arc::new(PassExecutor),
+        ));
+        let mgr = ProjectManager::open(
+            &tmp.path().join("gov_step.sqlite3"),
+            tmp.path().join("artifacts"),
+            uto,
+            bureau,
+        )
+        .unwrap();
+
+        let proj = mgr
+            .propose_from_interest(
+                &curiosity,
+                &interest,
+                &[ProjectTaskNode {
+                    title: "Governed deliverable".into(),
+                    role: BureauRole::Engineer,
+                    estimated_minutes: 10,
+                    depends_on_indices: vec![],
+                }],
+                500,
+                now,
+            )
+            .unwrap();
+
+        let gov_store = Arc::new(clara_governor::GovernorStore::open_in_memory().unwrap());
+        let gov = AutonomyGovernor::new(gov_store);
+        let updated = mgr.step_project_governed(proj.id, &gov, now).unwrap();
+        assert_eq!(updated.status, ProjectStatus::Completed);
+        assert_eq!(updated.artifact_paths.len(), 1);
+        assert_eq!(updated.evidence_refs.len(), 1);
+        assert!(updated.artifact_paths[0].exists());
     }
 }

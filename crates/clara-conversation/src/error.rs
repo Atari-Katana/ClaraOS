@@ -23,6 +23,9 @@ pub enum ConversationError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
+    #[error("record not found: {0}")]
+    NotFound(String),
+
     #[error("conversation turn cancelled")]
     Cancelled,
 }

@@ -61,10 +61,12 @@ impl BureauStore {
                 max_tokens INTEGER NOT NULL,
                 deadline TEXT NOT NULL,
                 parent_task_id TEXT,
+                project_id TEXT,
                 max_retries INTEGER NOT NULL,
                 lifecycle TEXT NOT NULL,
                 attempts INTEGER NOT NULL DEFAULT 0,
                 result_json TEXT,
+                error TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -85,9 +87,26 @@ impl BureauStore {
             );",
         )?;
 
+        Self::ensure_column(&conn, "bureau_tasks", "project_id", "TEXT")?;
+        Self::ensure_column(&conn, "bureau_tasks", "error", "TEXT")?;
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    fn ensure_column(conn: &Connection, table: &str, column: &str, col_type: &str) -> Result<()> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(std::result::Result::ok)
+            .any(|name| name == column);
+        if !exists {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {col_type};"
+            ))?;
+        }
+        Ok(())
     }
 
     /// Insert a newly created Bureau task.
@@ -354,6 +373,46 @@ impl BureauStore {
         Ok(requeued_count + failed_count)
     }
 
+    /// Associate a Bureau task with a `project_id`.
+    pub fn set_task_project(&self, task_id: RecordId, project_id: RecordId) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "UPDATE bureau_tasks SET project_id = ?1 WHERE id = ?2",
+            params![project_id.to_string(), task_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Fail all active (`queued`, `running`, `verifying`) tasks belonging to `project_id`
+    /// without deleting any rows.
+    pub fn cancel_project_tasks(&self, project_id: RecordId, now: DateTime<Utc>) -> Result<usize> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction()?;
+        let now_str = now.to_rfc3339();
+        let pid = project_id.to_string();
+        tx.execute(
+            "INSERT INTO bureau_audit (task_id, event, detail, recorded_at)
+             SELECT id, 'failed', 'project stopped', ?1
+             FROM bureau_tasks
+             WHERE project_id = ?2 AND lifecycle IN ('queued', 'running', 'verifying')",
+            params![now_str, pid],
+        )?;
+        let updated = tx.execute(
+            "UPDATE bureau_tasks
+             SET lifecycle = 'failed', error = 'project stopped', updated_at = ?1
+             WHERE project_id = ?2 AND lifecycle IN ('queued', 'running', 'verifying')",
+            params![now_str, pid],
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Record an audit event (e.g., tool call or escalation denial).
     pub fn audit(
         &self,
@@ -419,5 +478,83 @@ impl BureauStore {
             |r| r.get(0),
         )?;
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration as ChronoDuration;
+
+    use super::*;
+
+    #[test]
+    fn cancel_project_tasks_fails_active_without_deleting_rows() {
+        let store = BureauStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        let project_id = RecordId::new();
+        let other_project_id = RecordId::new();
+
+        let make_spec = |goal: &str| BureauTaskSpec {
+            id: RecordId::new(),
+            role: BureauRole::Engineer,
+            goal: goal.to_string(),
+            allowed_tools: Vec::new(),
+            max_tokens: 128,
+            deadline: now + ChronoDuration::minutes(5),
+            parent_task_id: None,
+            max_retries: 1,
+        };
+
+        let queued = make_spec("queued");
+        let running = make_spec("running");
+        let completed = make_spec("completed");
+        let other = make_spec("other");
+
+        for spec in [&queued, &running, &completed, &other] {
+            store.insert_task(spec, now).unwrap();
+            store
+                .transition(spec.id, AgentLifecycle::Validated, "ok", now)
+                .unwrap();
+            store
+                .transition(spec.id, AgentLifecycle::Queued, "ok", now)
+                .unwrap();
+        }
+        store
+            .transition(running.id, AgentLifecycle::Running, "ok", now)
+            .unwrap();
+        store
+            .transition(completed.id, AgentLifecycle::Running, "ok", now)
+            .unwrap();
+        store
+            .transition(completed.id, AgentLifecycle::Verifying, "ok", now)
+            .unwrap();
+        store
+            .transition(completed.id, AgentLifecycle::Completed, "ok", now)
+            .unwrap();
+
+        store.set_task_project(queued.id, project_id).unwrap();
+        store.set_task_project(running.id, project_id).unwrap();
+        store.set_task_project(completed.id, project_id).unwrap();
+        store.set_task_project(other.id, other_project_id).unwrap();
+
+        let cancelled = store.cancel_project_tasks(project_id, now).unwrap();
+        assert_eq!(cancelled, 2);
+
+        assert_eq!(
+            store.get_lifecycle(queued.id).unwrap(),
+            Some(AgentLifecycle::Failed)
+        );
+        assert_eq!(
+            store.get_lifecycle(running.id).unwrap(),
+            Some(AgentLifecycle::Failed)
+        );
+        assert_eq!(
+            store.get_lifecycle(completed.id).unwrap(),
+            Some(AgentLifecycle::Completed)
+        );
+        assert_eq!(
+            store.get_lifecycle(other.id).unwrap(),
+            Some(AgentLifecycle::Queued)
+        );
     }
 }

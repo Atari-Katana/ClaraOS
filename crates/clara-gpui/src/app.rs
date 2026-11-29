@@ -3,10 +3,13 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use chrono::Duration as ChronoDuration;
+use chrono::{Duration as ChronoDuration, Utc};
 use clara_core::{ClaraConfig, ClaraPaths};
+use clara_diagnostics::{CheckOutcome, ExportFormat, RepairPlanStatus, RunAggregate, RunProfile};
 use clara_governor::AutonomyControlState;
 use clara_supervisor::LifecycleState;
 use clara_ui::{ClaraUiModel, PermissionsSubTab};
@@ -29,9 +32,9 @@ use gpui_component::{IndexPath, Sizable as _};
 use crate::backend::{BackendBridge, BackendCommand};
 use crate::state::{
     default_portrait_candidate, load_settings_preserving_malformed, save_preferences_atomic,
-    AutonomyProjectSummary, BackendEvent, ConnectionState, ConversationState, HostResources,
-    MessageRole, MessageStatus, PendingApprovalSummary, ReasoningEffort, SendRejected,
-    TranscriptMessage, UiPreferences, MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX,
+    AutonomyProjectSummary, BackendEvent, ConnectionState, ConversationState, DiagnosticsUiState,
+    HostResources, MessageRole, MessageStatus, PendingApprovalSummary, ReasoningEffort,
+    SendRejected, TranscriptMessage, UiPreferences, MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX,
 };
 use crate::theme::{VictorianPalette, GILDED_SERIF_FAMILY, VICTORIAN_TITLE_FAMILY};
 
@@ -52,10 +55,11 @@ enum DesktopTab {
     Memory,
     Observatory,
     Permissions,
+    Maintenance,
 }
 
 impl DesktopTab {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Chat,
         Self::Autonomy,
         Self::Todo,
@@ -65,6 +69,7 @@ impl DesktopTab {
         Self::Memory,
         Self::Observatory,
         Self::Permissions,
+        Self::Maintenance,
     ];
 
     const fn label(self) -> &'static str {
@@ -78,6 +83,7 @@ impl DesktopTab {
             Self::Memory => "Memory",
             Self::Observatory => "Observatory",
             Self::Permissions => "Permissions",
+            Self::Maintenance => "Maintenance & Repair",
         }
     }
 }
@@ -283,6 +289,47 @@ impl PreferencesFormState {
     }
 }
 
+const BENCH_FIRST_RENDER_PROMPT: &str =
+    "Reply with one concise sentence confirming ClaraOS GPUI rendering works.";
+const BENCH_FIRST_RENDER_TIMEOUT: Duration = Duration::from_secs(60);
+
+enum BenchPhase {
+    Disabled,
+    WaitingForReady,
+    InFlight {
+        request_id: u64,
+    },
+    Terminal {
+        request_id: u64,
+        error: Option<String>,
+    },
+    Finished,
+}
+
+struct BenchFirstRenderState {
+    phase: BenchPhase,
+    succeeded: Arc<AtomicBool>,
+    started_at: Instant,
+}
+
+impl BenchFirstRenderState {
+    fn disabled() -> Self {
+        Self {
+            phase: BenchPhase::Disabled,
+            succeeded: Arc::new(AtomicBool::new(false)),
+            started_at: Instant::now(),
+        }
+    }
+
+    fn enabled(succeeded: Arc<AtomicBool>) -> Self {
+        Self {
+            phase: BenchPhase::WaitingForReady,
+            succeeded,
+            started_at: Instant::now(),
+        }
+    }
+}
+
 /// Root GPUI view for Clara OS.
 #[allow(clippy::struct_excessive_bools)]
 pub struct ClaraGpuiApp {
@@ -331,8 +378,12 @@ pub struct ClaraGpuiApp {
     project_title_input: Entity<InputState>,
     project_goal_input: Entity<InputState>,
     memory_query_input: Entity<InputState>,
+    diagnostics: DiagnosticsUiState,
+    diagnostics_source_input: Entity<InputState>,
 
     focus_handle: FocusHandle,
+    scheduled_first_paint_request_id: Option<u64>,
+    bench: BenchFirstRenderState,
     _poll_task: Task<()>,
     _subscriptions: Vec<gpui::Subscription>,
 }
@@ -345,8 +396,25 @@ impl Focusable for ClaraGpuiApp {
 
 impl ClaraGpuiApp {
     /// Construct the root GPUI view, load XDG config safely, and start the off-thread runtime.
-    #[allow(clippy::too_many_lines)]
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_bench(window, cx, BenchFirstRenderState::disabled())
+    }
+
+    /// Construct the root GPUI view in `--bench-first-render` mode.
+    pub fn new_for_bench(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        succeeded: Arc<AtomicBool>,
+    ) -> Self {
+        Self::new_with_bench(window, cx, BenchFirstRenderState::enabled(succeeded))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn new_with_bench(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        bench: BenchFirstRenderState,
+    ) -> Self {
         let mut startup_error: Option<String> = None;
         let paths = match ClaraPaths::resolve() {
             Ok(paths) => paths,
@@ -427,6 +495,7 @@ impl ClaraGpuiApp {
                 let alive = this
                     .update(cx, |app, cx| {
                         app.poll_backend_events(cx);
+                        app.tick_bench(cx);
                         // Refresh health & host RAM/VRAM every ~4s when idle.
                         if tick_count % 160 == 0 {
                             app.send_backend(BackendCommand::RefreshHealth);
@@ -468,6 +537,23 @@ impl ClaraGpuiApp {
             PreferencesFormState::new_input("Goal...", String::new(), window, cx);
         let memory_query_input =
             PreferencesFormState::new_input("Search semantic memory...", String::new(), window, cx);
+        let initial_source_root = std::env::current_dir()
+            .ok()
+            .filter(|dir| dir.join("Cargo.toml").is_file());
+        let diagnostics_source_input = PreferencesFormState::new_input(
+            "Optional Cargo workspace source root (leave empty for installed-only)",
+            initial_source_root
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            window,
+            cx,
+        );
+        if let Some(ref bridge) = backend {
+            let _ = bridge.send(BackendCommand::LoadDiagnosticsHistory {
+                source_root: initial_source_root.clone(),
+            });
+        }
 
         let focus_handle = cx.focus_handle();
         let composer_focus = composer_state.read(cx).focus_handle(cx);
@@ -515,7 +601,11 @@ impl ClaraGpuiApp {
             project_title_input,
             project_goal_input,
             memory_query_input,
+            diagnostics: DiagnosticsUiState::new(initial_source_root),
+            diagnostics_source_input,
             focus_handle,
+            scheduled_first_paint_request_id: None,
+            bench,
             _poll_task: poll_task,
             _subscriptions: vec![sub_composer, sub_reasoning],
         }
@@ -646,22 +736,38 @@ impl ClaraGpuiApp {
                         changed = true;
                     }
                 }
-                BackendEvent::StreamCompleted { .. } => {
+                BackendEvent::StreamCompleted { request_id, .. } => {
                     if self.conversation.apply_event(&ev) {
                         self.connection = ConnectionState::Ready;
                         should_scroll = true;
                         changed = true;
                     }
+                    if matches!(self.bench.phase, BenchPhase::InFlight { request_id: id } if id == *request_id)
+                    {
+                        self.bench.phase = BenchPhase::Terminal {
+                            request_id: *request_id,
+                            error: None,
+                        };
+                    }
                 }
-                BackendEvent::StreamCancelled { .. } => {
+                BackendEvent::StreamCancelled { request_id, .. } => {
                     if self.conversation.apply_event(&ev) {
                         self.connection = ConnectionState::Ready;
                         self.status_notice =
                             Some("Generation cancelled via Dreadnought stream abort.".to_string());
                         changed = true;
                     }
+                    if matches!(self.bench.phase, BenchPhase::InFlight { request_id: id } if id == *request_id)
+                    {
+                        self.bench.phase = BenchPhase::Terminal {
+                            request_id: *request_id,
+                            error: Some("Stream cancelled".to_string()),
+                        };
+                    }
                 }
-                BackendEvent::StreamFailed { error, .. } => {
+                BackendEvent::StreamFailed {
+                    request_id, error, ..
+                } => {
                     if self.conversation.apply_event(&ev) {
                         self.connection = if is_connection_failure(error) {
                             ConnectionState::Error(error.clone())
@@ -670,6 +776,13 @@ impl ClaraGpuiApp {
                         };
                         self.status_notice = Some(format!("Inference error: {error}"));
                         changed = true;
+                    }
+                    if matches!(self.bench.phase, BenchPhase::InFlight { request_id: id } if id == *request_id)
+                    {
+                        self.bench.phase = BenchPhase::Terminal {
+                            request_id: *request_id,
+                            error: Some(error.clone()),
+                        };
                     }
                 }
                 BackendEvent::AutonomySnapshot {
@@ -693,6 +806,24 @@ impl ClaraGpuiApp {
                     self.autonomy_last_activity.clone_from(summary);
                     changed = true;
                 }
+                BackendEvent::SessionRestored { session, turns } => {
+                    self.conversation
+                        .restore_from_session(session.as_ref(), turns.clone());
+                    should_scroll = true;
+                    changed = true;
+                }
+                BackendEvent::DiagnosticsHistoryLoaded { .. }
+                | BackendEvent::DiagnosticsStarted { .. }
+                | BackendEvent::DiagnosticsProgress { .. }
+                | BackendEvent::DiagnosticsFinished { .. }
+                | BackendEvent::DiagnosticsFailed { .. }
+                | BackendEvent::RepairPreviewed { .. }
+                | BackendEvent::RepairApplied { .. }
+                | BackendEvent::DiagnosticReportExported { .. } => {
+                    if self.diagnostics.apply_event(&ev) {
+                        changed = true;
+                    }
+                }
             }
         }
 
@@ -702,6 +833,106 @@ impl ClaraGpuiApp {
         if changed {
             cx.notify();
         }
+        if matches!(self.bench.phase, BenchPhase::WaitingForReady)
+            && matches!(self.connection, ConnectionState::Ready)
+        {
+            self.bench_submit_prompt(cx);
+        }
+        self.maybe_finish_bench(cx);
+    }
+
+    fn bench_submit_prompt(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.bench.phase, BenchPhase::WaitingForReady) {
+            return;
+        }
+        match self.send_prompt_text(BENCH_FIRST_RENDER_PROMPT, cx) {
+            Ok(req_id) => {
+                self.bench.phase = BenchPhase::InFlight { request_id: req_id };
+            }
+            Err(err) => {
+                eprintln!("bench-first-render failed to submit prompt: {err:?}");
+                self.bench.phase = BenchPhase::Finished;
+                cx.quit();
+            }
+        }
+    }
+
+    fn tick_bench(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.bench.phase,
+            BenchPhase::Disabled | BenchPhase::Finished
+        ) {
+            return;
+        }
+        if self.bench.started_at.elapsed() >= BENCH_FIRST_RENDER_TIMEOUT {
+            eprintln!(
+                "bench-first-render timed out after {}s",
+                BENCH_FIRST_RENDER_TIMEOUT.as_secs()
+            );
+            self.bench.phase = BenchPhase::Finished;
+            cx.quit();
+        }
+    }
+
+    fn maybe_finish_bench(&mut self, cx: &mut Context<Self>) {
+        let BenchPhase::Terminal { request_id, error } = &self.bench.phase else {
+            return;
+        };
+        let req_id = *request_id;
+        if self.conversation.pending_first_paint_request_id() == Some(req_id) {
+            return;
+        }
+        let error = error.clone();
+        if let Some(msg) = self.conversation.assistant_message(req_id) {
+            if let Some(first_rendered_text_ms) = msg.first_rendered_text_ms {
+                let payload = serde_json::json!({
+                    "first_rendered_text_ms": first_rendered_text_ms,
+                    "user_ttft_ms": msg.ttft_ms,
+                    "total_ms": msg.total_ms,
+                    "completion_tokens": msg.tokens_generated,
+                });
+                println!("{payload}");
+                if let Some(err) = &error {
+                    eprintln!("bench-first-render failed: {err}");
+                } else {
+                    self.bench.succeeded.store(true, Ordering::SeqCst);
+                }
+                self.bench.phase = BenchPhase::Finished;
+                cx.quit();
+                return;
+            }
+        }
+        if let Some(err) = &error {
+            eprintln!("bench-first-render failed before first rendered text: {err}");
+        } else {
+            eprintln!("bench-first-render completed without rendered assistant text");
+        }
+        self.bench.phase = BenchPhase::Finished;
+        cx.quit();
+    }
+
+    fn schedule_first_paint_if_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(req_id) = self.conversation.pending_first_paint_request_id() else {
+            return;
+        };
+        if self.scheduled_first_paint_request_id == Some(req_id) {
+            return;
+        }
+        self.scheduled_first_paint_request_id = Some(req_id);
+        cx.on_next_frame(window, move |this, _window, cx| {
+            if this.scheduled_first_paint_request_id == Some(req_id) {
+                this.scheduled_first_paint_request_id = None;
+            }
+            if let Some(ms) = this.conversation.mark_first_frame_painted(req_id) {
+                tracing::info!(
+                    request_id = req_id,
+                    first_rendered_text_ms = ms,
+                    "gpui first rendered text"
+                );
+                cx.notify();
+            }
+            this.maybe_finish_bench(cx);
+        });
     }
 
     fn update_pin_state(&mut self) {
@@ -712,6 +943,49 @@ impl ClaraGpuiApp {
         }
         let cur_y = self.transcript_scroll.offset().y;
         self.pinned_to_bottom = (cur_y + max_y).abs() <= px(28.0);
+    }
+
+    fn send_prompt_text(
+        &mut self,
+        draft: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<u64, SendRejected> {
+        let mut assembled_chat_prompt = self
+            .core_config
+            .persona
+            .assemble_chat_system_prompt(&self.core_config.persona_name);
+        if let Some(directive) = self.ui_prefs.reasoning_effort.prompt_directive() {
+            assembled_chat_prompt.push_str("\n\n");
+            assembled_chat_prompt.push_str(directive);
+        }
+        let (request_id, _messages) =
+            self.conversation
+                .begin_send(draft, &assembled_chat_prompt, self.emergency_stopped)?;
+        let content = draft.trim().to_string();
+        let session_id = self.conversation.current_session_id;
+        let fresh_context = self.conversation.fresh_context;
+        self.connection = ConnectionState::Generating;
+        self.status_notice = None;
+        self.pinned_to_bottom = true;
+        self.transcript_scroll.scroll_to_bottom();
+
+        if !self.send_backend(BackendCommand::SendChat {
+            session_id,
+            request_id,
+            content,
+            max_tokens: self.ui_prefs.reasoning_effort.max_tokens(),
+            temperature: 0.4,
+            fresh_context,
+        }) {
+            let _ = self.conversation.apply_event(&BackendEvent::StreamFailed {
+                request_id,
+                error: "Backend command queue full".to_string(),
+                had_partial_output: false,
+            });
+            self.connection = ConnectionState::Error("Queue saturated".to_string());
+        }
+        cx.notify();
+        Ok(request_id)
     }
 
     fn submit_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -726,47 +1000,10 @@ impl ClaraGpuiApp {
             return;
         }
 
-        let mut assembled_chat_prompt = self
-            .core_config
-            .persona
-            .assemble_chat_system_prompt(&self.core_config.persona_name);
-        if let Some(directive) = self.ui_prefs.reasoning_effort.prompt_directive() {
-            assembled_chat_prompt.push_str("\n\n");
-            assembled_chat_prompt.push_str(directive);
-        }
-        match self
-            .conversation
-            .begin_send(&draft, &assembled_chat_prompt, self.emergency_stopped)
-        {
-            Ok((request_id, messages)) => {
+        match self.send_prompt_text(&draft, cx) {
+            Ok(_request_id) => {
                 self.composer_state
                     .update(cx, |s, cx| s.set_value("", window, cx));
-                self.connection = ConnectionState::Generating;
-                self.status_notice = None;
-                self.pinned_to_bottom = true;
-                self.transcript_scroll.scroll_to_bottom();
-
-                let model = self
-                    .active_model_id
-                    .clone()
-                    .or_else(|| self.core_config.inference.default_model.clone())
-                    .unwrap_or_else(|| "default".to_string());
-
-                if !self.send_backend(BackendCommand::SendChat {
-                    request_id,
-                    model,
-                    messages,
-                    max_tokens: self.ui_prefs.reasoning_effort.max_tokens(),
-                    temperature: 0.4,
-                }) {
-                    let _ = self.conversation.apply_event(&BackendEvent::StreamFailed {
-                        request_id,
-                        error: "Backend command queue full".to_string(),
-                        had_partial_output: false,
-                    });
-                    self.connection = ConnectionState::Error("Queue saturated".to_string());
-                }
-                cx.notify();
             }
             Err(SendRejected::EmptyDraft) => {}
             Err(SendRejected::RequestAlreadyInFlight) => {
@@ -1116,6 +1353,9 @@ impl ClaraGpuiApp {
         };
         if let Some(ttft) = msg.ttft_ms {
             let _ = write!(meta, " · TTFT {ttft:.0} ms");
+        }
+        if let Some(first_render) = msg.first_rendered_text_ms {
+            let _ = write!(meta, " · Rendered {first_render:.0} ms");
         }
         if let Some(toks) = msg.tokens_generated {
             if toks > 0 {
@@ -1474,6 +1714,7 @@ impl ClaraGpuiApp {
                         cx.listener(|this, _, _, cx| {
                             this.send_backend(BackendCommand::RefreshHealth);
                             this.send_backend(BackendCommand::RefreshResources);
+                            this.send_backend(BackendCommand::RestoreSession);
                             if let Some(ref mut model) = this.ui_model {
                                 if let Err(err) = refresh_ui_model_stores(model) {
                                     this.status_notice = Some(format!("Refresh failed: {err}"));
@@ -1485,11 +1726,26 @@ impl ClaraGpuiApp {
                         }),
                     ))
                     .child(
-                        Button::new("clear-chat-btn")
-                            .label("Clear Session")
+                        Button::new("new-session-btn")
+                            .label("New Session")
                             .disabled(is_generating)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.conversation.clear_session();
+                                this.send_backend(BackendCommand::NewSession {
+                                    title: None,
+                                    fresh_context: false,
+                                });
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("fresh-session-btn")
+                            .label("Fresh Context")
+                            .disabled(is_generating)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.send_backend(BackendCommand::NewSession {
+                                    title: None,
+                                    fresh_context: true,
+                                });
                                 cx.notify();
                             })),
                     )
@@ -1835,8 +2091,10 @@ impl ClaraGpuiApp {
                             .map(|(idx, proj)| {
                                 let proj_id_toggle = proj.id.clone();
                                 let proj_id_stop = proj.id.clone();
+                                let proj_id_resume = proj.id.clone();
                                 let is_expanded = self.expanded_project_details.contains(&proj.id);
                                 let can_stop = proj.status == "Active";
+                                let can_resume = proj.status == "Stopped";
                                 let mut card = div()
                                     .px_3()
                                     .py_3()
@@ -1927,6 +2185,24 @@ impl ClaraGpuiApp {
                                                                         this.send_backend(
                                                                     BackendCommand::StopProject(
                                                                         proj_id_stop.clone(),
+                                                                    ),
+                                                                );
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(can_resume, |el| {
+                                                        el.child(
+                                                            Button::new(("proj-resume-btn", idx))
+                                                                .xsmall()
+                                                                .primary()
+                                                                .label("Resume Project")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.send_backend(
+                                                                    BackendCommand::ResumeProject(
+                                                                        proj_id_resume.clone(),
                                                                     ),
                                                                 );
                                                                         cx.notify();
@@ -2708,6 +2984,968 @@ impl ClaraGpuiApp {
             )
     }
 
+    fn effective_diagnostics_source_root(&self, cx: &Context<Self>) -> Option<PathBuf> {
+        let raw = self.diagnostics_source_input.read(cx).value().to_string();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    }
+
+    fn start_diagnostics_run(&mut self, profile: RunProfile, cx: &mut Context<Self>) {
+        let source_root = self.effective_diagnostics_source_root(cx);
+        self.diagnostics.source_root.clone_from(&source_root);
+        let run_id = uuid::Uuid::now_v7().to_string();
+        if !self.diagnostics.begin_run(run_id.clone(), profile) {
+            self.diagnostics.status_message =
+                Some("A diagnostic run is already in progress.".to_string());
+            cx.notify();
+            return;
+        }
+        let selected_checks = if profile == RunProfile::Selected {
+            self.diagnostics.selected_checks.clone()
+        } else {
+            Vec::new()
+        };
+        if !self.send_backend(BackendCommand::StartDiagnostics {
+            run_id,
+            profile,
+            source_root,
+            selected_checks,
+        }) {
+            self.diagnostics.is_running = false;
+            self.diagnostics.active_run_id = None;
+            self.diagnostics.status_message =
+                Some("Backend unavailable; could not start diagnostics.".to_string());
+        }
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_maintenance_tab(
+        &self,
+        p: VictorianPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let diag = &self.diagnostics;
+        let is_running = diag.is_running;
+        let has_selected = !diag.selected_checks.is_empty();
+        let has_latest = diag.latest_run.is_some();
+
+        div()
+            .flex_1()
+            .w_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_family(VICTORIAN_TITLE_FAMILY)
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(p.deep_green)
+                            .child("Maintenance & Repair"),
+                    )
+                    .child(div().text_xs().text_color(p.muted_green).child(
+                        if diag.source_root.is_some() {
+                            "Source checkout detected"
+                        } else {
+                            "Installed-only mode (no source_root)"
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.deep_green)
+                            .child("Source Root:"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.diagnostics_source_input)),
+                    )
+                    .child(
+                        Button::new("diag-apply-source-root")
+                            .small()
+                            .label("Reload Scope")
+                            .disabled(is_running)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let root = this.effective_diagnostics_source_root(cx);
+                                this.diagnostics.source_root.clone_from(&root);
+                                this.send_backend(BackendCommand::LoadDiagnosticsHistory {
+                                    source_root: root,
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(self.render_maintenance_summary_card(p))
+            .child(self.render_maintenance_action_bar(p, is_running, has_selected, has_latest, cx))
+            .when(is_running || !diag.live_log.is_empty(), |d| {
+                d.child(self.render_maintenance_progress_card(p))
+            })
+            .child(self.render_maintenance_checks_section(p, cx))
+            .child(self.render_maintenance_repairs_section(p, cx))
+            .child(self.render_maintenance_history_section(p, cx))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_maintenance_summary_card(&self, p: VictorianPalette) -> gpui::Div {
+        let diag = &self.diagnostics;
+        let stale = diag.is_latest_run_stale(None);
+        let source_status = diag.source_root.as_ref().map_or_else(
+            || "Installed-only (source checks blocked/skipped)".to_string(),
+            |sr| format!("Source root: {}", sr.display()),
+        );
+
+        let mut card = div()
+            .p_4()
+            .rounded_md()
+            .bg(p.parchment)
+            .border_1()
+            .border_color(p.muted_green)
+            .flex()
+            .flex_col()
+            .gap_2();
+
+        if let Some(ref run) = diag.latest_run {
+            let passed = run
+                .results
+                .iter()
+                .filter(|r| r.outcome == CheckOutcome::Pass)
+                .count();
+            let failed = run
+                .results
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.outcome,
+                        CheckOutcome::Fail | CheckOutcome::Error | CheckOutcome::TimedOut
+                    )
+                })
+                .count();
+            let warnings = run
+                .results
+                .iter()
+                .filter(|r| r.outcome == CheckOutcome::Warning)
+                .count();
+            let blocked = run
+                .results
+                .iter()
+                .filter(|r| matches!(r.outcome, CheckOutcome::Blocked | CheckOutcome::NotRun))
+                .count();
+            let age_secs = (Utc::now() - run.ended_at.unwrap_or(run.started_at))
+                .num_seconds()
+                .max(0);
+            let age_label = if age_secs < 60 {
+                format!("{age_secs}s ago")
+            } else if age_secs < 3600 {
+                format!("{}m ago", age_secs / 60)
+            } else {
+                format!("{}h ago", age_secs / 3600)
+            };
+            let agg_color = match run.aggregate {
+                RunAggregate::Passed => p.deep_green,
+                RunAggregate::PassedWithWarnings | RunAggregate::Incomplete => p.warn_amber,
+                RunAggregate::Failed | RunAggregate::Cancelled => p.error_crimson,
+            };
+
+            card = card
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(agg_color)
+                                .child(format!("Latest Run: {} ({})", run.aggregate, run.profile)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted_green)
+                                .child(format!("Age: {age_label} | Elapsed: {} ms", run.elapsed_ms)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.deep_green)
+                        .child(format!(
+                            "Counts: {passed} passed, {failed} failed, {warnings} warnings, {blocked} blocked / {} planned",
+                            run.planned_checks.len()
+                        )),
+                )
+                .child(div().text_xs().text_color(p.muted_green).child(source_status))
+                .when(stale, |d| {
+                    d.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(p.cream)
+                            .border_1()
+                            .border_color(p.warn_amber)
+                            .text_xs()
+                            .text_color(p.warn_amber)
+                            .child("Stale warning: latest run differs from current source root or was interrupted."),
+                    )
+                });
+        } else {
+            card = card
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.deep_green)
+                        .child("No diagnostic runs recorded yet."),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.muted_green)
+                        .child(source_status),
+                );
+        }
+
+        if let Some(ref msg) = diag.status_message {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(p.deep_green)
+                    .child(format!("Status: {msg}")),
+            );
+        }
+
+        card
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_maintenance_action_bar(
+        &self,
+        p: VictorianPalette,
+        is_running: bool,
+        has_selected: bool,
+        has_latest: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .p_3()
+            .rounded_md()
+            .bg(p.parchment)
+            .border_1()
+            .border_color(p.muted_green)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new("diag-quick-check")
+                    .small()
+                    .primary()
+                    .label("Quick Check")
+                    .disabled(is_running)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_diagnostics_run(RunProfile::QuickCheck, cx);
+                    })),
+            )
+            .child(
+                Button::new("diag-offline-tests")
+                    .small()
+                    .label("Offline Tests")
+                    .disabled(is_running)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_diagnostics_run(RunProfile::OfflineTests, cx);
+                    })),
+            )
+            .child(
+                Button::new("diag-full-test")
+                    .small()
+                    .label("Run Full Test")
+                    .disabled(is_running)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_diagnostics_run(RunProfile::FullTest, cx);
+                    })),
+            )
+            .child(
+                Button::new("diag-performance")
+                    .small()
+                    .label("Performance")
+                    .disabled(is_running)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_diagnostics_run(RunProfile::Performance, cx);
+                    })),
+            )
+            .child(
+                Button::new("diag-run-selected")
+                    .small()
+                    .label("Run Selected")
+                    .disabled(is_running || !has_selected)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_diagnostics_run(RunProfile::Selected, cx);
+                    })),
+            )
+            .child(
+                Button::new("diag-rerun-failed")
+                    .small()
+                    .label("Rerun Failed")
+                    .disabled(is_running || !has_latest)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let Some(prior_run_id) = this
+                            .diagnostics
+                            .latest_run
+                            .as_ref()
+                            .map(|r| r.run_id.clone())
+                        else {
+                            return;
+                        };
+                        let source_root = this.effective_diagnostics_source_root(cx);
+                        this.diagnostics.source_root.clone_from(&source_root);
+                        let run_id = uuid::Uuid::now_v7().to_string();
+                        if !this
+                            .diagnostics
+                            .begin_run(run_id.clone(), RunProfile::RerunFailures)
+                        {
+                            return;
+                        }
+                        this.send_backend(BackendCommand::RerunFailedDiagnostics {
+                            run_id,
+                            prior_run_id,
+                            source_root,
+                        });
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("diag-cancel")
+                    .small()
+                    .danger()
+                    .label("Cancel")
+                    .disabled(!is_running || self.diagnostics.is_cancelling)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(ref run_id) = this.diagnostics.active_run_id {
+                            this.diagnostics.is_cancelling = true;
+                            this.diagnostics.status_message =
+                                Some("Cancelling diagnostic run...".to_string());
+                            this.send_backend(BackendCommand::CancelDiagnostics {
+                                run_id: run_id.clone(),
+                            });
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                Button::new("diag-export-md")
+                    .small()
+                    .label("Export Markdown")
+                    .disabled(!has_latest)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(ref run) = this.diagnostics.latest_run {
+                            this.send_backend(BackendCommand::ExportDiagnosticReport {
+                                run_id: run.run_id.clone(),
+                                format: ExportFormat::Markdown,
+                            });
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                Button::new("diag-export-json")
+                    .small()
+                    .label("Export JSON")
+                    .disabled(!has_latest)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(ref run) = this.diagnostics.latest_run {
+                            this.send_backend(BackendCommand::ExportDiagnosticReport {
+                                run_id: run.run_id.clone(),
+                                format: ExportFormat::Json,
+                            });
+                            cx.notify();
+                        }
+                    })),
+            )
+    }
+
+    fn render_maintenance_progress_card(&self, p: VictorianPalette) -> gpui::Div {
+        let diag = &self.diagnostics;
+        let current = diag.current_check.as_deref().unwrap_or("Preparing...");
+        div()
+            .p_3()
+            .rounded_md()
+            .bg(p.parchment)
+            .border_1()
+            .border_color(p.muted_green)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div().flex().items_center().justify_between().child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(p.deep_green)
+                        .child(format!(
+                            "Progress: {} / {} | Current: {current}",
+                            diag.progress_completed, diag.progress_total
+                        )),
+                ),
+            )
+            .when(!diag.live_log.is_empty(), |d| {
+                d.child(
+                    div()
+                        .max_h(px(140.0))
+                        .p_2()
+                        .rounded_sm()
+                        .bg(p.cream)
+                        .border_1()
+                        .border_color(p.muted_green)
+                        .overflow_y_scrollbar()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .children(diag.live_log.iter().map(|line| {
+                            div().text_xs().text_color(p.deep_green).child(line.clone())
+                        })),
+                )
+            })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_maintenance_checks_section(
+        &self,
+        p: VictorianPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let diag = &self.diagnostics;
+        let results: &[clara_diagnostics::CheckResult] = if diag.is_running {
+            &diag.live_results
+        } else if let Some(ref run) = diag.latest_run {
+            &run.results
+        } else {
+            &[]
+        };
+
+        let mut section = div().flex().flex_col().gap_2().child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(p.deep_green)
+                .child(format!(
+                    "Checks & Subsystems ({} results, {} selected)",
+                    results.len(),
+                    diag.selected_checks.len()
+                )),
+        );
+
+        if results.is_empty() && diag.manifest.is_empty() {
+            return section.child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted_green)
+                    .child("No checks loaded yet."),
+            );
+        }
+
+        if results.is_empty() {
+            for (idx, def) in diag.manifest.iter().enumerate() {
+                let check_id = def.id.clone();
+                let is_checked = diag.selected_checks.contains(&check_id);
+                let toggle_id = check_id.clone();
+                section = section.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(p.parchment)
+                        .border_1()
+                        .border_color(p.muted_green)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Checkbox::new(("diag-sel-def", idx))
+                                        .checked(is_checked)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(pos) = this
+                                                .diagnostics
+                                                .selected_checks
+                                                .iter()
+                                                .position(|id| id == &toggle_id)
+                                            {
+                                                this.diagnostics.selected_checks.remove(pos);
+                                            } else {
+                                                this.diagnostics
+                                                    .selected_checks
+                                                    .push(toggle_id.clone());
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(p.deep_green)
+                                        .child(format!("[{}] {}", def.subsystem, def.id)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted_green)
+                                        .child(def.description.clone()),
+                                ),
+                        ),
+                );
+            }
+            return section;
+        }
+
+        for (idx, res) in results.iter().enumerate() {
+            let check_id = res.check_id.clone();
+            let is_checked = diag.selected_checks.contains(&check_id);
+            let is_expanded = diag.expanded_check_id.as_deref() == Some(check_id.as_str());
+            let toggle_sel_id = check_id.clone();
+            let toggle_exp_id = check_id.clone();
+            let outcome_color = match res.outcome {
+                CheckOutcome::Pass => p.deep_green,
+                CheckOutcome::Warning => p.warn_amber,
+                CheckOutcome::Fail | CheckOutcome::Error | CheckOutcome::TimedOut => {
+                    p.error_crimson
+                }
+                _ => p.muted_green,
+            };
+
+            let mut card = div()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(p.parchment)
+                .border_1()
+                .border_color(p.muted_green)
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Checkbox::new(("diag-sel-res", idx))
+                                        .checked(is_checked)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(pos) = this
+                                                .diagnostics
+                                                .selected_checks
+                                                .iter()
+                                                .position(|id| id == &toggle_sel_id)
+                                            {
+                                                this.diagnostics.selected_checks.remove(pos);
+                                            } else {
+                                                this.diagnostics
+                                                    .selected_checks
+                                                    .push(toggle_sel_id.clone());
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(outcome_color)
+                                        .child(format!("[{}]", res.outcome)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(p.deep_green)
+                                        .child(res.check_id.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted_green)
+                                        .child(format!("{} ms", res.duration_ms)),
+                                ),
+                        )
+                        .child(
+                            Button::new(("diag-expand", idx))
+                                .xsmall()
+                                .label(if is_expanded { "Collapse" } else { "Details" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.diagnostics.expanded_check_id.as_deref()
+                                        == Some(toggle_exp_id.as_str())
+                                    {
+                                        this.diagnostics.expanded_check_id = None;
+                                    } else {
+                                        this.diagnostics.expanded_check_id =
+                                            Some(toggle_exp_id.clone());
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+
+            if is_expanded {
+                card = card.child(
+                    div()
+                        .mt_1()
+                        .p_2()
+                        .rounded_sm()
+                        .bg(p.cream)
+                        .border_1()
+                        .border_color(p.muted_green)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.deep_green)
+                                .child(format!("Observed: {}", res.observed)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted_green)
+                                .child(format!("Expected: {}", res.expected)),
+                        )
+                        .child(div().text_xs().text_color(p.muted_green).child(format!(
+                            "Evidence: {:?} | Duration: {} ms",
+                            res.evidence_kind, res.duration_ms
+                        )))
+                        .when_some(res.next_action.clone(), |d, next| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.warn_amber)
+                                    .child(format!("Next action: {next}")),
+                            )
+                        })
+                        .when(!res.redacted_output.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.deep_green)
+                                    .child(format!("Output: {}", res.redacted_output)),
+                            )
+                        }),
+                );
+            }
+            section = section.child(card);
+        }
+
+        section
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_maintenance_repairs_section(
+        &self,
+        p: VictorianPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let diag = &self.diagnostics;
+        let has_source = diag.source_root.is_some();
+
+        let mut section = div().flex().flex_col().gap_2().child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(p.deep_green)
+                .child("Maintenance & Repair Actions"),
+        );
+
+        for (idx, desc) in diag.available_actions.iter().enumerate() {
+            let applicable = !desc.requires_source || has_source;
+            let action = desc.action;
+            section = section.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(p.parchment)
+                    .border_1()
+                    .border_color(p.muted_green)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(p.deep_green)
+                                            .child(desc.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if applicable {
+                                                p.deep_green
+                                            } else {
+                                                p.warn_amber
+                                            })
+                                            .child(if applicable {
+                                                "Applicable"
+                                            } else {
+                                                "Requires source_root"
+                                            }),
+                                    )
+                                    .child(div().text_xs().text_color(p.muted_green).child(
+                                        if desc.mutates_state {
+                                            "Mutates state"
+                                        } else {
+                                            "Read-only"
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted_green)
+                                    .child(desc.description.clone()),
+                            ),
+                    )
+                    .child(
+                        Button::new(("repair-preview", idx))
+                            .small()
+                            .label("Preview")
+                            .disabled(!applicable)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let source_root = this.effective_diagnostics_source_root(cx);
+                                this.send_backend(BackendCommand::PreviewRepair {
+                                    action,
+                                    finding_id: None,
+                                    source_root,
+                                    target_arg: None,
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        if let Some(ref plan) = diag.pending_plan {
+            let plan_id = plan.plan_id.clone();
+            let backup_text = plan.preserved_backup_path.as_ref().map_or_else(
+                || "Created on apply".to_string(),
+                |b| b.display().to_string(),
+            );
+            section = section.child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(p.cream)
+                    .border_1()
+                    .border_color(p.warn_amber)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(p.deep_green)
+                            .child(format!("Repair Plan Preview: {}", plan.proposed_summary)),
+                    )
+                    .child(div().text_xs().text_color(p.muted_green).child(format!(
+                        "Target: {} | Backup: {}",
+                        plan.target_path.display(),
+                        backup_text
+                    )))
+                    .children(plan.effects.iter().map(|eff| {
+                        div()
+                            .text_xs()
+                            .text_color(p.deep_green)
+                            .child(format!("• {eff}"))
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("repair-apply-btn")
+                                    .small()
+                                    .primary()
+                                    .label("Apply Repair")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let source_root =
+                                            this.effective_diagnostics_source_root(cx);
+                                        this.send_backend(BackendCommand::ApplyRepair {
+                                            plan_id: plan_id.clone(),
+                                            source_root,
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("repair-dismiss-btn")
+                                    .small()
+                                    .ghost()
+                                    .label("Dismiss")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.diagnostics.pending_plan = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        if !diag.repair_history.is_empty() {
+            section = section
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(p.deep_green)
+                        .child("Recent Repair History"),
+                )
+                .children(diag.repair_history.iter().take(10).map(|outcome| {
+                    let status_color = match outcome.status {
+                        RepairPlanStatus::Repaired | RepairPlanStatus::Applied => p.deep_green,
+                        RepairPlanStatus::Failed
+                        | RepairPlanStatus::RolledBack
+                        | RepairPlanStatus::ConflictDetected => p.error_crimson,
+                        RepairPlanStatus::Planned => p.muted_green,
+                    };
+                    div()
+                        .px_3()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(p.parchment)
+                        .border_1()
+                        .border_color(p.muted_green)
+                        .text_xs()
+                        .text_color(status_color)
+                        .child(format!(
+                            "[{:?}] {}: {}",
+                            outcome.status,
+                            outcome.plan.action.as_str(),
+                            outcome.message
+                        ))
+                }));
+        }
+
+        section
+    }
+
+    fn render_maintenance_history_section(
+        &self,
+        p: VictorianPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let diag = &self.diagnostics;
+        let mut section = div().flex().flex_col().gap_2().child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(p.deep_green)
+                .child(format!(
+                    "Past Diagnostic Runs ({})",
+                    diag.history_runs.len()
+                )),
+        );
+
+        if diag.history_runs.is_empty() {
+            return section.child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted_green)
+                    .child("No past runs found in DiagnosticsStore."),
+            );
+        }
+
+        for (idx, run) in diag.history_runs.iter().take(20).enumerate() {
+            let passed = run
+                .results
+                .iter()
+                .filter(|r| r.outcome == CheckOutcome::Pass)
+                .count();
+            let run_clone = run.clone();
+            section = section.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(p.parchment)
+                    .border_1()
+                    .border_color(p.muted_green)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_xs().text_color(p.deep_green).child(format!(
+                        "{} | {} | {} | {passed}/{} passed | {} ms",
+                        run.started_at.format("%Y-%m-%d %H:%M UTC"),
+                        run.profile,
+                        run.aggregate,
+                        run.planned_checks.len(),
+                        run.elapsed_ms
+                    )))
+                    .child(
+                        Button::new(("diag-view-run", idx))
+                            .xsmall()
+                            .label("Inspect")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.diagnostics.latest_run = Some(run_clone.clone());
+                                this.diagnostics.expanded_check_id = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        section
+    }
+
     fn render_composer(
         &self,
         is_generating: bool,
@@ -2805,6 +4043,7 @@ impl Render for ClaraGpuiApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = VictorianPalette::light();
         self.update_pin_state();
+        self.schedule_first_paint_if_pending(window, cx);
 
         // Restore draft into composer if a pre-stream failure returned it.
         if let Some(restored) = self.conversation.pending_restored_draft.take() {
@@ -2868,6 +4107,7 @@ impl Render for ClaraGpuiApp {
             DesktopTab::Memory => main_col.child(self.render_memory_tab(p, cx)),
             DesktopTab::Observatory => main_col.child(self.render_observatory_tab(p)),
             DesktopTab::Permissions => main_col.child(self.render_permissions_tab(p, cx)),
+            DesktopTab::Maintenance => main_col.child(self.render_maintenance_tab(p, cx)),
         };
 
         div()

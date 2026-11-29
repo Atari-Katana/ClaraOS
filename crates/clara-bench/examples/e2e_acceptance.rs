@@ -109,13 +109,17 @@ async fn main() {
     .unwrap();
     let interests = curiosity.form_interests_from_memory_gaps(now).unwrap();
     let interest = &interests[0];
+    let mut prev_tokens = {
+        let (pt, ct) = sched.token_totals();
+        pt + ct
+    };
     obs.record(NewObservation {
         recorded_at: now,
         origin: BehaviorOrigin::AutonomousChoice,
         category: ObservationCategory::InterestFormation,
         actor: Actor::Clara,
         summary: format!("Discovered interest: {}", interest.title),
-        tokens_cost: 0,
+        tokens_cost: prev_tokens,
     })
     .unwrap();
 
@@ -251,13 +255,17 @@ async fn main() {
         .await
         .unwrap();
     assert!(!reply.is_empty());
+    let (pt1, ct1) = sched.token_totals();
+    let total_tokens_1 = pt1 + ct1;
+    let turn_tokens_cost = total_tokens_1.saturating_sub(prev_tokens);
+    prev_tokens = total_tokens_1;
     obs.record(NewObservation {
         recorded_at: Utc::now(),
         origin: BehaviorOrigin::UserIntervention,
         category: ObservationCategory::UserIntervention,
         actor: Actor::User,
         summary: "User conversation interrupted & resumed project cleanly".into(),
-        tokens_cost: 0,
+        tokens_cost: turn_tokens_cost,
     })
     .unwrap();
 
@@ -272,6 +280,8 @@ async fn main() {
     let artifacts = proj_mgr.list_artifacts(proj.id).unwrap();
     assert_eq!(artifacts.len(), 2);
 
+    let (pt2, ct2) = sched.token_totals();
+    let step2_tokens_cost = (pt2 + ct2).saturating_sub(prev_tokens);
     obs.record(NewObservation {
         recorded_at: Utc::now(),
         origin: BehaviorOrigin::AutonomousChoice,
@@ -282,7 +292,7 @@ async fn main() {
             proj.id,
             artifacts.len()
         ),
-        tokens_cost: 0,
+        tokens_cost: step2_tokens_cost,
     })
     .unwrap();
 

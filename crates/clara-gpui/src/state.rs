@@ -6,7 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
+use clara_conversation::{SessionRecord, TurnRecord, TurnStatus};
+use clara_core::temporal::RecordId;
 use clara_core::{ClaraConfig, ClaraPaths};
+#[allow(unused_imports)]
+use clara_diagnostics::{
+    CheckDefinition, CheckOutcome, CheckResult, DiagnosticProgressEvent, DiagnosticRunRecord,
+    ExportFormat, RepairActionKind, RepairDescriptor, RepairOutcome, RepairPlan, RunAggregate,
+    RunProfile,
+};
 use clara_governor::AutonomyControlState;
 use clara_inference::ChatMessage;
 use clara_supervisor::LifecycleState;
@@ -85,6 +93,7 @@ pub struct TranscriptMessage {
     pub status: MessageStatus,
     pub timestamp: DateTime<Utc>,
     pub ttft_ms: Option<f64>,
+    pub first_rendered_text_ms: Option<f64>,
     pub total_ms: Option<f64>,
     pub tokens_generated: Option<usize>,
 }
@@ -166,6 +175,48 @@ pub enum BackendEvent {
     LibraryIngested {
         summary: String,
     },
+    SessionRestored {
+        session: Option<SessionRecord>,
+        turns: Vec<TurnRecord>,
+    },
+    DiagnosticsHistoryLoaded {
+        runs: Vec<DiagnosticRunRecord>,
+        repairs: Vec<RepairOutcome>,
+        actions: Vec<RepairDescriptor>,
+        manifest: Vec<CheckDefinition>,
+    },
+    DiagnosticsStarted {
+        run_id: String,
+        profile: RunProfile,
+        planned_total: usize,
+        planned_checks: Vec<String>,
+    },
+    DiagnosticsProgress {
+        run_id: String,
+        completed: usize,
+        total: usize,
+        current_check: Option<String>,
+        result: Option<CheckResult>,
+        log_line: Option<String>,
+    },
+    DiagnosticsFinished {
+        run: DiagnosticRunRecord,
+    },
+    DiagnosticsFailed {
+        run_id: Option<String>,
+        error: String,
+    },
+    RepairPreviewed {
+        plan: RepairPlan,
+    },
+    RepairApplied {
+        outcome: RepairOutcome,
+    },
+    DiagnosticReportExported {
+        run_id: String,
+        path: PathBuf,
+        format: ExportFormat,
+    },
 }
 
 /// Measured host RAM and GPU VRAM telemetry (never fabricated or inferred).
@@ -191,16 +242,273 @@ pub enum SendRejected {
 /// Maximum number of transcript messages retained in a `ConversationState` session.
 pub const MAX_CONVERSATION_MESSAGES: usize = 500;
 
+/// Maximum number of live diagnostic log lines retained in [`DiagnosticsUiState`].
+pub const MAX_DIAGNOSTIC_LOG_LINES: usize = 200;
+
+/// UI state machine for the Maintenance & Repair diagnostics tab.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct DiagnosticsUiState {
+    pub active_run_id: Option<String>,
+    pub selected_profile: RunProfile,
+    pub source_root: Option<PathBuf>,
+    pub selected_checks: Vec<String>,
+    pub expanded_check_id: Option<String>,
+    pub progress_completed: usize,
+    pub progress_total: usize,
+    pub current_check: Option<String>,
+    pub live_log: Vec<String>,
+    pub live_results: Vec<CheckResult>,
+    pub latest_run: Option<DiagnosticRunRecord>,
+    pub history_runs: Vec<DiagnosticRunRecord>,
+    pub repair_history: Vec<RepairOutcome>,
+    pub available_actions: Vec<RepairDescriptor>,
+    pub manifest: Vec<CheckDefinition>,
+    pub pending_plan: Option<RepairPlan>,
+    pub last_repair_outcome: Option<RepairOutcome>,
+    pub status_message: Option<String>,
+    pub is_running: bool,
+    pub is_cancelling: bool,
+}
+
+impl Default for DiagnosticsUiState {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl DiagnosticsUiState {
+    #[must_use]
+    pub fn new(source_root: Option<PathBuf>) -> Self {
+        Self {
+            active_run_id: None,
+            selected_profile: RunProfile::QuickCheck,
+            source_root,
+            selected_checks: Vec::new(),
+            expanded_check_id: None,
+            progress_completed: 0,
+            progress_total: 0,
+            current_check: None,
+            live_log: Vec::new(),
+            live_results: Vec::new(),
+            latest_run: None,
+            history_runs: Vec::new(),
+            repair_history: Vec::new(),
+            available_actions: Vec::new(),
+            manifest: Vec::new(),
+            pending_plan: None,
+            last_repair_outcome: None,
+            status_message: None,
+            is_running: false,
+            is_cancelling: false,
+        }
+    }
+
+    /// Begin a new diagnostic run, returning `false` if one is already active.
+    pub fn begin_run(&mut self, run_id: String, profile: RunProfile) -> bool {
+        if self.is_running || self.active_run_id.is_some() {
+            return false;
+        }
+        self.active_run_id = Some(run_id);
+        self.selected_profile = profile;
+        self.is_running = true;
+        self.is_cancelling = false;
+        self.progress_completed = 0;
+        self.progress_total = 0;
+        self.current_check = None;
+        self.live_log.clear();
+        self.live_results.clear();
+        self.status_message = Some(format!("Starting {profile} diagnostics..."));
+        true
+    }
+
+    /// Append a log line while enforcing the bounded [`MAX_DIAGNOSTIC_LOG_LINES`] cap.
+    pub fn push_log_line(&mut self, line: String) {
+        self.live_log.push(line);
+        if self.live_log.len() > MAX_DIAGNOSTIC_LOG_LINES {
+            let excess = self.live_log.len() - MAX_DIAGNOSTIC_LOG_LINES;
+            self.live_log.drain(..excess);
+        }
+    }
+
+    /// Apply a [`BackendEvent`] to the diagnostics state machine.
+    ///
+    /// Strictly ignores `DiagnosticsStarted`, `DiagnosticsProgress`, `DiagnosticsFinished`,
+    /// and `DiagnosticsFailed` events whose `run_id` does not match `active_run_id` when active.
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_event(&mut self, ev: &BackendEvent) -> bool {
+        match ev {
+            BackendEvent::DiagnosticsHistoryLoaded {
+                runs,
+                repairs,
+                actions,
+                manifest,
+            } => {
+                self.history_runs.clone_from(runs);
+                if self.latest_run.is_none() {
+                    self.latest_run = self.history_runs.first().cloned();
+                }
+                if !repairs.is_empty() {
+                    self.repair_history.clone_from(repairs);
+                }
+                self.available_actions.clone_from(actions);
+                self.manifest.clone_from(manifest);
+                true
+            }
+            BackendEvent::DiagnosticsStarted {
+                run_id,
+                profile,
+                planned_total,
+                planned_checks,
+            } => {
+                if self.active_run_id.as_deref() != Some(run_id.as_str()) {
+                    return false;
+                }
+                self.selected_profile = *profile;
+                self.progress_total = *planned_total;
+                self.progress_completed = 0;
+                self.is_running = true;
+                if !planned_checks.is_empty() {
+                    self.push_log_line(format!("Planned checks: {}", planned_checks.join(", ")));
+                }
+                self.status_message =
+                    Some(format!("Running {profile} ({planned_total} checks)..."));
+                true
+            }
+            BackendEvent::DiagnosticsProgress {
+                run_id,
+                completed,
+                total,
+                current_check,
+                result,
+                log_line,
+            } => {
+                if self.active_run_id.as_deref() != Some(run_id.as_str()) {
+                    return false;
+                }
+                self.progress_completed = *completed;
+                self.progress_total = *total;
+                self.current_check.clone_from(current_check);
+                if let Some(res) = result {
+                    if let Some(existing) = self
+                        .live_results
+                        .iter_mut()
+                        .find(|r| r.check_id == res.check_id)
+                    {
+                        *existing = res.clone();
+                    } else {
+                        self.live_results.push(res.clone());
+                    }
+                }
+                if let Some(line) = log_line {
+                    self.push_log_line(line.clone());
+                }
+                true
+            }
+            BackendEvent::DiagnosticsFinished { run } => {
+                if self.active_run_id.as_deref() != Some(run.run_id.as_str()) {
+                    return false;
+                }
+                self.is_running = false;
+                self.is_cancelling = false;
+                self.active_run_id = None;
+                self.current_check = None;
+                self.progress_completed = run.results.len();
+                self.progress_total = run.planned_checks.len();
+                self.latest_run = Some(run.clone());
+                self.history_runs.retain(|r| r.run_id != run.run_id);
+                self.history_runs.insert(0, run.clone());
+                self.history_runs.truncate(50);
+                self.status_message = Some(format!(
+                    "Diagnostics finished: {} ({} checks)",
+                    run.aggregate,
+                    run.results.len()
+                ));
+                true
+            }
+            BackendEvent::DiagnosticsFailed { run_id, error } => {
+                if let Some(rid) = run_id {
+                    if self.active_run_id.as_deref() != Some(rid.as_str()) {
+                        return false;
+                    }
+                    self.is_running = false;
+                    self.is_cancelling = false;
+                    self.active_run_id = None;
+                    self.current_check = None;
+                } else if self.active_run_id.is_some() {
+                    return false;
+                }
+                self.status_message = Some(format!("Diagnostics error: {error}"));
+                true
+            }
+            BackendEvent::RepairPreviewed { plan } => {
+                self.pending_plan = Some(plan.clone());
+                self.status_message =
+                    Some(format!("Repair preview ready: {}", plan.proposed_summary));
+                true
+            }
+            BackendEvent::RepairApplied { outcome } => {
+                self.pending_plan = None;
+                self.last_repair_outcome = Some(outcome.clone());
+                self.repair_history.insert(0, outcome.clone());
+                self.repair_history.truncate(50);
+                self.status_message =
+                    Some(format!("Repair {:?}: {}", outcome.status, outcome.message));
+                true
+            }
+            BackendEvent::DiagnosticReportExported {
+                run_id,
+                path,
+                format,
+            } => {
+                self.status_message = Some(format!(
+                    "Exported {format:?} report for {run_id} to {}",
+                    path.display()
+                ));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if the latest run is stale relative to current config or source root.
+    #[must_use]
+    pub fn is_latest_run_stale(&self, current_config_hash: Option<&str>) -> bool {
+        let Some(ref run) = self.latest_run else {
+            return false;
+        };
+        if run.stale_reason.is_some() || run.ended_at.is_none() {
+            return true;
+        }
+        if run.source_root != self.source_root {
+            return true;
+        }
+        if let Some(hash) = current_config_hash {
+            if run.config_hash != hash {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Session-only conversation state with request-ID isolation and bounded rendering.
 #[derive(Debug)]
 pub struct ConversationState {
     pub messages: Vec<TranscriptMessage>,
     pub active_request_id: Option<u64>,
+    pub current_session_id: Option<RecordId>,
+    pub current_session_title: Option<String>,
+    pub fresh_context: bool,
     next_id: u64,
     next_request_id: u64,
     pub rendered_limit: usize,
     /// Draft text restored into the composer when a request fails before streaming.
     pub pending_restored_draft: Option<String>,
+    /// Most recently recorded time from submit to first painted assistant frame (ms).
+    pub last_first_rendered_text_ms: Option<f64>,
+    submitted_at: Option<(u64, std::time::Instant)>,
+    first_text_present_pending_paint: Option<u64>,
 }
 
 impl Default for ConversationState {
@@ -215,10 +523,16 @@ impl ConversationState {
         Self {
             messages: Vec::new(),
             active_request_id: None,
+            current_session_id: None,
+            current_session_title: None,
+            fresh_context: false,
             next_id: 1,
             next_request_id: 1,
             rendered_limit: DEFAULT_RENDER_WINDOW,
             pending_restored_draft: None,
+            last_first_rendered_text_ms: None,
+            submitted_at: None,
+            first_text_present_pending_paint: None,
         }
     }
 
@@ -244,6 +558,8 @@ impl ConversationState {
         self.next_request_id = self.next_request_id.saturating_add(1);
         self.active_request_id = Some(req_id);
         self.pending_restored_draft = None;
+        self.submitted_at = Some((req_id, std::time::Instant::now()));
+        self.first_text_present_pending_paint = None;
 
         let now = Utc::now();
         let user_id = self.alloc_id();
@@ -255,6 +571,7 @@ impl ConversationState {
             status: MessageStatus::Complete,
             timestamp: now,
             ttft_ms: None,
+            first_rendered_text_ms: None,
             total_ms: None,
             tokens_generated: None,
         });
@@ -282,6 +599,7 @@ impl ConversationState {
             status: MessageStatus::Streaming,
             timestamp: now,
             ttft_ms: None,
+            first_rendered_text_ms: None,
             total_ms: None,
             tokens_generated: Some(0),
         });
@@ -307,41 +625,13 @@ impl ConversationState {
                 text_delta,
                 tokens_so_far,
                 ttft_ms,
-            } => {
-                if self.active_request_id != Some(*request_id) {
-                    return false;
-                }
-                if let Some(msg) = self.find_assistant_mut(*request_id) {
-                    msg.content.push_str(text_delta);
-                    msg.tokens_generated = Some(*tokens_so_far);
-                    if msg.ttft_ms.is_none() {
-                        msg.ttft_ms = *ttft_ms;
-                    }
-                    return true;
-                }
-                false
-            }
+            } => self.apply_stream_delta(*request_id, text_delta, *tokens_so_far, *ttft_ms),
             BackendEvent::StreamCompleted {
                 request_id,
                 tokens_generated,
                 ttft_ms,
                 total_ms,
-            } => {
-                if self.active_request_id != Some(*request_id) {
-                    return false;
-                }
-                self.active_request_id = None;
-                if let Some(msg) = self.find_assistant_mut(*request_id) {
-                    msg.status = MessageStatus::Complete;
-                    msg.tokens_generated = Some(*tokens_generated);
-                    if msg.ttft_ms.is_none() {
-                        msg.ttft_ms = *ttft_ms;
-                    }
-                    msg.total_ms = Some(*total_ms);
-                    return true;
-                }
-                false
-            }
+            } => self.apply_stream_completed(*request_id, *tokens_generated, *ttft_ms, *total_ms),
             BackendEvent::StreamCancelled {
                 request_id,
                 partial_tokens,
@@ -427,12 +717,172 @@ impl ConversationState {
         self.rendered_limit = self.rendered_limit.saturating_add(RENDER_WINDOW_STEP);
     }
 
-    /// Clear session transcript (only when no request is in flight).
-    pub fn clear_session(&mut self) {
-        if self.active_request_id.is_none() {
-            self.messages.clear();
-            self.rendered_limit = DEFAULT_RENDER_WINDOW;
+    /// Restore transcript and session metadata from a durable `SessionStore` snapshot.
+    /// Interrupted/streaming/pending/cancelled turns are marked honestly as `MessageStatus::Interrupted`.
+    pub fn restore_from_session(
+        &mut self,
+        session: Option<&SessionRecord>,
+        turns: Vec<TurnRecord>,
+    ) {
+        if self.active_request_id.is_some() {
+            return;
         }
+        self.current_session_id = session.as_ref().map(|s| s.id);
+        self.current_session_title = session.as_ref().map(|s| s.title.clone());
+        self.fresh_context = session.as_ref().is_some_and(|s| s.fresh_context);
+        self.messages.clear();
+        self.rendered_limit = DEFAULT_RENDER_WINDOW;
+        self.pending_restored_draft = None;
+
+        for turn in turns {
+            let role = if turn.role == "user" {
+                MessageRole::User
+            } else {
+                MessageRole::Clara
+            };
+            let status = match turn.status {
+                TurnStatus::Completed => MessageStatus::Complete,
+                TurnStatus::Pending
+                | TurnStatus::Streaming
+                | TurnStatus::Interrupted
+                | TurnStatus::Cancelled => MessageStatus::Interrupted,
+                TurnStatus::Failed => MessageStatus::Error("Turn failed".to_string()),
+            };
+            let content = if role == MessageRole::Clara
+                && matches!(status, MessageStatus::Interrupted)
+                && turn.content.trim().is_empty()
+            {
+                "[Interrupted before first token]".to_string()
+            } else {
+                turn.content
+            };
+            let request_id = turn.request_id.parse::<u64>().unwrap_or(0);
+            if request_id >= self.next_request_id {
+                self.next_request_id = request_id.saturating_add(1);
+            }
+            let id = self.alloc_id();
+            let tokens_generated = if role == MessageRole::Clara && turn.completion_tokens > 0 {
+                usize::try_from(turn.completion_tokens).ok()
+            } else {
+                None
+            };
+            self.messages.push(TranscriptMessage {
+                id,
+                request_id,
+                role,
+                content,
+                status,
+                timestamp: turn.updated_at,
+                ttft_ms: turn.ttft_ms,
+                first_rendered_text_ms: None,
+                total_ms: turn.total_ms,
+                tokens_generated,
+            });
+        }
+
+        self.trim_oldest_messages();
+    }
+
+    fn apply_stream_delta(
+        &mut self,
+        request_id: u64,
+        text_delta: &str,
+        tokens_so_far: usize,
+        ttft_ms: Option<f64>,
+    ) -> bool {
+        if self.active_request_id != Some(request_id) {
+            return false;
+        }
+        let mut should_arm = false;
+        let updated = if let Some(msg) = self.find_assistant_mut(request_id) {
+            msg.content.push_str(text_delta);
+            msg.tokens_generated = Some(tokens_so_far);
+            if msg.ttft_ms.is_none() {
+                msg.ttft_ms = ttft_ms;
+            }
+            should_arm = !text_delta.is_empty() && msg.first_rendered_text_ms.is_none();
+            true
+        } else {
+            false
+        };
+        if should_arm {
+            self.arm_pending_first_paint(request_id);
+        }
+        updated
+    }
+
+    fn apply_stream_completed(
+        &mut self,
+        request_id: u64,
+        tokens_generated: usize,
+        ttft_ms: Option<f64>,
+        total_ms: f64,
+    ) -> bool {
+        if self.active_request_id != Some(request_id) {
+            return false;
+        }
+        self.active_request_id = None;
+        let mut should_arm = false;
+        let updated = if let Some(msg) = self.find_assistant_mut(request_id) {
+            msg.status = MessageStatus::Complete;
+            msg.tokens_generated = Some(tokens_generated);
+            if msg.ttft_ms.is_none() {
+                msg.ttft_ms = ttft_ms;
+            }
+            msg.total_ms = Some(total_ms);
+            should_arm = !msg.content.is_empty() && msg.first_rendered_text_ms.is_none();
+            true
+        } else {
+            false
+        };
+        if should_arm {
+            self.arm_pending_first_paint(request_id);
+        }
+        updated
+    }
+
+    fn arm_pending_first_paint(&mut self, request_id: u64) {
+        if self.first_text_present_pending_paint != Some(request_id) {
+            self.first_text_present_pending_paint = Some(request_id);
+        }
+    }
+
+    /// Returns the `request_id` whose assistant text is present in the transcript and awaiting
+    /// its first painted GPUI frame, if any.
+    #[must_use]
+    pub const fn pending_first_paint_request_id(&self) -> Option<u64> {
+        self.first_text_present_pending_paint
+    }
+
+    /// Record the elapsed time from prompt submission to the first GPUI-painted frame containing
+    /// non-empty assistant text for `request_id`. Returns `Some(ms)` at most once per request.
+    pub fn mark_first_frame_painted(&mut self, request_id: u64) -> Option<f64> {
+        let submitted = self
+            .submitted_at
+            .and_then(|(id, instant)| (id == request_id).then_some(instant))?;
+        let msg = self.find_assistant_mut(request_id)?;
+        if msg.content.is_empty() || msg.first_rendered_text_ms.is_some() {
+            if self.first_text_present_pending_paint == Some(request_id) {
+                self.first_text_present_pending_paint = None;
+            }
+            return None;
+        }
+        let elapsed_ms = submitted.elapsed().as_secs_f64() * 1000.0;
+        msg.first_rendered_text_ms = Some(elapsed_ms);
+        self.last_first_rendered_text_ms = Some(elapsed_ms);
+        if self.first_text_present_pending_paint == Some(request_id) {
+            self.first_text_present_pending_paint = None;
+        }
+        Some(elapsed_ms)
+    }
+
+    /// Look up the assistant `TranscriptMessage` for `request_id`.
+    #[must_use]
+    pub fn assistant_message(&self, request_id: u64) -> Option<&TranscriptMessage> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| m.request_id == request_id && m.role == MessageRole::Clara)
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -950,5 +1400,268 @@ mod tests {
         let encoded = toml::to_string_pretty(&high).expect("encode");
         let decoded: UiPreferences = toml::from_str(&encoded).expect("decode");
         assert_eq!(decoded.reasoning_effort, ReasoningEffort::High);
+    }
+
+    #[test]
+    fn restore_from_session_marks_interrupted_turns_honestly_and_tracks_fresh_context() {
+        let mut conv = ConversationState::new();
+        let now = Utc::now();
+        let sid = RecordId::new();
+        let session = SessionRecord {
+            id: sid,
+            title: "Resumed Session".to_string(),
+            status: clara_conversation::SessionStatus::Interrupted,
+            fresh_context: true,
+            latest_seq: 2,
+            last_completed_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let turns = vec![
+            TurnRecord {
+                id: RecordId::new(),
+                session_id: sid,
+                seq: 1,
+                request_id: "41".to_string(),
+                role: "user".to_string(),
+                content: "Hello Clara".to_string(),
+                status: TurnStatus::Completed,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                reasoning_tokens: 0,
+                ttft_ms: None,
+                total_ms: None,
+                model: None,
+                tool_evidence_json: None,
+                created_at: now,
+                updated_at: now,
+            },
+            TurnRecord {
+                id: RecordId::new(),
+                session_id: sid,
+                seq: 2,
+                request_id: "41".to_string(),
+                role: "assistant".to_string(),
+                content: String::new(),
+                status: TurnStatus::Interrupted,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                reasoning_tokens: 0,
+                ttft_ms: None,
+                total_ms: None,
+                model: Some("default".to_string()),
+                tool_evidence_json: None,
+                created_at: now,
+                updated_at: now,
+            },
+        ];
+
+        conv.restore_from_session(Some(&session), turns);
+        assert_eq!(conv.current_session_id, Some(sid));
+        assert_eq!(
+            conv.current_session_title.as_deref(),
+            Some("Resumed Session")
+        );
+        assert!(conv.fresh_context);
+        assert_eq!(conv.messages.len(), 2);
+        assert_eq!(conv.messages[0].role, MessageRole::User);
+        assert_eq!(conv.messages[0].status, MessageStatus::Complete);
+        assert_eq!(conv.messages[1].role, MessageRole::Clara);
+        assert_eq!(conv.messages[1].status, MessageStatus::Interrupted);
+        assert_eq!(conv.messages[1].content, "[Interrupted before first token]");
+
+        let (next_req, _) = conv
+            .begin_send("Follow up", "", false)
+            .expect("next request id advances past restored 41");
+        assert!(next_req > 41);
+    }
+
+    #[test]
+    fn first_rendered_text_ms_records_on_painted_frame_only_once() {
+        let mut conv = ConversationState::new();
+        let (req_id, _) = conv
+            .begin_send("Hello Clara", "", false)
+            .expect("send accepted");
+        assert_eq!(conv.pending_first_paint_request_id(), None);
+
+        // Empty delta does not arm first-paint tracking.
+        assert!(conv.apply_event(&BackendEvent::StreamDelta {
+            request_id: req_id,
+            text_delta: String::new(),
+            tokens_so_far: 0,
+            ttft_ms: None,
+        }));
+        assert_eq!(conv.pending_first_paint_request_id(), None);
+        assert_eq!(conv.mark_first_frame_painted(req_id), None);
+
+        // First non-empty delta arms pending paint.
+        assert!(conv.apply_event(&BackendEvent::StreamDelta {
+            request_id: req_id,
+            text_delta: "Hello".to_string(),
+            tokens_so_far: 1,
+            ttft_ms: Some(12.0),
+        }));
+        assert_eq!(conv.pending_first_paint_request_id(), Some(req_id));
+
+        // Painted frame records elapsed ms once and clears pending flag.
+        let painted_ms = conv
+            .mark_first_frame_painted(req_id)
+            .expect("first painted frame recorded");
+        assert!(painted_ms >= 0.0);
+        assert_eq!(conv.pending_first_paint_request_id(), None);
+        assert_eq!(conv.last_first_rendered_text_ms, Some(painted_ms));
+        assert_eq!(
+            conv.assistant_message(req_id)
+                .and_then(|m| m.first_rendered_text_ms),
+            Some(painted_ms)
+        );
+
+        // Subsequent deltas and completion must not re-arm or overwrite first_rendered_text_ms.
+        assert!(conv.apply_event(&BackendEvent::StreamDelta {
+            request_id: req_id,
+            text_delta: " world!".to_string(),
+            tokens_so_far: 2,
+            ttft_ms: Some(12.0),
+        }));
+        assert_eq!(conv.pending_first_paint_request_id(), None);
+        assert!(conv.apply_event(&BackendEvent::StreamCompleted {
+            request_id: req_id,
+            tokens_generated: 2,
+            ttft_ms: Some(12.0),
+            total_ms: 40.0,
+        }));
+        assert_eq!(conv.pending_first_paint_request_id(), None);
+        assert_eq!(conv.mark_first_frame_painted(req_id), None);
+        assert_eq!(
+            conv.assistant_message(req_id)
+                .and_then(|m| m.first_rendered_text_ms),
+            Some(painted_ms)
+        );
+    }
+
+    fn sample_run_record(
+        run_id: &str,
+        config_hash: &str,
+        source_root: Option<PathBuf>,
+    ) -> DiagnosticRunRecord {
+        DiagnosticRunRecord {
+            schema_version: 1,
+            run_id: run_id.to_string(),
+            parent_run_id: None,
+            parent_repair_id: None,
+            profile: RunProfile::QuickCheck,
+            aggregate: RunAggregate::Passed,
+            started_at: Utc::now(),
+            ended_at: Some(Utc::now()),
+            elapsed_ms: 42,
+            planned_checks: vec!["CORE-CONFIG".to_string()],
+            results: vec![CheckResult {
+                check_id: "CORE-CONFIG".to_string(),
+                attempt: 1,
+                outcome: CheckOutcome::Pass,
+                evidence_kind: clara_diagnostics::EvidenceKind::Deterministic,
+                observed: "ok".to_string(),
+                expected: "ok".to_string(),
+                duration_ms: 42,
+                reason_code: None,
+                command_args: Vec::new(),
+                exit_code: Some(0),
+                redacted_output: String::new(),
+                artifact_hashes: std::collections::BTreeMap::new(),
+                next_action: None,
+            }],
+            source_root,
+            source_revision: None,
+            config_hash: config_hash.to_string(),
+            hardware_summary: "linux x86_64".to_string(),
+            stale_reason: None,
+        }
+    }
+
+    #[test]
+    fn diagnostics_ui_rejects_duplicate_start() {
+        let mut ui = DiagnosticsUiState::new(None);
+        assert!(ui.begin_run("run-1".to_string(), RunProfile::QuickCheck));
+        assert!(ui.is_running);
+        assert!(!ui.begin_run("run-2".to_string(), RunProfile::FullTest));
+        assert_eq!(ui.active_run_id.as_deref(), Some("run-1"));
+        assert_eq!(ui.selected_profile, RunProfile::QuickCheck);
+    }
+
+    #[test]
+    fn diagnostics_ui_rejects_stale_run_id_events() {
+        let mut ui = DiagnosticsUiState::new(None);
+        assert!(ui.begin_run("run-active".to_string(), RunProfile::QuickCheck));
+
+        assert!(!ui.apply_event(&BackendEvent::DiagnosticsStarted {
+            run_id: "run-other".to_string(),
+            profile: RunProfile::FullTest,
+            planned_total: 10,
+            planned_checks: vec!["A".to_string()],
+        }));
+        assert_eq!(ui.progress_total, 0);
+
+        assert!(!ui.apply_event(&BackendEvent::DiagnosticsProgress {
+            run_id: "run-other".to_string(),
+            completed: 3,
+            total: 10,
+            current_check: Some("A".to_string()),
+            result: None,
+            log_line: Some("stale log".to_string()),
+        }));
+        assert_eq!(ui.progress_completed, 0);
+        assert!(ui.live_log.is_empty());
+
+        assert!(!ui.apply_event(&BackendEvent::DiagnosticsFinished {
+            run: sample_run_record("run-other", "hash-1", None),
+        }));
+        assert!(ui.is_running);
+        assert!(ui.latest_run.is_none());
+
+        assert!(!ui.apply_event(&BackendEvent::DiagnosticsFailed {
+            run_id: Some("run-other".to_string()),
+            error: "stale failure".to_string(),
+        }));
+        assert!(ui.is_running);
+        assert_eq!(ui.active_run_id.as_deref(), Some("run-active"));
+    }
+
+    #[test]
+    fn diagnostics_ui_caps_live_log_at_200_lines() {
+        let mut ui = DiagnosticsUiState::new(None);
+        assert!(ui.begin_run("run-1".to_string(), RunProfile::QuickCheck));
+        for i in 0..250 {
+            assert!(ui.apply_event(&BackendEvent::DiagnosticsProgress {
+                run_id: "run-1".to_string(),
+                completed: 0,
+                total: 1,
+                current_check: Some("CORE-CONFIG".to_string()),
+                result: None,
+                log_line: Some(format!("line-{i}")),
+            }));
+        }
+        assert_eq!(ui.live_log.len(), MAX_DIAGNOSTIC_LOG_LINES);
+        assert_eq!(ui.live_log.first().map(String::as_str), Some("line-50"));
+        assert_eq!(ui.live_log.last().map(String::as_str), Some("line-249"));
+    }
+
+    #[test]
+    fn diagnostics_ui_detects_stale_latest_run() {
+        let src = PathBuf::from("/tmp/clara-src");
+        let mut ui = DiagnosticsUiState::new(Some(src.clone()));
+        assert!(!ui.is_latest_run_stale(Some("hash-1")));
+
+        ui.latest_run = Some(sample_run_record("run-1", "hash-1", Some(src.clone())));
+        assert!(!ui.is_latest_run_stale(Some("hash-1")));
+        assert!(ui.is_latest_run_stale(Some("hash-2")));
+
+        ui.source_root = None;
+        assert!(ui.is_latest_run_stale(Some("hash-1")));
+
+        ui.source_root = Some(src);
+        if let Some(ref mut run) = ui.latest_run {
+            run.stale_reason = Some("interrupted".to_string());
+        }
+        assert!(ui.is_latest_run_stale(Some("hash-1")));
     }
 }

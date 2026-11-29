@@ -6,6 +6,8 @@ mod state;
 mod theme;
 
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use gpui::{px, size, App, AppContext, Bounds, WindowBounds, WindowOptions};
 use gpui_component::Root;
@@ -51,11 +53,19 @@ fn main() -> ExitCode {
             load_settings_preserving_malformed(p).map_err(clara_core::ClaraError::InvalidConfig)
         }) {
             Ok(loaded) => {
+                let malformed = loaded.core_config_malformed || loaded.ui_prefs_malformed;
+                if malformed {
+                    eprintln!(
+                        "FAIL: clara-gpui headless check detected malformed configuration (persona='{}', engine='{}', malformed=true)",
+                        loaded.core_config.persona_name,
+                        loaded.core_config.inference.engine
+                    );
+                    return ExitCode::FAILURE;
+                }
                 println!(
-                    "OK: clara-gpui headless check passed (persona='{}', engine='{}', malformed={})",
+                    "OK: clara-gpui headless check passed (persona='{}', engine='{}', malformed=false)",
                     loaded.core_config.persona_name,
                     loaded.core_config.inference.engine,
-                    loaded.core_config_malformed || loaded.ui_prefs_malformed
                 );
                 return ExitCode::SUCCESS;
             }
@@ -65,6 +75,10 @@ fn main() -> ExitCode {
             }
         }
     }
+
+    let bench_first_render = std::env::args().any(|a| a == "--bench-first-render");
+    let bench_succeeded = Arc::new(AtomicBool::new(false));
+    let bench_succeeded_for_window = Arc::clone(&bench_succeeded);
 
     let app = gpui_platform::application();
     app.run(move |cx: &mut App| {
@@ -79,13 +93,24 @@ fn main() -> ExitCode {
             ..Default::default()
         };
 
-        if let Err(err) = cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| ClaraGpuiApp::new(window, cx));
+        let bench_flag = bench_succeeded_for_window.clone();
+        if let Err(err) = cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| {
+                if bench_first_render {
+                    ClaraGpuiApp::new_for_bench(window, cx, bench_flag)
+                } else {
+                    ClaraGpuiApp::new(window, cx)
+                }
+            });
             cx.new(|cx| Root::new(view, window, cx))
         }) {
             eprintln!("failed to open clara-gpui window: {err}");
         }
     });
+
+    if bench_first_render && !bench_succeeded.load(Ordering::SeqCst) {
+        return ExitCode::FAILURE;
+    }
 
     ExitCode::SUCCESS
 }

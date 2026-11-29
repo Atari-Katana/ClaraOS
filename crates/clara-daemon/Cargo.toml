@@ -23,6 +23,7 @@ clara-inference = { workspace = true }
 clara-memory = { workspace = true }
 clara-observatory = { workspace = true }
 clara-projects = { workspace = true }
+clara-runtime = { workspace = true }
 clara-sandbox = { workspace = true }
 clara-supervisor = { workspace = true }
 clara-uto = { workspace = true }

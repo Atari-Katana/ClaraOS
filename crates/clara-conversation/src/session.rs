@@ -1,5 +1,7 @@
-//! Task-aware conversation coordinator with safe checkpoint pause/resume.
+//! Task-aware conversation coordinator with safe checkpoint pause/resume,
+//! durable transcript continuity, and context budgeting.
 
+use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -8,11 +10,14 @@ use std::time::Duration;
 use chrono::Utc;
 use clara_core::temporal::{Actor, RecordId};
 use clara_inference::{ChatMessage, GenerateRequest, InferencePriority, InferenceScheduler};
-use clara_memory::{AccessClass, MemoryClass, MemoryEngine, NewMemory, VerificationStatus};
+use clara_memory::{
+    AccessClass, MemoryClass, MemoryEngine, MemorySearchHit, NewMemory, VerificationStatus,
+};
 use clara_supervisor::{LifecycleState, Supervisor};
 use tokio::sync::{watch, Mutex};
 
 use crate::error::{ConversationError, Result};
+use crate::store::{SessionRecord, SessionStore, TurnRecord, TurnStatus};
 
 /// Active autonomous work context that can be safely paused and resumed around chat.
 #[derive(Debug, Clone)]
@@ -23,6 +28,169 @@ pub struct ActiveWorkContext {
     pub paused_for_chat: bool,
 }
 
+/// Optional exact token counter callback for a candidate message list.
+pub type ExactTokenCounter<'a> = &'a dyn Fn(&[ChatMessage]) -> Option<usize>;
+
+/// Budget configuration for prompt assembly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptBudgetConfig {
+    pub max_context_tokens: usize,
+    pub continuity_max_turns: usize,
+    pub memory_hits_limit: usize,
+}
+
+impl Default for PromptBudgetConfig {
+    fn default() -> Self {
+        Self {
+            max_context_tokens: 4096,
+            continuity_max_turns: 6,
+            memory_hits_limit: 4,
+        }
+    }
+}
+
+/// Conservative bounded token estimator (`chars / 3 + 12` per message).
+#[must_use]
+pub fn estimate_message_tokens(msg: &ChatMessage) -> usize {
+    msg.content.chars().count() / 3 + 12
+}
+
+/// Estimate total prompt tokens across all messages.
+#[must_use]
+pub fn estimate_prompt_tokens(messages: &[ChatMessage]) -> usize {
+    messages.iter().map(estimate_message_tokens).sum()
+}
+
+fn count_tokens(messages: &[ChatMessage], exact_counter: Option<ExactTokenCounter<'_>>) -> usize {
+    exact_counter
+        .and_then(|counter| counter(messages))
+        .unwrap_or_else(|| estimate_prompt_tokens(messages))
+}
+
+/// Assemble a budgeted prompt, always preserving `system_prompt` and `latest_user_turn`.
+///
+/// Includes:
+/// - `system_prompt`
+/// - retrieved semantic memory hits (explicitly labelled)
+/// - optional cross-session continuity turns (only when `!session.fresh_context` and the
+///   current session has no prior completed turns)
+/// - completed turns from the current session (never duplicating `latest_user_turn`)
+/// - `latest_user_turn`
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_prompt_with_budget(
+    system_prompt: &str,
+    session: Option<&SessionRecord>,
+    current_turns: &[TurnRecord],
+    continuity_turns: Option<&[TurnRecord]>,
+    memory_hits: &[MemorySearchHit],
+    latest_user_turn: &str,
+    latest_request_id: Option<&str>,
+    max_context_tokens: usize,
+    exact_counter: Option<ExactTokenCounter<'_>>,
+) -> Vec<ChatMessage> {
+    let system_msg = ChatMessage::system(system_prompt);
+
+    let mut memory_msg = if memory_hits.is_empty() {
+        None
+    } else {
+        let mut buf = String::from("Retrieved memory (for reference):\n");
+        for hit in memory_hits {
+            let _ = writeln!(buf, "- {}", hit.record.content);
+        }
+        Some(ChatMessage::system(buf))
+    };
+
+    // Filter completed turns from the current session, never duplicating the latest user turn.
+    let mut history_msgs: Vec<ChatMessage> = Vec::new();
+    for turn in current_turns {
+        if turn.status != TurnStatus::Completed {
+            continue;
+        }
+        if turn.role == "user" {
+            if let Some(req_id) = latest_request_id {
+                if turn.request_id == req_id {
+                    continue;
+                }
+            }
+        }
+        history_msgs.push(ChatMessage {
+            role: turn.role.clone(),
+            content: turn.content.clone(),
+        });
+    }
+    // Fallback deduplication when latest_request_id was not supplied.
+    if latest_request_id.is_none()
+        && history_msgs
+            .last()
+            .is_some_and(|m| m.role == "user" && m.content == latest_user_turn)
+    {
+        history_msgs.pop();
+    }
+
+    let allow_continuity = session.is_some_and(|s| !s.fresh_context) && history_msgs.is_empty();
+    let mut continuity_msgs: Vec<ChatMessage> = if allow_continuity {
+        continuity_turns
+            .unwrap_or(&[])
+            .iter()
+            .filter(|t| t.status == TurnStatus::Completed)
+            .map(|t| ChatMessage {
+                role: t.role.clone(),
+                content: t.content.clone(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let latest_user_msg = ChatMessage::user(latest_user_turn);
+
+    let build_candidate = |mem: Option<&ChatMessage>,
+                           cont: &[ChatMessage],
+                           hist: &[ChatMessage]|
+     -> Vec<ChatMessage> {
+        let mut msgs = Vec::with_capacity(2 + cont.len() + hist.len());
+        let combined_system = if let Some(m) = mem {
+            format!("{}\n\n{}", system_msg.content, m.content)
+        } else {
+            system_msg.content.clone()
+        };
+        msgs.push(ChatMessage::system(combined_system));
+        msgs.extend_from_slice(cont);
+        msgs.extend_from_slice(hist);
+        msgs.push(latest_user_msg.clone());
+        msgs
+    };
+
+    loop {
+        let candidate = build_candidate(memory_msg.as_ref(), &continuity_msgs, &history_msgs);
+        if count_tokens(&candidate, exact_counter) <= max_context_tokens {
+            return candidate;
+        }
+        if !continuity_msgs.is_empty() {
+            continuity_msgs.remove(0);
+        } else if !history_msgs.is_empty() {
+            history_msgs.remove(0);
+        } else if memory_msg.is_some() {
+            memory_msg = None;
+        } else {
+            return candidate;
+        }
+    }
+}
+
+/// Detailed chat reply including token usage and latency metrics.
+#[derive(Debug, Clone)]
+pub struct ChatReply {
+    pub content: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub ttft_ms: Option<f64>,
+    pub total_ms: f64,
+    pub model: Option<String>,
+}
+
 /// Abstract chat responder (implemented by `DreadnoughtChatResponder` in production).
 pub trait ChatResponder: Send + Sync {
     fn reply<'a>(
@@ -30,6 +198,25 @@ pub trait ChatResponder: Send + Sync {
         messages: Vec<ChatMessage>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>>;
+
+    fn reply_detailed<'a>(
+        &'a self,
+        messages: Vec<ChatMessage>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = Result<ChatReply>> + Send + 'a>> {
+        Box::pin(async move {
+            let content = self.reply(messages, cancel_rx).await?;
+            Ok(ChatReply {
+                content,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                reasoning_tokens: 0,
+                ttft_ms: None,
+                total_ms: 0.0,
+                model: None,
+            })
+        })
+    }
 }
 
 /// Production chat responder routing through `InferenceScheduler` at `UserInterrupt` priority.
@@ -40,7 +227,7 @@ pub struct DreadnoughtChatResponder {
 }
 
 impl DreadnoughtChatResponder {
-    /// Create a new Dreadnought chat responder.
+    /// Create a new Dreadnought chat responder routed through `InferenceScheduler`.
     #[must_use]
     pub fn new(
         scheduler: Arc<InferenceScheduler>,
@@ -53,6 +240,12 @@ impl DreadnoughtChatResponder {
             timeout,
         }
     }
+
+    /// Configured model name for this responder.
+    #[must_use]
+    pub fn model_name(&self) -> &str {
+        &self.model_name
+    }
 }
 
 impl ChatResponder for DreadnoughtChatResponder {
@@ -61,6 +254,17 @@ impl ChatResponder for DreadnoughtChatResponder {
         messages: Vec<ChatMessage>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+        Box::pin(async move {
+            let detailed = self.reply_detailed(messages, cancel_rx).await?;
+            Ok(detailed.content)
+        })
+    }
+
+    fn reply_detailed<'a>(
+        &'a self,
+        messages: Vec<ChatMessage>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = Result<ChatReply>> + Send + 'a>> {
         Box::pin(async move {
             let req = GenerateRequest {
                 model: self.model_name.clone(),
@@ -72,16 +276,27 @@ impl ChatResponder for DreadnoughtChatResponder {
                 timeout: self.timeout,
             };
             let resp = self.scheduler.submit(req, cancel_rx).await?;
-            Ok(resp.content)
+            Ok(ChatReply {
+                content: resp.content,
+                prompt_tokens: u64::try_from(resp.usage.prompt_tokens).unwrap_or(u64::MAX),
+                completion_tokens: u64::try_from(resp.usage.completion_tokens).unwrap_or(u64::MAX),
+                reasoning_tokens: resp.reasoning_tokens,
+                ttft_ms: Some(resp.ttft_ms),
+                total_ms: resp.total_ms,
+                model: Some(self.model_name.clone()),
+            })
         })
     }
 }
 
-/// Coordinates live user conversation, safe checkpoint pause/resume, and episodic memory.
+/// Coordinates live user conversation, safe checkpoint pause/resume, durable sessions, and episodic memory.
 pub struct ConversationCoordinator {
     supervisor: Arc<Supervisor>,
     memory: Arc<MemoryEngine>,
     responder: Arc<dyn ChatResponder>,
+    session_store: Option<Arc<SessionStore>>,
+    active_session_id: Mutex<Option<RecordId>>,
+    prompt_budget: PromptBudgetConfig,
     active_work: Arc<Mutex<Option<ActiveWorkContext>>>,
     turn_lock: Mutex<()>,
 }
@@ -132,9 +347,36 @@ impl ConversationCoordinator {
             supervisor,
             memory,
             responder,
+            session_store: None,
+            active_session_id: Mutex::new(None),
+            prompt_budget: PromptBudgetConfig::default(),
             active_work: Arc::new(Mutex::new(None)),
             turn_lock: Mutex::new(()),
         }
+    }
+
+    /// Attach a durable `SessionStore` for persistent transcripts and cross-session continuity.
+    #[must_use]
+    pub fn with_session_store(mut self, store: Arc<SessionStore>) -> Self {
+        self.session_store = Some(store);
+        self
+    }
+
+    /// Override the maximum context token budget for prompt assembly.
+    #[must_use]
+    pub fn with_max_context_tokens(mut self, max_context_tokens: usize) -> Self {
+        self.prompt_budget.max_context_tokens = max_context_tokens;
+        self
+    }
+
+    /// Bind this coordinator to a specific durable session ID.
+    pub async fn set_session(&self, session_id: RecordId) {
+        *self.active_session_id.lock().await = Some(session_id);
+    }
+
+    /// Inspect the currently bound durable session ID.
+    pub async fn active_session_id(&self) -> Option<RecordId> {
+        *self.active_session_id.lock().await
     }
 
     /// Register ongoing autonomous work so conversation interrupts only at safe checkpoints.
@@ -157,14 +399,27 @@ impl ConversationCoordinator {
         self.active_work.lock().await.clone()
     }
 
-    /// Handle a user chat turn:
-    /// 1. Safely checkpoint & pause ongoing autonomous work (if any).
-    /// 2. Retrieve relevant memory + inject task-aware context.
-    /// 3. Generate reply with `UserInterrupt` priority & cancellation.
-    /// 4. Persist user & assistant episodic memories.
-    /// 5. Resume paused autonomous work from its exact checkpoint.
+    /// Handle a user chat turn with an auto-generated request ID.
     pub async fn handle_user_turn(
         &self,
+        user_text: &str,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<String> {
+        let request_id = RecordId::new().to_string();
+        self.handle_user_turn_with_request_id(&request_id, user_text, cancel_rx)
+            .await
+    }
+
+    /// Handle a user chat turn with an explicit idempotency `request_id`:
+    /// 1. Safely checkpoint & pause ongoing autonomous work (if any).
+    /// 2. Persist user turn before dispatch (if `SessionStore` attached).
+    /// 3. Assemble budgeted prompt with semantic memory + continuity + session history.
+    /// 4. Generate reply with `UserInterrupt` priority & cancellation.
+    /// 5. Finalize assistant turn transactionally + persist episodic memories.
+    /// 6. Resume paused autonomous work from its exact checkpoint.
+    pub async fn handle_user_turn_with_request_id(
+        &self,
+        request_id: &str,
         user_text: &str,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<String> {
@@ -198,10 +453,10 @@ impl ConversationCoordinator {
         };
 
         let res = self
-            .handle_user_turn_inner(user_text, cancel_rx, now, paused_title)
+            .handle_user_turn_inner(request_id, user_text, cancel_rx, now, paused_title)
             .await;
 
-        // 5. Resume paused autonomous work from exact checkpoint (even if reply/memory failed)
+        // 6. Resume paused autonomous work from exact checkpoint (even if reply/memory failed)
         {
             let mut guard = self.active_work.lock().await;
             if let Some(ref mut ctx) = *guard {
@@ -224,44 +479,175 @@ impl ConversationCoordinator {
         res
     }
 
+    async fn resolve_or_create_session(
+        &self,
+        store: &SessionStore,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<SessionRecord> {
+        let mut active_guard = self.active_session_id.lock().await;
+        if let Some(sid) = *active_guard {
+            if let Some(session) = store.get_session(sid)? {
+                return Ok(session);
+            }
+        }
+        let session = if let Some((restored, _)) = store.restore_latest_session()? {
+            restored
+        } else {
+            store.create_session("Live Conversation", false, now)?
+        };
+        *active_guard = Some(session.id);
+        Ok(session)
+    }
+
+    async fn prepare_durable_turn(
+        &self,
+        store: &Arc<SessionStore>,
+        request_id: &str,
+        user_text: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<(
+        SessionRecord,
+        TurnRecord,
+        Vec<TurnRecord>,
+        Option<Vec<TurnRecord>>,
+    )> {
+        let session = self.resolve_or_create_session(store, now).await?;
+        let user_turn = store.submit_user_turn(session.id, request_id, user_text, now)?;
+        let assistant_turn = store.begin_assistant_turn(session.id, request_id, None, now)?;
+        let current_turns = store.list_turns(session.id, 1000, 0)?;
+        let has_prior_completed = current_turns
+            .iter()
+            .any(|t| t.id != user_turn.id && t.status == TurnStatus::Completed);
+        let continuity = if !session.fresh_context && !has_prior_completed {
+            store
+                .latest_completed_continuity(
+                    Some(session.id),
+                    self.prompt_budget.continuity_max_turns,
+                )?
+                .map(|(_, turns)| turns)
+        } else {
+            None
+        };
+        Ok((session, assistant_turn, current_turns, continuity))
+    }
+
     async fn handle_user_turn_inner(
         &self,
+        request_id: &str,
         user_text: &str,
         cancel_rx: watch::Receiver<bool>,
         now: chrono::DateTime<Utc>,
         paused_title: Option<(String, u32)>,
     ) -> Result<String> {
-        // 2. Task-aware + memory continuity context
-        let hits =
-            self.memory
-                .search_semantic(user_text, 4, AccessClass::Internal, false, Some(now))?;
+        // 2. Durable turn persistence (before dispatch) + continuity lookup
+        let durable = if let Some(ref store) = self.session_store {
+            let (session, assistant_turn, current_turns, continuity) = self
+                .prepare_durable_turn(store, request_id, user_text, now)
+                .await?;
+            Some((store, session, assistant_turn, current_turns, continuity))
+        } else {
+            None
+        };
+
+        // 3. Task-aware + memory + continuity budgeted prompt assembly
+        let hits = self.memory.search_semantic(
+            user_text,
+            self.prompt_budget.memory_hits_limit,
+            AccessClass::Internal,
+            false,
+            Some(now),
+        )?;
         let mut sys_ctx = String::from("You are Clara Pennington.");
         sys_ctx.push_str("\n\n");
         sys_ctx.push_str(&clara_core::authoritative_autonomy_policy_section(
             &clara_core::AutonomyConfig::default(),
         ));
         if let Some((ref title, step)) = paused_title {
-            use std::fmt::Write as _;
             let _ = write!(
                 sys_ctx,
                 " You paused ongoing autonomous task '{title}' at step {step} to speak with the user."
             );
         }
-        if !hits.is_empty() {
-            sys_ctx.push_str("\nRelevant memories:\n");
-            for h in hits {
-                sys_ctx.push_str("- ");
-                sys_ctx.push_str(&h.record.content);
-                sys_ctx.push('\n');
+
+        let messages = if let Some((_, ref session, _, ref current_turns, ref continuity)) = durable
+        {
+            assemble_prompt_with_budget(
+                &sys_ctx,
+                Some(session),
+                current_turns,
+                continuity.as_deref(),
+                &hits,
+                user_text,
+                Some(request_id),
+                self.prompt_budget.max_context_tokens,
+                None,
+            )
+        } else {
+            assemble_prompt_with_budget(
+                &sys_ctx,
+                None,
+                &[],
+                None,
+                &hits,
+                user_text,
+                Some(request_id),
+                self.prompt_budget.max_context_tokens,
+                None,
+            )
+        };
+
+        // 4. Generate reply
+        let reply = match self.responder.reply_detailed(messages, cancel_rx).await {
+            Ok(reply) => reply,
+            Err(err) => {
+                if let Some((store, _, ref assistant_turn, _, _)) = durable {
+                    let fail_status = match err {
+                        ConversationError::Cancelled => TurnStatus::Cancelled,
+                        _ => TurnStatus::Failed,
+                    };
+                    let _ = store.finish_assistant_turn(
+                        assistant_turn.id,
+                        fail_status,
+                        "",
+                        0,
+                        0,
+                        0,
+                        None,
+                        0.0,
+                        Utc::now(),
+                    );
+                }
+                return Err(err);
             }
+        };
+
+        // 5. Finalize assistant turn transactionally
+        if let Some((store, _, ref assistant_turn, _, _)) = durable {
+            store.finish_assistant_turn(
+                assistant_turn.id,
+                TurnStatus::Completed,
+                &reply.content,
+                reply.prompt_tokens,
+                reply.completion_tokens,
+                reply.reasoning_tokens,
+                reply.ttft_ms,
+                reply.total_ms,
+                Utc::now(),
+            )?;
         }
 
-        let messages = vec![ChatMessage::system(sys_ctx), ChatMessage::user(user_text)];
+        // Persist episodic memories
+        self.record_episodic_exchange(user_text, &reply.content, now)?;
 
-        // 3. Generate reply
-        let reply = self.responder.reply(messages, cancel_rx).await?;
+        Ok(reply.content)
+    }
 
-        // 4. Persist episodic memories
+    fn record_episodic_exchange(
+        &self,
+        user_text: &str,
+        reply_content: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<()> {
         self.memory.write_record(NewMemory {
             memory_class: MemoryClass::Episodic,
             content: format!("User: {user_text}"),
@@ -281,7 +667,7 @@ impl ConversationCoordinator {
         })?;
         self.memory.write_record(NewMemory {
             memory_class: MemoryClass::Episodic,
-            content: format!("Clara: {reply}"),
+            content: format!("Clara: {reply_content}"),
             subject_key: None,
             actor: Actor::Clara,
             source_provenance: "live_chat".into(),
@@ -296,8 +682,7 @@ impl ConversationCoordinator {
             event_id: None,
             idempotency_key: None,
         })?;
-
-        Ok(reply)
+        Ok(())
     }
 }
 
@@ -305,7 +690,7 @@ impl ConversationCoordinator {
 mod tests {
     use super::*;
     use crate::notifications::NotificationDispatcher;
-    use chrono::TimeZone;
+    use chrono::{TimeDelta, TimeZone};
     use clara_memory::LexicalHashEmbedder;
     use clara_supervisor::{ResourceQuota, SupervisorStore};
     use clara_uto::QuietHours;
@@ -322,6 +707,26 @@ mod tests {
                     return Err(ConversationError::Cancelled);
                 }
                 Ok(format!("Acknowledged: {}", messages[0].content))
+            })
+        }
+    }
+
+    struct CaptureMessagesResponder {
+        captured: Arc<Mutex<Vec<Vec<ChatMessage>>>>,
+    }
+
+    impl ChatResponder for CaptureMessagesResponder {
+        fn reply<'a>(
+            &'a self,
+            messages: Vec<ChatMessage>,
+            cancel_rx: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+            Box::pin(async move {
+                if *cancel_rx.borrow() {
+                    return Err(ConversationError::Cancelled);
+                }
+                self.captured.lock().await.push(messages);
+                Ok("Captured reply".to_string())
             })
         }
     }
@@ -378,5 +783,152 @@ mod tests {
         let n = disp.poll_next(awake_t).unwrap().unwrap();
         assert_eq!(n.idempotency_key, "notice-1");
         assert!(disp.poll_next(awake_t).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cross_session_continuity_and_fresh_context_isolation() {
+        let store = Arc::new(SessionStore::open_in_memory().unwrap());
+        let t0 = Utc::now();
+
+        // Prior completed session
+        let s1 = store.create_session("Prior chat", false, t0).unwrap();
+        store
+            .submit_user_turn(s1.id, "r1", "Remember my favorite tea is oolong", t0)
+            .unwrap();
+        let a1 = store.begin_assistant_turn(s1.id, "r1", None, t0).unwrap();
+        store
+            .finish_assistant_turn(
+                a1.id,
+                TurnStatus::Completed,
+                "Noted, oolong tea!",
+                20,
+                5,
+                0,
+                Some(10.0),
+                40.0,
+                t0 + TimeDelta::seconds(1),
+            )
+            .unwrap();
+
+        // New non-fresh session should receive prior continuity without duplicating the latest user turn
+        let s2 = store
+            .create_session("Resumed chat", false, t0 + TimeDelta::seconds(5))
+            .unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sup_store = Arc::new(SupervisorStore::open_in_memory().unwrap());
+        let (sup, _) = Supervisor::start(sup_store, ResourceQuota::default()).unwrap();
+        let mem = Arc::new(
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap(),
+        );
+        let coord = ConversationCoordinator::new(
+            Arc::new(sup),
+            mem,
+            Arc::new(CaptureMessagesResponder {
+                captured: Arc::clone(&captured),
+            }),
+        )
+        .with_session_store(Arc::clone(&store));
+        coord.set_session(s2.id).await;
+
+        let (_tx, rx) = watch::channel(false);
+        coord
+            .handle_user_turn_with_request_id("r2", "What tea do I like?", rx.clone())
+            .await
+            .unwrap();
+
+        let sent = captured.lock().await;
+        assert_eq!(sent.len(), 1);
+        let msgs = &sent[0];
+        assert!(msgs
+            .iter()
+            .any(|m| m.role == "user" && m.content == "Remember my favorite tea is oolong"));
+        assert!(msgs
+            .iter()
+            .any(|m| m.role == "assistant" && m.content == "Noted, oolong tea!"));
+        let latest_user_count = msgs
+            .iter()
+            .filter(|m| m.role == "user" && m.content == "What tea do I like?")
+            .count();
+        assert_eq!(latest_user_count, 1);
+        drop(sent);
+
+        // Fresh context session must exclude prior continuity
+        let s3 = store
+            .create_session("Fresh chat", true, t0 + TimeDelta::seconds(10))
+            .unwrap();
+        coord.set_session(s3.id).await;
+        coord
+            .handle_user_turn_with_request_id("r3", "Fresh start question", rx)
+            .await
+            .unwrap();
+
+        let sent2 = captured.lock().await;
+        assert_eq!(sent2.len(), 2);
+        let fresh_msgs = &sent2[1];
+        assert!(!fresh_msgs.iter().any(|m| m.content.contains("oolong")));
+        assert_eq!(fresh_msgs.last().unwrap().content, "Fresh start question");
+    }
+
+    #[test]
+    fn context_budgeting_over_100_turns_preserves_system_and_latest_user_turn() {
+        let now = Utc::now();
+        let session = SessionRecord {
+            id: RecordId::new(),
+            title: "Long session".to_string(),
+            status: crate::store::SessionStatus::Active,
+            fresh_context: false,
+            latest_seq: 100,
+            last_completed_at: Some(now),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let mut turns = Vec::with_capacity(100);
+        for i in 1..=100 {
+            let role = if i % 2 == 1 { "user" } else { "assistant" };
+            turns.push(TurnRecord {
+                id: RecordId::new(),
+                session_id: session.id,
+                seq: i,
+                request_id: format!("req-{}", i.div_ceil(2)),
+                role: role.to_string(),
+                content: format!("Turn {i}: {}", "x".repeat(120)),
+                status: TurnStatus::Completed,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                reasoning_tokens: 0,
+                ttft_ms: None,
+                total_ms: None,
+                model: None,
+                tool_evidence_json: None,
+                created_at: now,
+                updated_at: now,
+            });
+        }
+
+        let sys_prompt = "You are Clara Pennington.";
+        let latest_user = "What is the final summary?";
+        let max_budget = 400;
+
+        let assembled = assemble_prompt_with_budget(
+            sys_prompt,
+            Some(&session),
+            &turns,
+            None,
+            &[],
+            latest_user,
+            Some("req-latest"),
+            max_budget,
+            None,
+        );
+
+        assert_eq!(assembled.first().unwrap().role, "system");
+        assert_eq!(assembled.first().unwrap().content, sys_prompt);
+        assert_eq!(assembled.last().unwrap().role, "user");
+        assert_eq!(assembled.last().unwrap().content, latest_user);
+        assert!(estimate_prompt_tokens(&assembled) <= max_budget);
+        // Should keep recent turns and prune older ones
+        assert!(assembled.len() > 2);
+        assert!(assembled.len() < 102);
     }
 }

@@ -30,13 +30,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: clippy
       - name: Fetch dependencies
-        run: cargo fetch --locked || cargo fetch
+        run: cargo fetch --locked
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run tests (offline)
-        run: cargo test --workspace --offline
-      - name: Release build (offline)
-        run: cargo build --workspace --release --offline
+      - name: Run clippy (stable)
+        run: cargo clippy --workspace --exclude clara-gpui --all-targets -- -D warnings
+      - name: Run clippy (nightly, clara-gpui)
+        run: cargo +nightly clippy -p clara-gpui --all-targets -- -D warnings
+      - name: Run tests (stable, offline)
+        run: cargo test --workspace --exclude clara-gpui --offline
+      - name: Run tests (nightly, clara-gpui, offline)
+        run: cargo +nightly test -p clara-gpui --offline
+      - name: Release build (stable, offline)
+        run: cargo build --workspace --exclude clara-gpui --release --offline
+      - name: Release build (nightly, clara-gpui, offline)
+        run: cargo +nightly build -p clara-gpui --release --offline
+      - name: Check clara-os config
+        run: cargo run --offline -p clara-daemon --bin clara-os -- --check-config
+      - name: Headless check clara-gpui
+        run: cargo +nightly run --offline -p clara-gpui --bin clara-gpui -- --headless-check
+      - name: Compile clara-bench benchmarks
+        run: cargo bench -p clara-bench --no-run --offline

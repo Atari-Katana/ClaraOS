@@ -8,7 +8,9 @@ use std::time::Duration as StdDuration;
 use chrono::{Duration, Utc};
 use clara_core::temporal::{Actor, RecordId};
 use clara_core::ClaraPaths;
-use clara_inference::{ChatMessage, GenerateRequest, LlamaCppBackend, LlamaCppConfig};
+use clara_inference::{
+    ChatMessage, GenerateRequest, InferenceScheduler, LlamaCppBackend, LlamaCppConfig,
+};
 use clara_memory::{AccessClass, MemoryClass, NewMemory, VerificationStatus};
 use clara_ui::{ClaraUiModel, PermissionsSubTab, ResourceTelemetry, UiTab};
 use iced::widget::{
@@ -82,6 +84,8 @@ enum Message {
 struct ClaraApp {
     model: ClaraUiModel,
     backend: Arc<LlamaCppBackend>,
+    scheduler: Arc<InferenceScheduler>,
+    _scheduler_shutdown: watch::Sender<bool>,
     thinking: bool,
 }
 
@@ -92,10 +96,23 @@ impl ClaraApp {
         let model =
             ClaraUiModel::open(&paths).map_err(|e| format!("failed to open ClaraUiModel: {e}"))?;
         let backend = Arc::new(resolve_llamacpp_backend(&paths, &model));
+        let scheduler = Arc::new(InferenceScheduler::new(
+            Arc::clone(&backend),
+            model.config.inference.max_queued_requests.max(8),
+        ));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        if let Some(rt) = tokio_rt() {
+            let worker_sched = Arc::clone(&scheduler);
+            rt.spawn(async move {
+                worker_sched.run_worker(shutdown_rx).await;
+            });
+        }
         Ok((
             Self {
                 model,
                 backend,
+                scheduler,
+                _scheduler_shutdown: shutdown_tx,
                 thinking: false,
             },
             Task::none(),
@@ -223,6 +240,7 @@ impl ClaraApp {
 
         self.thinking = true;
         self.model.status_banner = "Thinking via Dreadnought...".to_string();
+        let scheduler = Arc::clone(&self.scheduler);
         let backend = Arc::clone(&self.backend);
         let model_name = self
             .model
@@ -233,7 +251,7 @@ impl ClaraApp {
             .unwrap_or_else(|| "default".to_string());
 
         Task::perform(
-            async move { query_dreadnought(backend, model_name, sys_prompt, msg).await },
+            async move { query_dreadnought(scheduler, backend, model_name, sys_prompt, msg).await },
             Message::ChatReplyReceived,
         )
     }
@@ -790,6 +808,7 @@ async fn sample_resources_async() -> ResourceTelemetry {
 }
 
 async fn query_dreadnought(
+    scheduler: Arc<InferenceScheduler>,
     backend: Arc<LlamaCppBackend>,
     model_name: String,
     sys_prompt: String,
@@ -810,12 +829,12 @@ async fn query_dreadnought(
             timeout: StdDuration::from_secs(120),
         };
 
-        match backend.generate(&req, rx.clone()).await {
+        match scheduler.submit(req.clone(), rx.clone()).await {
             Ok(resp) => Ok(resp.content),
             Err(first_err) => {
                 if backend.start().await.is_ok() {
-                    backend
-                        .generate(&req, rx)
+                    scheduler
+                        .submit(req, rx)
                         .await
                         .map(|r| r.content)
                         .map_err(|e| e.to_string())
