@@ -249,11 +249,12 @@ impl GovernorStore {
         req: &NewApprovalRequest,
         now: DateTime<Utc>,
     ) -> Result<ApprovalRecord> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let existing_id: Option<String> = conn
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_id: Option<String> = tx
             .query_row(
                 "SELECT id FROM approval_requests
                  WHERE status = 'pending' AND action_kind = ?1 AND target_id = ?2 AND target_hash = ?3
@@ -263,8 +264,10 @@ impl GovernorStore {
             )
             .optional()?;
         if let Some(id) = existing_id {
-            return Self::get_approval_locked(&conn, &id)?
-                .ok_or_else(|| GovernorError::ApprovalNotFound(id));
+            let rec = Self::get_approval_locked(&tx, &id)?
+                .ok_or_else(|| GovernorError::ApprovalNotFound(id))?;
+            tx.commit()?;
+            return Ok(rec);
         }
 
         let id = Uuid::now_v7().to_string();
@@ -273,7 +276,7 @@ impl GovernorStore {
         let valid_until_str = req.valid_until.map(|t| t.to_rfc3339());
         let now_str = now.to_rfc3339();
 
-        conn.execute(
+        tx.execute(
             "INSERT INTO approval_requests (
                 id, categories_json, action_kind, target_id, target_hash,
                 service_or_payee, purpose, currency, max_amount, amount_reserved,
@@ -297,7 +300,10 @@ impl GovernorStore {
             ],
         )?;
 
-        Self::get_approval_locked(&conn, &id)?.ok_or_else(|| GovernorError::ApprovalNotFound(id))
+        let rec =
+            Self::get_approval_locked(&tx, &id)?.ok_or_else(|| GovernorError::ApprovalNotFound(id))?;
+        tx.commit()?;
+        Ok(rec)
     }
 
     /// Record an authenticated user decision (`Approved` or `Declined`).

@@ -141,9 +141,9 @@ impl ObservatoryStore {
         })
     }
 
-    /// Verify the SHA-256 hash chain from `seq = 1` up to the bounded window.
+    /// Verify the SHA-256 hash chain across all persisted records from `seq = 1`.
     pub fn verify_chain(&self) -> Result<usize> {
-        let records = self.list_all()?;
+        let records = self.list_all_unbounded()?;
         Self::verify_chain_records(&records)
     }
 
@@ -216,9 +216,9 @@ impl ObservatoryStore {
             .collect())
     }
 
-    /// Reconstruct a longitudinal summary from actual records and verify chain integrity.
+    /// Reconstruct a longitudinal summary from all persisted records and verify chain integrity.
     pub fn longitudinal_summary(&self) -> Result<LongitudinalSummary> {
-        let records = self.list_all()?;
+        let records = self.list_all_unbounded()?;
         let chain_verified = Self::verify_chain_records(&records).is_ok();
         let mut sum = LongitudinalSummary {
             total_records: records.len(),
@@ -275,15 +275,30 @@ impl ObservatoryStore {
 
     /// List records in chronological `seq ASC` order (bounded to `10_000` entries).
     pub fn list_all(&self) -> Result<Vec<ObservationRecord>> {
+        self.query_records(Some(10_000))
+    }
+
+    fn list_all_unbounded(&self) -> Result<Vec<ObservationRecord>> {
+        self.query_records(None)
+    }
+
+    fn query_records(&self, limit: Option<usize>) -> Result<Vec<ObservationRecord>> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = conn.prepare(
-            "SELECT seq, id, recorded_at, origin, category, actor_json, summary,
-                    tokens_cost, prev_hash, entry_hash
-             FROM observatory_log ORDER BY seq ASC LIMIT 10000",
-        )?;
+        let sql = match limit {
+            Some(n) => format!(
+                "SELECT seq, id, recorded_at, origin, category, actor_json, summary,
+                        tokens_cost, prev_hash, entry_hash
+                 FROM observatory_log ORDER BY seq ASC LIMIT {n}"
+            ),
+            None => "SELECT seq, id, recorded_at, origin, category, actor_json, summary,
+                            tokens_cost, prev_hash, entry_hash
+                     FROM observatory_log ORDER BY seq ASC"
+                .to_string(),
+        };
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| {
             let seq: i64 = r.get(0)?;
             let id_s: String = r.get(1)?;
@@ -291,16 +306,50 @@ impl ObservatoryStore {
             let orig_s: String = r.get(3)?;
             let cat_s: String = r.get(4)?;
             let actor_j: String = r.get(5)?;
+            let id = Uuid::parse_str(&id_s).map(RecordId).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            let recorded_at = DateTime::parse_from_rfc3339(&ts_s)
+                .map(|d| d.with_timezone(&Utc))
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+            let origin = BehaviorOrigin::from_db_str(&orig_s).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    3,
+                    rusqlite::types::Type::Text,
+                    format!("invalid origin: {orig_s}").into(),
+                )
+            })?;
+            let category = ObservationCategory::from_db_str(&cat_s).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    4,
+                    rusqlite::types::Type::Text,
+                    format!("invalid category: {cat_s}").into(),
+                )
+            })?;
+            let actor: Actor = serde_json::from_str(&actor_j).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    5,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
             Ok(ObservationRecord {
                 seq,
-                id: RecordId(Uuid::parse_str(&id_s).unwrap_or_default()),
-                recorded_at: DateTime::parse_from_rfc3339(&ts_s)
-                    .map_or_else(|_| Utc::now(), |d| d.with_timezone(&Utc)),
-                origin: BehaviorOrigin::from_db_str(&orig_s)
-                    .unwrap_or(BehaviorOrigin::SystemIdleFailure),
-                category: ObservationCategory::from_db_str(&cat_s)
-                    .unwrap_or(ObservationCategory::Decision),
-                actor: serde_json::from_str(&actor_j).unwrap_or(Actor::System),
+                id,
+                recorded_at,
+                origin,
+                category,
+                actor,
                 summary: r.get(6)?,
                 tokens_cost: r.get(7)?,
                 prev_hash: r.get(8)?,

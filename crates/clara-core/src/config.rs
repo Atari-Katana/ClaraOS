@@ -512,34 +512,65 @@ impl ClaraConfig {
         Ok(cfg)
     }
 
-    /// Persist the configuration to `path` as TOML atomically via a sibling temp file.
-    pub fn save_to(&self, path: &Path) -> Result<()> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+}
 
-        let serialized = toml::to_string_pretty(self)?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config.toml");
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-        fs::write(&tmp_path, serialized).map_err(|source| ClaraError::Io {
-            path: tmp_path.display().to_string(),
+/// Atomically write `bytes` to `path` using a sibling temp file, `sync_all`, and rename.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        fs::create_dir_all(parent).map_err(|source| ClaraError::Io {
+            path: parent.display().to_string(),
             source,
         })?;
-        if let Err(source) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(ClaraError::Io {
-                path: path.display().to_string(),
-                source,
-            });
-        }
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state.tmp");
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
         Ok(())
+    })();
+    if let Err(source) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ClaraError::Io {
+            path: tmp_path.display().to_string(),
+            source,
+        });
+    }
+    if let Err(source) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ClaraError::Io {
+            path: path.display().to_string(),
+            source,
+        });
+    }
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+impl ClaraConfig {
+    /// Persist the configuration to `path` as TOML atomically via a sibling temp file.
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        let serialized = toml::to_string_pretty(self)?;
+        atomic_write_bytes(path, serialized.as_bytes())
     }
 
     /// Validate configuration invariants.

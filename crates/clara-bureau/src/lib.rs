@@ -14,7 +14,10 @@ pub use bureau::{BureauExecutor, BureauRuntime, DreadnoughtBureauExecutor};
 pub use error::{BureauError, Result};
 pub use policy::PolicyEngine;
 pub use store::{BureauStore, StoredBureauTask};
-pub use types::{AgentLifecycle, AgentResult, BureauRole, BureauTaskSpec, ToolCapability};
+pub use types::{
+    AgentLifecycle, AgentResult, BureauRole, BureauTaskSpec, HandoffContract, ToolCapability,
+    TransitionGuard,
+};
 pub use verifier::{
     ClaimOutcome, CommandCheckResult, CompletionPredicate, EvidenceKind, EvidenceVerifier,
     TypedEvidenceRef, VerificationVerdict,

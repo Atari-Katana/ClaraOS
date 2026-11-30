@@ -17,7 +17,8 @@ pub use error::{MemoryError, Result};
 pub use graph::MemoryGraph;
 pub use library::{default_library_dir, IngestedDocument, LibraryAutoChecker, LibraryCheckReport};
 pub use types::{
-    AccessClass, EdgeKind, MemoryClass, MemoryRecord, MemorySearchHit, MemorySignal, NewMemory,
-    SignalKind, VerificationStatus,
+    AccessClass, CompactionReport, EdgeKind, MemoryClass, MemoryRecord, MemorySearchHit,
+    MemorySignal, NewMemory, RetrievalDiagnostics, SignalKind, VerificationStatus,
+    MEMORY_SCHEMA_VERSION,
 };
 pub use vector::VectorIndex;

@@ -1,20 +1,24 @@
 //! `MemoryEngine`: `SQLite` WAL source-of-truth + `USearch` vector index + `petgraph`
 //! relationship graph + local `EmbeddingProvider` (Amendment 002).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use clara_core::temporal::{Actor, RecordId, Revision};
 use rusqlite::{backup, params, Connection, OptionalExtension, TransactionBehavior};
+use tracing::debug;
 use uuid::Uuid;
 
 use crate::embedder::EmbeddingProvider;
 use crate::error::{MemoryError, Result};
 use crate::graph::MemoryGraph;
 use crate::types::{
-    AccessClass, EdgeKind, MemoryClass, MemoryRecord, MemorySearchHit, MemorySignal, NewMemory,
-    SignalKind, VerificationStatus,
+    AccessClass, CompactionReport, EdgeKind, MemoryClass, MemoryRecord, MemorySearchHit,
+    MemorySignal, NewMemory, RetrievalDiagnostics, SignalKind, VerificationStatus,
+    MEMORY_SCHEMA_VERSION,
 };
 use crate::vector::VectorIndex;
 
@@ -24,6 +28,7 @@ pub struct MemoryEngine {
     vectors: Mutex<VectorIndex>,
     graph: Mutex<MemoryGraph>,
     embedder: Arc<dyn EmbeddingProvider>,
+    last_diagnostics: Mutex<Option<RetrievalDiagnostics>>,
 }
 
 impl MemoryEngine {
@@ -75,7 +80,8 @@ impl MemoryEngine {
                 embedding_version TEXT NOT NULL,
                 project_id TEXT,
                 event_id TEXT,
-                idempotency_key TEXT UNIQUE
+                idempotency_key TEXT UNIQUE,
+                schema_version INTEGER NOT NULL DEFAULT 1
             );
             CREATE INDEX IF NOT EXISTS idx_memory_class ON memory_records(memory_class);
             CREATE INDEX IF NOT EXISTS idx_memory_subject ON memory_records(subject_key);
@@ -108,12 +114,27 @@ impl MemoryEngine {
             );",
         )?;
 
+        let has_schema_version = {
+            let mut stmt = conn.prepare("PRAGMA table_info(memory_records)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            cols.iter().any(|c| c == "schema_version")
+        };
+        if !has_schema_version {
+            conn.execute(
+                "ALTER TABLE memory_records ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
+
         let dims = embedder.dimensions();
         let engine = Self {
             conn: Mutex::new(conn),
             vectors: Mutex::new(VectorIndex::new(dims, 1024)?),
             graph: Mutex::new(MemoryGraph::new()),
             embedder,
+            last_diagnostics: Mutex::new(None),
         };
         engine.hydrate_graph_and_vectors()?;
         Ok(engine)
@@ -648,22 +669,30 @@ impl MemoryEngine {
         Ok(())
     }
 
-    /// Add a durable relationship edge in `SQLite` and `petgraph`.
+    /// Add a durable relationship edge in `SQLite` and `petgraph` (idempotent per `(from, to, kind)`).
     pub fn add_edge(&self, from: RecordId, to: RecordId, kind: EdgeKind) -> Result<()> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
-            "INSERT INTO memory_edges (from_id, to_id, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                from.to_string(),
-                to.to_string(),
-                kind.as_str(),
-                Utc::now().to_rfc3339(),
-            ],
-        )?;
-        drop(conn);
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM memory_edges WHERE from_id = ?1 AND to_id = ?2 AND kind = ?3 LIMIT 1",
+                params![from.to_string(), to.to_string(), kind.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            conn.execute(
+                "INSERT INTO memory_edges (from_id, to_id, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    from.to_string(),
+                    to.to_string(),
+                    kind.as_str(),
+                    Utc::now().to_rfc3339(),
+                ],
+            )?;
+        }
         self.graph
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -680,6 +709,7 @@ impl MemoryEngine {
         include_superseded: bool,
         at_time: Option<DateTime<Utc>>,
     ) -> Result<Vec<MemorySearchHit>> {
+        let started = Instant::now();
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -693,7 +723,8 @@ impl MemoryEngine {
             (vectors.search(&q_vec, k)?, vectors.len())
         };
 
-        let hits = self.filter_search_matches(
+        let mut candidate_count = raw_matches.len();
+        let mut hits = self.filter_search_matches(
             &raw_matches,
             limit,
             max_access,
@@ -708,15 +739,135 @@ impl MemoryEngine {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 vectors.search(&q_vec, total_vectors)?
             };
-            return self.filter_search_matches(
+            candidate_count = widened.len();
+            hits = self.filter_search_matches(
                 &widened,
                 limit,
                 max_access,
                 include_superseded,
                 at_time,
-            );
+            )?;
+        }
+
+        let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let diag = RetrievalDiagnostics {
+            query_chars: query.len(),
+            latency_us,
+            vector_candidates: candidate_count,
+            returned_hits: hits.len(),
+            top_score: hits.first().map(|h| h.score),
+            cache_hit: false,
+        };
+        debug!(
+            query_chars = diag.query_chars,
+            latency_us = diag.latency_us,
+            vector_candidates = diag.vector_candidates,
+            returned_hits = diag.returned_hits,
+            top_score = ?diag.top_score,
+            "memory semantic retrieval completed"
+        );
+        if let Ok(mut guard) = self.last_diagnostics.lock() {
+            *guard = Some(diag);
         }
         Ok(hits)
+    }
+
+    /// Return the most recent semantic retrieval diagnostics snapshot, if any.
+    #[must_use]
+    pub fn last_retrieval_diagnostics(&self) -> Option<RetrievalDiagnostics> {
+        self.last_diagnostics
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    /// Compact and deduplicate active memory records by `(memory_class, normalized_content)`,
+    /// superseding older duplicates and pruning stale vector mappings.
+    pub fn compact_and_deduplicate(&self) -> Result<CompactionReport> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let records = list_all_records_in_conn(&tx)?;
+        let scanned = records.len();
+
+        let mut seen: HashMap<(String, String), String> = HashMap::new();
+        let mut duplicate_ids: Vec<(String, String)> = Vec::new();
+        // Records are ordered or we iterate newest/highest confidence first by sorting.
+        let mut ordered = records;
+        ordered.sort_by(|a, b| {
+            b.confidence
+                .partial_cmp(&a.confidence)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.observed_at.cmp(&a.observed_at))
+        });
+
+        for rec in &ordered {
+            if matches!(
+                rec.verification_status,
+                VerificationStatus::Superseded | VerificationStatus::Retracted
+            ) {
+                continue;
+            }
+            let key = (
+                rec.memory_class.as_str().to_string(),
+                rec.content.trim().to_ascii_lowercase(),
+            );
+            if let Some(canonical_id) = seen.get(&key) {
+                duplicate_ids.push((rec.id.to_string(), canonical_id.clone()));
+            } else {
+                seen.insert(key, rec.id.to_string());
+            }
+        }
+
+        let deduplicated = duplicate_ids.len();
+        for (dup_id, canonical_id) in &duplicate_ids {
+            tx.execute(
+                "UPDATE memory_records
+                 SET verification_status = 'superseded', superseded_by = ?2
+                 WHERE id = ?1",
+                params![dup_id, canonical_id],
+            )?;
+        }
+
+        let pruned_keys: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT vm.vector_key
+                 FROM vector_mappings vm
+                 JOIN memory_records mr ON mr.id = vm.memory_id
+                 WHERE mr.verification_status IN ('superseded', 'retracted')",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, i64>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        let vectors_pruned = tx.execute(
+            "DELETE FROM vector_mappings
+             WHERE memory_id IN (
+                 SELECT id FROM memory_records
+                 WHERE verification_status IN ('superseded', 'retracted')
+             )",
+            [],
+        )?;
+
+        let vectors = self
+            .vectors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for vkey in pruned_keys {
+            if let Ok(key_u64) = u64::try_from(vkey) {
+                vectors.remove(key_u64)?;
+            }
+        }
+        tx.commit()?;
+        Ok(CompactionReport {
+            scanned,
+            deduplicated,
+            vectors_pruned,
+        })
     }
 
     fn filter_search_matches(
@@ -1286,6 +1437,7 @@ fn list_all_records_in_conn(conn: &Connection) -> Result<Vec<MemoryRecord>> {
 
 fn build_memory_record(id: RecordId, input: NewMemory, embedding_version: String) -> MemoryRecord {
     MemoryRecord {
+        schema_version: MEMORY_SCHEMA_VERSION,
         id,
         memory_class: input.memory_class,
         content: input.content,
@@ -1348,6 +1500,7 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
     };
 
     Ok(MemoryRecord {
+        schema_version: r.get::<_, u32>(19).unwrap_or(MEMORY_SCHEMA_VERSION),
         id: parse_id(0, &id_str)?,
         memory_class: MemoryClass::from_db_str(&class_str)
             .ok_or_else(|| from_db_err(1, "memory_class", &class_str))?,

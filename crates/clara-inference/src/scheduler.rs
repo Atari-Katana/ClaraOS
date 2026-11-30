@@ -10,7 +10,10 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 
 use crate::error::{InferenceError, Result};
 use crate::llamacpp::LlamaCppBackend;
-use crate::types::{GenerateRequest, GenerateResponse, InferenceBackend, InferencePriority};
+use crate::types::{
+    ChatMessage, ChatTokenCount, ContextWindowInfo, EngineTelemetry, GenerateRequest,
+    GenerateResponse, InferenceBackend, InferencePriority,
+};
 
 struct ActiveJob {
     priority: InferencePriority,
@@ -127,7 +130,15 @@ impl InferenceScheduler {
         {
             let mut q = self.queue.lock().await;
             if q.len() >= self.max_queued {
-                return Err(InferenceError::QueueFull(self.max_queued));
+                // Prune jobs whose callers already timed out or cancelled before rejecting.
+                let live: Vec<QueuedJob> = q
+                    .drain()
+                    .filter(|j| !j.resp_tx.is_closed() && !*j.cancel_rx.borrow())
+                    .collect();
+                *q = BinaryHeap::from(live);
+                if q.len() >= self.max_queued {
+                    return Err(InferenceError::QueueFull(self.max_queued));
+                }
             }
             let seq = self.seq_gen.fetch_add(1, Ordering::Relaxed);
             q.push(QueuedJob {
@@ -160,15 +171,11 @@ impl InferenceScheduler {
                     return res.map_err(|_| InferenceError::Cancelled)?;
                 }
                 res = cancel_rx.changed(), if !cancel_closed => {
-                    match res {
-                        Ok(()) => {
-                            if *cancel_rx.borrow() {
-                                return Err(InferenceError::Cancelled);
-                            }
-                        }
-                        Err(_) => {
-                            cancel_closed = true;
-                        }
+                    if res.is_err() {
+                        cancel_closed = true;
+                    }
+                    if *cancel_rx.borrow() {
+                        return Err(InferenceError::Cancelled);
                     }
                 }
                 () = &mut timeout_sleep => {
@@ -272,6 +279,22 @@ impl InferenceScheduler {
     #[must_use]
     pub fn dyn_backend(&self) -> &Arc<dyn InferenceBackend> {
         &self.backend
+    }
+
+    /// Introspect the active backend's context window capacity.
+    #[must_use]
+    pub fn context_window(&self) -> ContextWindowInfo {
+        self.backend.context_window()
+    }
+
+    /// Query KV-cache and radix-cache telemetry from the active backend.
+    pub async fn kv_cache_metrics(&self) -> Result<EngineTelemetry> {
+        self.backend.kv_cache_metrics().await
+    }
+
+    /// Count or estimate prompt tokens for `messages` via the active backend.
+    pub async fn count_chat_tokens(&self, messages: &[ChatMessage]) -> Result<ChatTokenCount> {
+        self.backend.count_chat_tokens(messages).await
     }
 
     /// Run the scheduler worker loop until `shutdown_rx` signals `true`.

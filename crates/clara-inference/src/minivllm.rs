@@ -129,7 +129,8 @@ struct OpenAiChoice {
 
 #[derive(Deserialize)]
 struct OpenAiMessage {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -417,6 +418,38 @@ impl MiniVllmBackend {
         .map_err(|_| InferenceError::Timeout(5_000))?
     }
 
+    /// Check whether the managed Python worker is still alive, respawning it
+    /// automatically if it exited unexpectedly. Returns `true` if a respawn occurred.
+    pub async fn ensure_worker_alive(&self) -> Result<bool> {
+        if self.external {
+            return Ok(false);
+        }
+        let exited = {
+            let mut guard = self.child.lock().await;
+            if let Some(ref mut child) = *guard {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        warn!(%status, "mini-vLLM worker exited unexpectedly; respawning");
+                        *guard = None;
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(e) => {
+                        warn!(error = %e, "failed to poll mini-vLLM worker; respawning");
+                        *guard = None;
+                        true
+                    }
+                }
+            } else {
+                true
+            }
+        };
+        if exited {
+            let _ = self.start().await?;
+        }
+        Ok(exited)
+    }
+
     /// Query `/v1/minivllm/telemetry`.
     pub async fn telemetry(&self) -> Result<EngineTelemetry> {
         if !self.external && self.child.lock().await.is_none() {
@@ -543,7 +576,7 @@ impl MiniVllmBackend {
             total_tokens: u.total_tokens,
         });
         Ok(build_non_stream_response(
-            choice.message.content,
+            choice.message.content.unwrap_or_default(),
             choice.finish_reason,
             usage,
             reasoning_tokens,
@@ -832,5 +865,31 @@ impl InferenceBackend for MiniVllmBackend {
         Box::pin(self.generate_stream(req, cancel_rx, move |delta| {
             let _ = on_delta.try_send(delta.text.clone());
         }))
+    }
+
+    fn kv_cache_metrics<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<EngineTelemetry>> + Send + 'a>> {
+        Box::pin(self.telemetry())
+    }
+
+    fn context_window(&self) -> crate::types::ContextWindowInfo {
+        let max_context_tokens = self
+            .config
+            .try_lock()
+            .map(|cfg| cfg.max_ctx)
+            .unwrap_or(4096);
+        crate::types::ContextWindowInfo {
+            max_context_tokens,
+            reserved_output_tokens: 512.min(max_context_tokens / 4),
+            supports_kv_cache_metrics: true,
+        }
+    }
+
+    fn count_chat_tokens<'a>(
+        &'a self,
+        messages: &'a [ChatMessage],
+    ) -> Pin<Box<dyn Future<Output = Result<ChatTokenCount>> + Send + 'a>> {
+        Box::pin(self.count_chat_tokens(messages, Duration::from_secs(5)))
     }
 }

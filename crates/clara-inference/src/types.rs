@@ -200,7 +200,7 @@ pub struct EngineHealth {
 }
 
 /// Telemetry snapshot reported by Dreadnought `/v1/dreadnought/telemetry`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EngineTelemetry {
     pub in_flight_requests: usize,
     pub kv_free_pages: usize,
@@ -208,6 +208,24 @@ pub struct EngineTelemetry {
     pub radix_cached_pages: usize,
     pub radix_hit_rate: f64,
     pub speculative_mean_tokens_per_step: f64,
+}
+
+/// Context window metadata exposed by an [`InferenceBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextWindowInfo {
+    pub max_context_tokens: usize,
+    pub reserved_output_tokens: usize,
+    pub supports_kv_cache_metrics: bool,
+}
+
+impl Default for ContextWindowInfo {
+    fn default() -> Self {
+        Self {
+            max_context_tokens: 4096,
+            reserved_output_tokens: 512,
+            supports_kv_cache_metrics: false,
+        }
+    }
 }
 
 /// Host RAM and GPU VRAM telemetry snapshot.
@@ -234,4 +252,34 @@ pub trait InferenceBackend: Send + Sync {
         cancel_rx: watch::Receiver<bool>,
         on_delta: mpsc::Sender<String>,
     ) -> Pin<Box<dyn Future<Output = Result<GenerateResponse>> + Send + 'a>>;
+
+    /// Report KV cache and radix-cache telemetry if supported by the backend.
+    fn kv_cache_metrics<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<EngineTelemetry>> + Send + 'a>> {
+        Box::pin(async { Ok(EngineTelemetry::default()) })
+    }
+
+    /// Introspect the backend's configured context window capacity.
+    fn context_window(&self) -> ContextWindowInfo {
+        ContextWindowInfo::default()
+    }
+
+    /// Count or estimate prompt tokens for `messages` against the backend's context window.
+    fn count_chat_tokens<'a>(
+        &'a self,
+        messages: &'a [ChatMessage],
+    ) -> Pin<Box<dyn Future<Output = Result<ChatTokenCount>> + Send + 'a>> {
+        let max_context_tokens = self.context_window().max_context_tokens;
+        let prompt_tokens = messages
+            .iter()
+            .map(|m| m.content.split_whitespace().count().saturating_add(4))
+            .sum();
+        Box::pin(async move {
+            Ok(ChatTokenCount {
+                prompt_tokens,
+                max_context_tokens,
+            })
+        })
+    }
 }

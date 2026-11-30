@@ -164,3 +164,131 @@ pub struct AgentResult {
     pub verified: bool,
     pub critic_notes: Option<String>,
 }
+
+/// Typed handoff contract between Bureau roles enforcing bounded execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffContract {
+    pub from_role: BureauRole,
+    pub to_role: BureauRole,
+    pub turn_index: u32,
+    pub max_turns: u32,
+    pub goal_summary: String,
+    pub required_capabilities: Vec<ToolCapability>,
+}
+
+/// Bounded multi-agent state machine guard enforcing turn budgets and cycle detection.
+#[derive(Debug, Clone)]
+pub struct TransitionGuard {
+    max_turns: u32,
+    current_turn: u32,
+    visited: Vec<(BureauRole, u64)>,
+}
+
+impl TransitionGuard {
+    /// Create a new guard with an explicit `max_turns` budget.
+    #[must_use]
+    pub fn new(max_turns: u32) -> Self {
+        Self {
+            max_turns: max_turns.max(1),
+            current_turn: 0,
+            visited: Vec::new(),
+        }
+    }
+
+    /// Number of transitions completed so far.
+    #[must_use]
+    pub const fn current_turn(&self) -> u32 {
+        self.current_turn
+    }
+
+    /// Validate and record a role handoff, rejecting turn-budget overruns and cycles.
+    pub fn try_transition(&mut self, contract: &HandoffContract) -> std::result::Result<(), String> {
+        let effective_max = self.max_turns.min(contract.max_turns.max(1));
+        if self.current_turn >= effective_max || contract.turn_index >= effective_max {
+            return Err(format!(
+                "turn budget exceeded: turn {} >= max_turns {}",
+                self.current_turn.max(contract.turn_index),
+                effective_max
+            ));
+        }
+        if contract.turn_index != self.current_turn {
+            return Err(format!(
+                "out-of-order turn_index {} (expected {})",
+                contract.turn_index, self.current_turn
+            ));
+        }
+
+        let goal_hash = fnv1a_64(contract.goal_summary.trim().as_bytes());
+        if contract.from_role == contract.to_role {
+            return Err(format!(
+                "self-loop detected for role {}",
+                contract.to_role.as_str()
+            ));
+        }
+
+        if self
+            .visited
+            .iter()
+            .any(|&(role, hash)| role == contract.to_role && hash == goal_hash)
+        {
+            return Err(format!(
+                "cycle detected transitioning from {} to {}",
+                contract.from_role.as_str(),
+                contract.to_role.as_str()
+            ));
+        }
+
+        self.visited.push((contract.to_role, goal_hash));
+        self.current_turn = self.current_turn.saturating_add(1);
+        Ok(())
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transition_guard_enforces_turn_budget_and_cycle_detection() {
+        let mut guard = TransitionGuard::new(3);
+        let first = HandoffContract {
+            from_role: BureauRole::Researcher,
+            to_role: BureauRole::Engineer,
+            turn_index: 0,
+            max_turns: 3,
+            goal_summary: "implement feature".to_string(),
+            required_capabilities: vec![ToolCapability::ReadMemory],
+        };
+        assert!(guard.try_transition(&first).is_ok());
+
+        let cycle = HandoffContract {
+            from_role: BureauRole::Engineer,
+            to_role: BureauRole::Engineer,
+            turn_index: 1,
+            max_turns: 3,
+            goal_summary: "implement feature".to_string(),
+            required_capabilities: vec![],
+        };
+        assert!(guard.try_transition(&cycle).is_err());
+
+        let second = HandoffContract {
+            from_role: BureauRole::Engineer,
+            to_role: BureauRole::Verifier,
+            turn_index: 1,
+            max_turns: 3,
+            goal_summary: "verify feature".to_string(),
+            required_capabilities: vec![],
+        };
+        assert!(guard.try_transition(&second).is_ok());
+        assert_eq!(guard.current_turn(), 2);
+    }
+}

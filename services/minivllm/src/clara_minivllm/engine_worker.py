@@ -185,7 +185,12 @@ class EngineWorker:
             )
 
         # myvllm SamplingParams forbids temperature <= 1e-10; clamp near-zero to 1e-5
-        safe_temp = max(float(temperature), 1e-5)
+        import math
+
+        temp_val = float(temperature)
+        if not math.isfinite(temp_val) or temp_val < 0.0:
+            raise ValueError(f"Invalid temperature: {temperature}")
+        safe_temp = max(temp_val, 1e-5)
         sampling = SamplingParams(
             temperature=safe_temp,
             max_tokens=max_tokens,

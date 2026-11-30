@@ -863,6 +863,7 @@ impl ProjectManager {
             now,
         )?;
 
+        let mut resolved = false;
         for _ in 0..64 {
             let Some(res) = self.bureau.process_next(cancel_rx.clone()).await? else {
                 if let Err(err) = self.ensure_active_generation(project_id, expected_gen) {
@@ -883,6 +884,7 @@ impl ProjectManager {
                     &action_id,
                     now,
                 )?;
+                resolved = true;
                 break;
             };
             if res.task_id != bureau_task_id {
@@ -897,7 +899,17 @@ impl ProjectManager {
                 &res,
                 now,
             )?;
+            resolved = true;
             break;
+        }
+        if !resolved {
+            self.handle_empty_bureau_poll(
+                task_id,
+                bureau_task_id,
+                task.meta.revision,
+                &action_id,
+                now,
+            )?;
         }
         Ok(())
     }

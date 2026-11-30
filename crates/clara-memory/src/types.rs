@@ -109,9 +109,18 @@ impl AccessClass {
     }
 }
 
+/// Current persisted schema version for `MemoryRecord`.
+pub const MEMORY_SCHEMA_VERSION: u32 = 1;
+
+const fn default_schema_version() -> u32 {
+    MEMORY_SCHEMA_VERSION
+}
+
 /// Durable memory record stored in `SQLite` (authoritative source of truth).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryRecord {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub id: RecordId,
     pub memory_class: MemoryClass,
     pub content: String,
@@ -215,4 +224,23 @@ pub enum SignalKind {
     ContradictionDetected,
     UnresolvedQuestion,
     CrossDomainConnection,
+}
+
+/// Summary returned by [`crate::MemoryEngine::compact_and_deduplicate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CompactionReport {
+    pub scanned: usize,
+    pub deduplicated: usize,
+    pub vectors_pruned: usize,
+}
+
+/// Per-query retrieval diagnostics captured by [`crate::MemoryEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RetrievalDiagnostics {
+    pub query_chars: usize,
+    pub latency_us: u64,
+    pub vector_candidates: usize,
+    pub returned_hits: usize,
+    pub top_score: Option<f32>,
+    pub cache_hit: bool,
 }

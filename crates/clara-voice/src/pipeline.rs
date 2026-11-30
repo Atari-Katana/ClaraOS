@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use clara_conversation::ConversationCoordinator;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::cadence::ClauseChunker;
 use crate::error::{Result, VoiceError};
@@ -149,6 +149,96 @@ impl VoicePipeline {
             clara_core::temporal::Actor::Clara,
             "voice_barge_in",
         );
+    }
+
+    /// Pipe streaming LLM token deltas through [`ClauseChunker`] directly into
+    /// [`TtsEngine`] so audio synthesis begins on the first completed clause.
+    pub async fn stream_tokens_to_tts(
+        &self,
+        mut delta_rx: mpsc::Receiver<String>,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> Result<VoiceTurnMetrics> {
+        if *cancel_rx.borrow() {
+            return Err(VoiceError::Cancelled);
+        }
+
+        let stream_start = Instant::now();
+        let mut chunker = ClauseChunker::default();
+        let mut full_reply = String::new();
+        let mut first_clause_ms = None;
+        let mut total_samples = 0usize;
+        let mut spoken = 0usize;
+        let mut cancel_closed = false;
+
+        loop {
+            let maybe_delta = tokio::select! {
+                res = cancel_rx.changed(), if !cancel_closed => {
+                    if res.is_err() {
+                        cancel_closed = true;
+                    }
+                    if *cancel_rx.borrow() {
+                        self.record_barge_in(spoken, spoken, &full_reply);
+                        return Err(VoiceError::Cancelled);
+                    }
+                    continue;
+                }
+                delta = delta_rx.recv() => delta,
+            };
+            let Some(delta) = maybe_delta else {
+                break;
+            };
+
+            full_reply.push_str(&delta);
+            for clause in chunker.push_delta(&delta) {
+                if *cancel_rx.borrow() {
+                    self.record_barge_in(spoken, spoken + 1, &full_reply);
+                    return Err(VoiceError::Cancelled);
+                }
+                let audio = match self.tts.synthesize_clause(&clause, cancel_rx.clone()).await {
+                    Ok(audio) => audio,
+                    Err(VoiceError::Cancelled) => {
+                        self.record_barge_in(spoken, spoken + 1, &full_reply);
+                        return Err(VoiceError::Cancelled);
+                    }
+                    Err(err) => return Err(err),
+                };
+                if first_clause_ms.is_none() {
+                    first_clause_ms = Some(stream_start.elapsed().as_secs_f64() * 1000.0);
+                }
+                total_samples += audio.pcm_s16.len();
+                spoken += 1;
+            }
+        }
+
+        if let Some(tail) = chunker.flush() {
+            if *cancel_rx.borrow() {
+                self.record_barge_in(spoken, spoken + 1, &full_reply);
+                return Err(VoiceError::Cancelled);
+            }
+            let audio = match self.tts.synthesize_clause(&tail, cancel_rx.clone()).await {
+                Ok(audio) => audio,
+                Err(VoiceError::Cancelled) => {
+                    self.record_barge_in(spoken, spoken + 1, &full_reply);
+                    return Err(VoiceError::Cancelled);
+                }
+                Err(err) => return Err(err),
+            };
+            if first_clause_ms.is_none() {
+                first_clause_ms = Some(stream_start.elapsed().as_secs_f64() * 1000.0);
+            }
+            total_samples += audio.pcm_s16.len();
+            spoken += 1;
+        }
+
+        Ok(VoiceTurnMetrics {
+            transcript: String::new(),
+            reply_text: full_reply,
+            stt_latency_ms: 0.0,
+            stt_rtf: 0.0,
+            tts_first_clause_ms: first_clause_ms.unwrap_or(0.0),
+            tts_clauses_spoken: spoken,
+            total_samples,
+        })
     }
 }
 

@@ -225,7 +225,8 @@ struct OpenAiChoice {
 
 #[derive(Deserialize)]
 struct OpenAiMessage {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -760,7 +761,7 @@ impl LlamaCppBackend {
             total_tokens: u.total_tokens,
         });
         Ok(build_non_stream_response(
-            choice.message.content,
+            choice.message.content.unwrap_or_default(),
             choice.finish_reason,
             usage,
             reasoning_tokens,
@@ -888,15 +889,11 @@ where
     loop {
         tokio::select! {
             res = cancel_rx.changed(), if !*cancel_closed => {
-                match res {
-                    Ok(()) => {
-                        if *cancel_rx.borrow() {
-                            return Err(InferenceError::Cancelled);
-                        }
-                    }
-                    Err(_) => {
-                        *cancel_closed = true;
-                    }
+                if res.is_err() {
+                    *cancel_closed = true;
+                }
+                if *cancel_rx.borrow() {
+                    return Err(InferenceError::Cancelled);
                 }
             }
             () = &mut timeout_sleep => {
@@ -1136,6 +1133,32 @@ impl InferenceBackend for LlamaCppBackend {
         Box::pin(self.generate_stream(req, cancel_rx, move |delta| {
             let _ = on_delta.try_send(delta.text.clone());
         }))
+    }
+
+    fn kv_cache_metrics<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<EngineTelemetry>> + Send + 'a>> {
+        Box::pin(self.telemetry())
+    }
+
+    fn context_window(&self) -> crate::types::ContextWindowInfo {
+        let max_context_tokens = self
+            .config
+            .try_lock()
+            .map(|cfg| cfg.max_ctx)
+            .unwrap_or(4096);
+        crate::types::ContextWindowInfo {
+            max_context_tokens,
+            reserved_output_tokens: 512.min(max_context_tokens / 4),
+            supports_kv_cache_metrics: true,
+        }
+    }
+
+    fn count_chat_tokens<'a>(
+        &'a self,
+        messages: &'a [ChatMessage],
+    ) -> Pin<Box<dyn Future<Output = Result<ChatTokenCount>> + Send + 'a>> {
+        Box::pin(self.count_chat_tokens(messages, Duration::from_secs(5)))
     }
 }
 

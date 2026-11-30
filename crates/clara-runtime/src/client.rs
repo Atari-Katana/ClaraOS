@@ -15,6 +15,7 @@ use crate::protocol::{IpcRequest, IpcResponse, RuntimeEventEnvelope, RuntimeOp, 
 
 const DAEMON_SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Streaming subscription handle yielding [`RuntimeEventEnvelope`]s from `RuntimeServer`.
 pub struct EventSubscription {
@@ -67,7 +68,7 @@ impl RuntimeClient {
             }
         }
 
-        let _child = Command::new(daemon_bin)
+        let mut child = Command::new(daemon_bin)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -77,6 +78,12 @@ impl RuntimeClient {
         loop {
             if let Ok(client) = Self::connect(&sock_path).await {
                 return Ok(client);
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(RuntimeError::Protocol(format!(
+                    "daemon exited prematurely with {status} before socket {} became ready",
+                    sock_path.display()
+                )));
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(RuntimeError::Timeout(format!(
@@ -95,8 +102,46 @@ impl RuntimeClient {
         &self.sock_path
     }
 
-    /// Execute a single request/response IPC operation.
+    /// Execute a single request/response IPC operation with the default timeout.
     pub async fn call(&self, op: RuntimeOp) -> Result<RuntimePayload> {
+        self.call_with_timeout(op, DEFAULT_IPC_TIMEOUT).await
+    }
+
+    /// Execute a single request/response IPC operation with an explicit timeout.
+    pub async fn call_with_timeout(
+        &self,
+        op: RuntimeOp,
+        timeout: Duration,
+    ) -> Result<RuntimePayload> {
+        tokio::time::timeout(timeout, self.call_inner(op))
+            .await
+            .map_err(|_| {
+                RuntimeError::Timeout(format!(
+                    "IPC call timed out after {} ms",
+                    timeout.as_millis()
+                ))
+            })?
+    }
+
+    /// Execute an IPC operation, automatically respawning the daemon once if the
+    /// worker socket is closed or unreachable.
+    pub async fn call_or_respawn(
+        &self,
+        op: RuntimeOp,
+        paths: &ClaraPaths,
+        daemon_bin: &Path,
+    ) -> Result<RuntimePayload> {
+        match self.call(op.clone()).await {
+            Ok(payload) => Ok(payload),
+            Err(RuntimeError::Io(_)) => {
+                let client = Self::connect_or_spawn_daemon(paths, daemon_bin).await?;
+                client.call(op).await
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    async fn call_inner(&self, op: RuntimeOp) -> Result<RuntimePayload> {
         let stream = UnixStream::connect(&self.sock_path).await?;
         let (read_half, mut write_half) = stream.into_split();
 

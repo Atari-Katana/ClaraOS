@@ -197,7 +197,7 @@ impl AutonomyGovernor {
                     || max_amount.is_none_or(|cap| *reserve_amount >= cap));
 
             if target_id_ok && target_hash_ok && amount_ok {
-                if let Ok(res_id) = self.store.validate_and_reserve(
+                match self.store.validate_and_reserve(
                     approval_id,
                     &action_kind,
                     &categories,
@@ -207,10 +207,17 @@ impl AutonomyGovernor {
                     idempotency_key,
                     now,
                 ) {
-                    return Ok(GovernorDecision::Allow {
-                        reason: format!("authorized by valid grant '{approval_id}'"),
-                        reservation_id: Some(res_id),
-                    });
+                    Ok(res_id) => {
+                        return Ok(GovernorDecision::Allow {
+                            reason: format!("authorized by valid grant '{approval_id}'"),
+                            reservation_id: Some(res_id),
+                        });
+                    }
+                    Err(
+                        crate::error::GovernorError::InvalidApproval(..)
+                        | crate::error::GovernorError::ApprovalNotFound(..),
+                    ) => {}
+                    Err(err) => return Err(err),
                 }
             }
         }

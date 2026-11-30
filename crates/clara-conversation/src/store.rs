@@ -221,7 +221,7 @@ impl SessionStore {
     ) -> Result<SessionRecord> {
         let id = RecordId::new();
         let now_str = now.to_rfc3339();
-        let conn = self.conn.lock().expect("session store mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO conversation_sessions
                 (id, title, status, fresh_context, latest_seq, last_completed_at, created_at, updated_at)
@@ -248,7 +248,7 @@ impl SessionStore {
 
     /// Fetch a session by ID.
     pub fn get_session(&self, session_id: RecordId) -> Result<Option<SessionRecord>> {
-        let conn = self.conn.lock().expect("session store mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.query_row(
             "SELECT id, title, status, fresh_context, latest_seq, last_completed_at, created_at, updated_at
              FROM conversation_sessions
@@ -263,7 +263,7 @@ impl SessionStore {
     /// Restore the most recent resumable (`active`/`interrupted`) session, or else the most
     /// recent session with at least one `completed` turn.
     pub fn restore_latest_session(&self) -> Result<Option<(SessionRecord, Vec<TurnRecord>)>> {
-        let conn = self.conn.lock().expect("session store mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let resumable: Option<SessionRecord> = conn
             .query_row(
                 "SELECT id, title, status, fresh_context, latest_seq, last_completed_at, created_at, updated_at
@@ -308,7 +308,7 @@ impl SessionStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<TurnRecord>> {
-        let conn = self.conn.lock().expect("session store mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         list_turns_conn(&conn, session_id, limit, offset)
     }
 
@@ -317,7 +317,7 @@ impl SessionStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().expect("session store mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = conn.prepare(
             "SELECT id, session_id, seq, request_id, role, content, status,
@@ -343,7 +343,7 @@ impl SessionStore {
         content: &str,
         now: DateTime<Utc>,
     ) -> Result<TurnRecord> {
-        let mut conn = self.conn.lock().expect("session store mutex poisoned");
+        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let sid_str = session_id.to_string();
 
@@ -412,7 +412,7 @@ impl SessionStore {
         model: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<TurnRecord> {
-        let mut conn = self.conn.lock().expect("session store mutex poisoned");
+        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let sid_str = session_id.to_string();
 
@@ -480,7 +480,7 @@ impl SessionStore {
         partial_content: &str,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let conn = self.conn.lock().expect("session store mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let now_str = now.to_rfc3339();
         let updated = conn.execute(
             "UPDATE conversation_turns
@@ -519,7 +519,7 @@ impl SessionStore {
         total_ms: f64,
         now: DateTime<Utc>,
     ) -> Result<TurnRecord> {
-        let mut conn = self.conn.lock().expect("session store mutex poisoned");
+        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now_str = now.to_rfc3339();
         let tid_str = turn_id.to_string();
@@ -601,7 +601,7 @@ impl SessionStore {
         if max_turns == 0 {
             return Ok(None);
         }
-        let conn = self.conn.lock().expect("session store mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let exclude_str = exclude_session_id.map(|id| id.to_string());
         let source_session: Option<String> = conn
             .query_row(
@@ -655,7 +655,7 @@ impl SessionStore {
         summary: &str,
         now: DateTime<Utc>,
     ) -> Result<SessionSummaryRecord> {
-        let mut conn = self.conn.lock().expect("session store mutex poisoned");
+        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let sid_str = session_id.to_string();
 
@@ -704,7 +704,7 @@ impl SessionStore {
         session_id: RecordId,
         from_seq: u64,
     ) -> Result<usize> {
-        let conn = self.conn.lock().expect("session store mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = conn.execute(
             "UPDATE conversation_summaries
              SET superseded = 1
@@ -716,7 +716,7 @@ impl SessionStore {
 
     /// List non-superseded summaries for a session ordered by `start_seq ASC, revision DESC`.
     pub fn list_active_summaries(&self, session_id: RecordId) -> Result<Vec<SessionSummaryRecord>> {
-        let conn = self.conn.lock().expect("session store mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT id, session_id, start_seq, end_seq, revision, superseded, summary, created_at
              FROM conversation_summaries

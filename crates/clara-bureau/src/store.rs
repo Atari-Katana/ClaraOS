@@ -144,6 +144,85 @@ impl BureauStore {
         Ok(())
     }
 
+    /// Atomically insert a new task and advance it through `Created -> Validated -> Queued`.
+    pub fn insert_and_queue_task(&self, spec: &BureauTaskSpec, now: DateTime<Utc>) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tools_json = serde_json::to_string(&spec.allowed_tools)?;
+        let now_str = now.to_rfc3339();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO bureau_tasks (
+                id, role, goal, allowed_tools_json, max_tokens, deadline,
+                parent_task_id, max_retries, lifecycle, attempts, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?10)",
+            params![
+                spec.id.to_string(),
+                spec.role.as_str(),
+                spec.goal,
+                tools_json,
+                spec.max_tokens,
+                spec.deadline.to_rfc3339(),
+                spec.parent_task_id.map(|p| p.to_string()),
+                spec.max_retries,
+                AgentLifecycle::Queued.as_str(),
+                now_str,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO bureau_audit (task_id, event, detail, recorded_at) VALUES (?1, 'created', ?2, ?3)",
+            params![spec.id.to_string(), spec.goal, now_str],
+        )?;
+        tx.execute(
+            "INSERT INTO bureau_audit (task_id, event, detail, recorded_at) VALUES (?1, 'validated', 'policy validated', ?2)",
+            params![spec.id.to_string(), now_str],
+        )?;
+        tx.execute(
+            "INSERT INTO bureau_audit (task_id, event, detail, recorded_at) VALUES (?1, 'queued', 'queued for execution', ?2)",
+            params![spec.id.to_string(), now_str],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Count tasks currently in `queued`, `running`, or `verifying` state.
+    pub fn count_active_and_queued(&self) -> Result<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM bureau_tasks WHERE lifecycle IN ('queued', 'running', 'verifying')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Look up the `BureauRole` of an existing task by `task_id`.
+    pub fn get_task_role(&self, task_id: RecordId) -> Result<Option<BureauRole>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let role_str: Option<String> = conn
+            .query_row(
+                "SELECT role FROM bureau_tasks WHERE id = ?1",
+                params![task_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        role_str
+            .map(|s| {
+                BureauRole::from_db_str(&s).ok_or_else(|| {
+                    BureauError::PolicyViolation(format!("corrupt bureau role in DB: {s}"))
+                })
+            })
+            .transpose()
+    }
+
     /// Transition task lifecycle with validation and append-only audit entry.
     pub fn transition(
         &self,
@@ -156,7 +235,7 @@ impl BureauStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let cur_str: Option<String> = tx
             .query_row(
                 "SELECT lifecycle FROM bureau_tasks WHERE id = ?1",
@@ -167,7 +246,9 @@ impl BureauStore {
         let Some(cur_s) = cur_str else {
             return Err(BureauError::NotFound(task_id.to_string()));
         };
-        let cur = AgentLifecycle::from_db_str(&cur_s).unwrap_or(AgentLifecycle::Created);
+        let cur = AgentLifecycle::from_db_str(&cur_s).ok_or_else(|| {
+            BureauError::PolicyViolation(format!("corrupt lifecycle state in DB: {cur_s}"))
+        })?;
         if cur != next && !cur.can_transition_to(next) {
             return Err(BureauError::InvalidTransition {
                 from: cur,
@@ -205,7 +286,7 @@ impl BureauStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row: Option<TaskRow> = tx
             .query_row(
                 "SELECT id, role, goal, allowed_tools_json, max_tokens, deadline,
@@ -259,8 +340,13 @@ impl BureauStore {
         )?;
         tx.commit()?;
 
-        let id = RecordId(Uuid::parse_str(&id_s).unwrap_or_default());
-        let role = BureauRole::from_db_str(&role_s).unwrap_or(BureauRole::Researcher);
+        let id = RecordId(
+            Uuid::parse_str(&id_s)
+                .map_err(|e| BureauError::PolicyViolation(format!("corrupt task id in DB: {e}")))?,
+        );
+        let role = BureauRole::from_db_str(&role_s).ok_or_else(|| {
+            BureauError::PolicyViolation(format!("corrupt bureau role in DB: {role_s}"))
+        })?;
         let allowed_tools: Vec<ToolCapability> = serde_json::from_str(&tools_json)?;
         let deadline =
             DateTime::parse_from_rfc3339(&deadline_s).map_or(now, |d| d.with_timezone(&Utc));
@@ -338,7 +424,7 @@ impl BureauStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now_str = now.to_rfc3339();
         let failed_count = tx.execute(
             "INSERT INTO bureau_audit (task_id, event, detail, recorded_at)
@@ -393,7 +479,7 @@ impl BureauStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now_str = now.to_rfc3339();
         let pid = project_id.to_string();
         tx.execute(

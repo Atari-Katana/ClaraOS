@@ -22,9 +22,14 @@ impl PolicyEngine {
                 "bureau task deadline is already in the past".to_string(),
             ));
         }
-        if spec.max_tokens == 0 {
+        if spec.max_tokens == 0 || spec.max_tokens > 65_536 {
             return Err(BureauError::PolicyViolation(
-                "bureau task max_tokens must be > 0".to_string(),
+                "bureau task max_tokens must be in 1..=65536".to_string(),
+            ));
+        }
+        if spec.max_retries > 10 {
+            return Err(BureauError::PolicyViolation(
+                "bureau task max_retries cannot exceed 10".to_string(),
             ));
         }
 

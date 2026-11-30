@@ -94,7 +94,7 @@ def create_app(worker: EngineWorker | None = None) -> FastAPI:
     ) -> dict[str, int]:
         w: EngineWorker = request.app.state.worker
         msgs = [m.model_dump() for m in body.messages]
-        prompt_tokens, _ = w.count_chat_tokens(msgs)
+        prompt_tokens, _ = await asyncio.to_thread(w.count_chat_tokens, msgs)
         return {
             "prompt_tokens": prompt_tokens,
             "max_context_tokens": w.max_context_tokens,

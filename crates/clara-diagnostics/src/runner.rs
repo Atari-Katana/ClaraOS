@@ -1138,10 +1138,20 @@ impl DiagnosticsRunner {
             let wait_fut = child.wait();
             tokio::pin!(wait_fut);
             let res = if let Some(rx) = cancel_rx {
-                tokio::select! {
-                    res = &mut wait_fut => WaitOutcome::Exited(res),
-                    () = tokio::time::sleep(timeout) => WaitOutcome::TimedOut,
-                    _ = rx.changed() => WaitOutcome::Cancelled,
+                let mut cancel_closed = false;
+                loop {
+                    tokio::select! {
+                        res = &mut wait_fut => break WaitOutcome::Exited(res),
+                        () = tokio::time::sleep(timeout) => break WaitOutcome::TimedOut,
+                        res = rx.changed(), if !cancel_closed => {
+                            if res.is_err() {
+                                cancel_closed = true;
+                            }
+                            if *rx.borrow() {
+                                break WaitOutcome::Cancelled;
+                            }
+                        }
+                    }
                 }
             } else {
                 tokio::select! {

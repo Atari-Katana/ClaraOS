@@ -78,18 +78,29 @@ impl SandboxPolicy {
         let canon_root = std::fs::canonicalize(&self.workspace_root)
             .map_err(|e| SandboxError::Execution(format!("canonicalize workspace failed: {e}")))?;
         let candidate = canon_root.join(rel);
-        // Check symlink_metadata so broken symlinks are canonicalized (and rejected) rather than
-        // falling through to the non-existent-file parent check.
         let check_target = if candidate.symlink_metadata().is_ok() {
             std::fs::canonicalize(&candidate)
-        } else if let Some(parent) = candidate.parent() {
-            std::fs::canonicalize(parent)
-                .map(|p| candidate.file_name().map_or(p.clone(), |name| p.join(name)))
         } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "invalid path",
-            ))
+            // Walk up to the deepest existing ancestor so non-existent subdirectories succeed
+            // while still canonicalizing any symlinked ancestors.
+            let mut existing = candidate.as_path();
+            let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+            while existing.symlink_metadata().is_err() {
+                let Some(name) = existing.file_name() else {
+                    break;
+                };
+                suffix.push(name);
+                let Some(parent) = existing.parent() else {
+                    break;
+                };
+                existing = parent;
+            }
+            std::fs::canonicalize(existing).map(|mut base| {
+                for comp in suffix.into_iter().rev() {
+                    base.push(comp);
+                }
+                base
+            })
         }
         .map_err(|e| SandboxError::PathEscape(format!("path resolution failed: {e}")))?;
 

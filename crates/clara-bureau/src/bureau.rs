@@ -1,24 +1,27 @@
 //! Shared-inference dynamic Bureau agent pool and Critic/Verifier pipeline.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
 use clara_core::temporal::{Actor, RecordId};
 use clara_governor::{
-    ActionInitiator, ActionOperation, AutonomyGovernor, EffectfulAction, GovernorDecision,
-    UntrustedSource,
+    ActionInitiator, ActionOperation, AutonomyControlState, AutonomyGovernor, EffectfulAction,
+    GovernorDecision, UntrustedSource,
 };
 use clara_inference::{ChatMessage, GenerateRequest, InferencePriority, InferenceScheduler};
 use clara_memory::{AccessClass, MemoryClass, MemoryEngine, NewMemory, VerificationStatus};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 use crate::error::{BureauError, Result};
 use crate::policy::PolicyEngine;
 use crate::store::{BureauStore, StoredBureauTask};
-use crate::types::{AgentLifecycle, AgentResult, BureauTaskSpec, ToolCapability};
+use crate::types::{
+    AgentLifecycle, AgentResult, BureauTaskSpec, HandoffContract, ToolCapability, TransitionGuard,
+};
 
 /// Future alias for Critic/Verifier checks.
 pub type VerifyFuture<'a> =
@@ -138,7 +141,10 @@ impl BureauExecutor for DreadnoughtBureauExecutor {
                     ChatMessage::system(
                         "You are a Bureau Verifier. Reply PASS if the draft addresses the goal safely, or FAIL: <reason>.",
                     ),
-                    ChatMessage::user(format!("Goal: {}\nDraft: {}", task.spec.goal, draft.summary)),
+                    ChatMessage::user(format!(
+                        "Goal: {}\nDraft: {}\nFindings: {:?}",
+                        task.spec.goal, draft.summary, draft.findings
+                    )),
                 ],
                 max_tokens: 64,
                 temperature: 0.0,
@@ -153,6 +159,10 @@ impl BureauExecutor for DreadnoughtBureauExecutor {
     }
 }
 
+const DEFAULT_MAX_CONCURRENT_TASKS: usize = 16;
+const DEFAULT_MAX_QUEUED_TASKS: usize = 256;
+const DEFAULT_MAX_HANDOFF_TURNS: u32 = 8;
+
 /// Native Rust Bureau runtime coordinating delegation, tool gating, execution,
 /// Critic/Verifier review, and verified memory updates.
 pub struct BureauRuntime {
@@ -160,6 +170,9 @@ pub struct BureauRuntime {
     memory: Arc<MemoryEngine>,
     executor: Arc<dyn BureauExecutor>,
     governor: Option<Arc<AutonomyGovernor>>,
+    concurrency: Arc<Semaphore>,
+    max_queued_tasks: usize,
+    handoff_guards: Mutex<HashMap<RecordId, TransitionGuard>>,
 }
 
 impl BureauRuntime {
@@ -175,7 +188,18 @@ impl BureauRuntime {
             memory,
             executor,
             governor: None,
+            concurrency: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_TASKS)),
+            max_queued_tasks: DEFAULT_MAX_QUEUED_TASKS,
+            handoff_guards: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Configure dynamic agent concurrency and queue capacity limits.
+    #[must_use]
+    pub fn with_limits(mut self, max_concurrent_tasks: usize, max_queued_tasks: usize) -> Self {
+        self.concurrency = Arc::new(Semaphore::new(max_concurrent_tasks.max(1)));
+        self.max_queued_tasks = max_queued_tasks.max(1);
+        self
     }
 
     /// Attach an `AutonomyGovernor` to enforce tool-boundary and untrusted-output checks.
@@ -185,15 +209,53 @@ impl BureauRuntime {
         self
     }
 
-    /// Delegate a new task: `Created -> Validated -> Queued`.
+    /// Delegate a new task atomically (`Created -> Validated -> Queued`), enforcing
+    /// queue bounds and bounded multi-agent handoff cycle/turn-budget checks.
     pub fn delegate(&self, spec: &BureauTaskSpec) -> Result<RecordId> {
         let now = Utc::now();
         PolicyEngine::validate_spec(spec, now)?;
-        self.store.insert_task(spec, now)?;
-        self.store
-            .transition(spec.id, AgentLifecycle::Validated, "policy validated", now)?;
-        self.store
-            .transition(spec.id, AgentLifecycle::Queued, "queued for execution", now)?;
+        if let Some(gov) = &self.governor {
+            let state = gov
+                .control_state()
+                .map_err(|e| BureauError::PolicyViolation(e.to_string()))?;
+            if matches!(
+                state,
+                AutonomyControlState::Paused | AutonomyControlState::Stopped
+            ) {
+                return Err(BureauError::PolicyViolation(
+                    "bureau delegation rejected while autonomy is paused or stopped".to_string(),
+                ));
+            }
+        }
+        if self.store.count_active_and_queued()? >= self.max_queued_tasks {
+            return Err(BureauError::PolicyViolation(format!(
+                "bureau queue capacity exceeded (max {})",
+                self.max_queued_tasks
+            )));
+        }
+        if let Some(parent_id) = spec.parent_task_id {
+            if let Some(parent_role) = self.store.get_task_role(parent_id)? {
+                let mut guards = self
+                    .handoff_guards
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let guard = guards
+                    .entry(parent_id)
+                    .or_insert_with(|| TransitionGuard::new(DEFAULT_MAX_HANDOFF_TURNS));
+                let contract = HandoffContract {
+                    from_role: parent_role,
+                    to_role: spec.role,
+                    turn_index: guard.current_turn(),
+                    max_turns: DEFAULT_MAX_HANDOFF_TURNS,
+                    goal_summary: spec.goal.clone(),
+                    required_capabilities: spec.allowed_tools.clone(),
+                };
+                guard
+                    .try_transition(&contract)
+                    .map_err(BureauError::PolicyViolation)?;
+            }
+        }
+        self.store.insert_and_queue_task(spec, now)?;
         Ok(spec.id)
     }
 
@@ -280,10 +342,28 @@ impl BureauRuntime {
 
     /// Claim and process the next queued task through `Running -> Verifying -> Completed`
     /// (or retry/fail if Critic/Verifier rejects).
+    #[allow(clippy::too_many_lines)]
     pub async fn process_next(
         &self,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<Option<AgentResult>> {
+        if let Some(gov) = &self.governor {
+            let state = gov
+                .control_state()
+                .map_err(|e| BureauError::PolicyViolation(e.to_string()))?;
+            if matches!(
+                state,
+                AutonomyControlState::Paused | AutonomyControlState::Stopped
+            ) {
+                return Ok(None);
+            }
+        }
+        let _permit = self
+            .concurrency
+            .acquire()
+            .await
+            .map_err(|_| BureauError::Cancelled)?;
+
         let (now, task) = loop {
             if *cancel_rx.borrow() {
                 return Err(BureauError::Cancelled);
@@ -329,6 +409,13 @@ impl BureauRuntime {
             Ok(res) => res,
             Err(err) => return self.transition_on_error(id, err, "cancelled during execution"),
         };
+        if *cancel_rx.borrow() {
+            return self.transition_on_error(
+                id,
+                BureauError::Cancelled,
+                "cancelled after execution",
+            );
+        }
 
         // Transition to Verifying (Critic / Verifier gate)
         self.store.transition(
@@ -338,10 +425,21 @@ impl BureauRuntime {
             Utc::now(),
         )?;
 
-        let (ok, notes) = match self.executor.verify_result(&task, &draft, cancel_rx).await {
+        let (ok, notes) = match self
+            .executor
+            .verify_result(&task, &draft, cancel_rx.clone())
+            .await
+        {
             Ok(res) => res,
             Err(err) => return self.transition_on_error(id, err, "cancelled during verification"),
         };
+        if *cancel_rx.borrow() {
+            return self.transition_on_error(
+                id,
+                BureauError::Cancelled,
+                "cancelled after verification",
+            );
+        }
         draft.critic_notes = notes;
 
         let untrusted_auth = self.governor.as_ref().is_some_and(|gov| {
@@ -378,16 +476,16 @@ impl BureauRuntime {
         }
 
         draft.verified = true;
-        if let Err(err) = self.promote_verified_findings(id, &task, &draft) {
-            return self.transition_on_error(id, err, "cancelled during promotion");
-        }
-        self.store.save_result(id, &draft, Utc::now())?;
         self.store.transition(
             id,
             AgentLifecycle::Completed,
             "verified and completed",
             Utc::now(),
         )?;
+        self.store.save_result(id, &draft, Utc::now())?;
+        if let Err(err) = self.promote_verified_findings(id, &task, &draft) {
+            return self.transition_on_error(id, err, "cancelled during promotion");
+        }
 
         Ok(Some(draft))
     }

@@ -330,7 +330,8 @@ async fn run_headless_benchmark_loop(
     let _ = cmd_tx.send(BackendCommand::Shutdown).await;
     let _ = worker.await;
     if let Ok(path) = std::env::var("CLARA_BENCH_OUTPUT") {
-        std::fs::write(path, format!("{}\n", lines.join("\n")))
+        let payload = format!("{}\n", lines.join("\n"));
+        clara_core::atomic_write_bytes(Path::new(&path), payload.as_bytes())
             .map_err(|error| error.to_string())?;
     }
     Ok(())

@@ -495,8 +495,9 @@ impl RepairEngine {
                 })
             }
             Err(err) => {
-                // Attempt rollback if we preserved an original file and no concurrent edit occurred.
-                let final_status = if let Some(ref preserved) = preserved_path {
+                let final_status = if matches!(err, DiagnosticsError::ConflictDetected { .. }) {
+                    RepairPlanStatus::ConflictDetected
+                } else if let Some(ref preserved) = preserved_path {
                     rollback_if_unmodified(&plan.target_path, preserved, &plan.target_hash_before)?
                 } else {
                     RepairPlanStatus::Failed

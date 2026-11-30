@@ -93,6 +93,7 @@ impl CognitiveLoop {
         res
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn step_claimed(
         &self,
         now: DateTime<Utc>,
@@ -153,8 +154,20 @@ impl CognitiveLoop {
             &hits,
         );
 
-        // 4. REASON: invoke Dreadnought / CognitiveReasoner with cancellation.
+        // 4. REASON: invoke Dreadnought / CognitiveReasoner with cancellation and WorkPermit.
+        let mut signal_permit: Option<WorkPermit> = None;
         if claimed.is_none() {
+            let cur_state = self.supervisor.state().await;
+            if matches!(
+                cur_state,
+                LifecycleState::Suspended | LifecycleState::ShuttingDown | LifecycleState::AwaitingResources
+            ) {
+                return Ok(CycleOutcome::IdleRestraint);
+            }
+            let Some(permit) = self.supervisor.quotas().try_acquire_work() else {
+                return Ok(CycleOutcome::BudgetRestrained);
+            };
+            signal_permit = Some(permit);
             self.supervisor
                 .transition_to(
                     LifecycleState::Evaluating,
@@ -188,9 +201,12 @@ impl CognitiveLoop {
         if let Some((ev, permit)) = claimed.take() {
             self.supervisor.complete_event(ev.id, permit).await?;
         } else {
-            self.supervisor
-                .transition_to(LifecycleState::Idle, Some("cognitive cycle complete"))
-                .await?;
+            drop(signal_permit);
+            if self.supervisor.quotas().active_work_count() == 0 {
+                self.supervisor
+                    .transition_to(LifecycleState::Idle, Some("cognitive cycle complete"))
+                    .await?;
+            }
         }
 
         let latency_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);

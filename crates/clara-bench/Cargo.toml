@@ -24,6 +24,7 @@ clara-sandbox = { workspace = true }
 clara-supervisor = { workspace = true }
 clara-ui = { workspace = true }
 clara-uto = { workspace = true }
+clara-voice = { workspace = true }
 criterion = { workspace = true }
 futures-util = { workspace = true }
 reqwest = { workspace = true }
@@ -37,4 +38,36 @@ harness = false
 
 [[bench]]
 name = "stage1_supervisor"
+harness = false
+
+[[bench]]
+name = "ipc_roundtrip"
+harness = false
+
+[[bench]]
+name = "vram_budget"
+harness = false
+
+[[bench]]
+name = "bureau_routing"
+harness = false
+
+[[bench]]
+name = "engram_lookup"
+harness = false
+
+[[bench]]
+name = "cadence_chunker"
+harness = false
+
+[[bench]]
+name = "state_persistence"
+harness = false
+
+[[bench]]
+name = "license_verify"
+harness = false
+
+[[bench]]
+name = "startup_probe"
 harness = false
