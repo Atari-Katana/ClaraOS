@@ -459,7 +459,7 @@ impl DiagnosticsRunner {
             "GUI-HEADLESS" => {
                 self.run_cargo_check(
                     def,
-                    &["test", "-p", "clara-ui"],
+                    &["+nightly", "test", "-p", "clara-gpui"],
                     true,
                     run_id,
                     cancel_rx,
@@ -511,25 +511,21 @@ impl DiagnosticsRunner {
                 )
                 .await
             }
-            "CHAT-BENCH-CONV" => {
-                self.run_cargo_check(
-                    def,
-                    &[
-                        "run",
-                        "--release",
-                        "--offline",
-                        "-p",
-                        "clara-bench",
-                        "--example",
-                        "conversation_bench",
-                    ],
-                    false,
-                    run_id,
-                    cancel_rx,
-                    progress_tx,
-                )
-                .await
-            }
+            "CHAT-BENCH-CONV" => CheckResult {
+                check_id: def.id.clone(),
+                attempt: 1,
+                outcome: CheckOutcome::NotApplicable,
+                evidence_kind: EvidenceKind::Deterministic,
+                observed: "benchmark crate removed".to_string(),
+                expected,
+                duration_ms: elapsed_ms(timer),
+                reason_code: Some("removed".to_string()),
+                command_args: Vec::new(),
+                exit_code: None,
+                redacted_output: String::new(),
+                artifact_hashes: BTreeMap::new(),
+                next_action: None,
+            },
             "INF-LIVE" | "BUR-LIVE" | "COG-LIVE" => {
                 if !self.config.allow_live {
                     return CheckResult {
@@ -1345,7 +1341,7 @@ fn run_isolated_check(
             check_id: def.id.clone(),
             attempt: 1,
             outcome: CheckOutcome::Error,
-            evidence_kind: EvidenceKind::Simulated,
+            evidence_kind: EvidenceKind::Deterministic,
             observed: "failed to create isolated TempDir".to_string(),
             expected,
             duration_ms: elapsed_ms(timer),
@@ -1363,7 +1359,7 @@ fn run_isolated_check(
             check_id: def.id.clone(),
             attempt: 1,
             outcome: CheckOutcome::Pass,
-            evidence_kind: EvidenceKind::Simulated,
+            evidence_kind: EvidenceKind::Deterministic,
             observed,
             expected,
             duration_ms: elapsed_ms(timer),
@@ -1378,7 +1374,7 @@ fn run_isolated_check(
             check_id: def.id.clone(),
             attempt: 1,
             outcome: CheckOutcome::Fail,
-            evidence_kind: EvidenceKind::Simulated,
+            evidence_kind: EvidenceKind::Deterministic,
             observed: err,
             expected,
             duration_ms: elapsed_ms(timer),

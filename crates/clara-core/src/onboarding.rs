@@ -72,17 +72,61 @@ impl ResumableDownloadPlan {
     }
 }
 
+impl ModelRecommendation {
+    /// Build a [`ResumableDownloadPlan`] for this recommended model inside `models_dir`.
+    #[must_use]
+    pub fn to_download_plan(
+        &self,
+        models_dir: &Path,
+        url: impl Into<String>,
+        expected_sha256_hex: impl Into<String>,
+    ) -> ResumableDownloadPlan {
+        ResumableDownloadPlan::new(url, models_dir.join(&self.model_id), expected_sha256_hex)
+    }
+}
+
 /// Probe host RAM (`/proc/meminfo`) and GPU VRAM (`sysfs` DRM, fast < 5 ms).
 #[must_use]
 pub fn probe_hardware() -> HardwareProfile {
     let (total_ram_mib, available_ram_mib) = read_proc_meminfo();
     let gpu_vram_total_mib = read_drm_vram_mib();
+    let gpu_name = read_gpu_name();
     HardwareProfile {
         total_ram_mib,
         available_ram_mib,
         gpu_vram_total_mib,
-        gpu_name: None,
+        gpu_name,
     }
+}
+
+fn read_gpu_name() -> Option<String> {
+    if let Ok(entries) = fs::read_dir("/proc/driver/nvidia/gpus") {
+        for entry in entries.flatten() {
+            let info_path = entry.path().join("information");
+            if let Ok(raw) = fs::read_to_string(&info_path) {
+                for line in raw.lines() {
+                    if let Some(rest) = line.strip_prefix("Model:") {
+                        let name = rest.trim();
+                        if !name.is_empty() {
+                            return Some(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let prod_path = entry.path().join("device/product_name");
+            if let Ok(raw) = fs::read_to_string(&prod_path) {
+                let name = raw.trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Recommend a quantized local model tier based on available VRAM / RAM.

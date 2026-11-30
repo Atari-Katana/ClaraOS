@@ -282,4 +282,14 @@ pub trait InferenceBackend: Send + Sync {
             })
         })
     }
+
+    /// Ensure the backend is loaded and ready for inference (reloading if evicted).
+    fn ensure_loaded<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Unload the backend to reclaim GPU VRAM when idle or evicted.
+    fn unload_backend<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
 }

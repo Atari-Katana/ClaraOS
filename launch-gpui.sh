@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
-#  Clara OS — GPUI Desktop Prototype Evaluation Launcher
+#  Clara OS — GPUI Desktop Launcher
 # ==============================================================================
-#  Separate evaluation launcher for `clara-gpui` (leaves ./launch.sh and
-#  `clara-ui` untouched until the GPUI prototype passes its promotion gates).
+#  Launches `clara-gpui` together with `llama-server`.
 # ==============================================================================
 
 set -euo pipefail
@@ -36,7 +35,7 @@ while [[ $# -gt 0 ]]; do
 Usage: $(basename "$0") [OPTIONS]
 
 Options:
-  --check-only   Verify nightly toolchain, clara-gpui binary, config, and Dreadnought.
+  --check-only   Verify nightly toolchain, clara-gpui binary, config, and llama-server.
   --rebuild      Force release rebuild of clara-gpui (cargo +nightly build --release).
   --wayland      Run using Wayland display backend.
   --x11          Force X11/XWayland backend (unsets WAYLAND_DISPLAY).
@@ -58,7 +57,7 @@ fi
 "$GPUI_BIN" --headless-check
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
-    echo "✓ clara-gpui evaluation preflight passed."
+    echo "✓ clara-gpui preflight passed."
     exit 0
 fi
 

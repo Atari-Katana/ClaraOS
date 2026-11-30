@@ -12,7 +12,7 @@ use clara_core::{ClaraConfig, ClaraPaths};
 use clara_diagnostics::{CheckOutcome, ExportFormat, RepairPlanStatus, RunAggregate, RunProfile};
 use clara_governor::AutonomyControlState;
 use clara_supervisor::LifecycleState;
-use clara_ui::{ClaraUiModel, PermissionsSubTab};
+use crate::ui_model::{ClaraUiModel, PermissionsSubTab};
 use gpui::{
     div, img, prelude::FluentBuilder as _, px, svg, AnyElement, App, AppContext, ClipboardItem,
     Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, ObjectFit,

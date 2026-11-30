@@ -772,6 +772,22 @@ impl MemoryEngine {
         Ok(hits)
     }
 
+    /// Return a reference to the active [`EmbeddingProvider`].
+    #[must_use]
+    pub fn embedder(&self) -> &Arc<dyn EmbeddingProvider> {
+        &self.embedder
+    }
+
+    /// Offload embedding model weights from GPU VRAM to host CPU RAM.
+    pub fn offload_embedder_to_cpu(&self) -> Result<()> {
+        self.embedder.offload_to_cpu()
+    }
+
+    /// Reload embedding model weights onto GPU VRAM.
+    pub fn reload_embedder_to_gpu(&self) -> Result<()> {
+        self.embedder.reload_to_gpu()
+    }
+
     /// Return the most recent semantic retrieval diagnostics snapshot, if any.
     #[must_use]
     pub fn last_retrieval_diagnostics(&self) -> Option<RetrievalDiagnostics> {

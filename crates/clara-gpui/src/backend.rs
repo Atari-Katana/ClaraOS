@@ -649,6 +649,19 @@ impl RuntimeHandle {
                     .await
                     .map(|stopped| RuntimePayload::EmergencyStopState { stopped })
                     .map_err(|e| e.to_string()),
+                RuntimeOp::GetVramStatus => rt
+                    .vram_snapshot()
+                    .map(RuntimePayload::VramStatus)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::VoiceSpeakText { text } => rt
+                    .speak_text(&text)
+                    .await
+                    .map(|()| RuntimePayload::Pong)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::VoiceCancel => {
+                    rt.cancel_voice();
+                    Ok(RuntimePayload::Pong)
+                }
                 RuntimeOp::SubscribeEvents { .. } => {
                     Err("SubscribeEvents is only valid over IPC".to_string())
                 }
@@ -975,7 +988,9 @@ fn translate_runtime_event(
         RuntimeEvent::AutonomyActivity { summary } => {
             vec![BackendEvent::LibraryIngested { summary }]
         }
-        RuntimeEvent::ProjectUpdated { .. } => Vec::new(),
+        RuntimeEvent::ProjectUpdated { .. }
+        | RuntimeEvent::VoiceStateChanged { .. }
+        | RuntimeEvent::VoiceBargeIn { .. } => Vec::new(),
     }
 }
 

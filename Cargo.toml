@@ -15,13 +15,11 @@ members = [
     "crates/clara-sandbox",
     "crates/clara-observatory",
     "crates/clara-conversation",
-    "crates/clara-ui",
     "crates/clara-gpui",
     "crates/clara-voice",
     "crates/clara-diagnostics",
     "crates/clara-runtime",
     "crates/clara-daemon",
-    "crates/clara-bench",
 ]
 
 [workspace.package]
@@ -47,11 +45,9 @@ clara-projects = { path = "crates/clara-projects" }
 clara-sandbox = { path = "crates/clara-sandbox" }
 clara-observatory = { path = "crates/clara-observatory" }
 clara-conversation = { path = "crates/clara-conversation" }
-clara-ui = { path = "crates/clara-ui" }
 clara-voice = { path = "crates/clara-voice" }
 clara-diagnostics = { path = "crates/clara-diagnostics" }
 clara-runtime = { path = "crates/clara-runtime" }
-iced = "0.13"
 gpui = { package = "gpui-pre", version = "=0.3.12" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["wayland"] }
 gpui-component = { version = "=0.10.0", default-features = false }

@@ -154,10 +154,38 @@ impl CognitiveLoop {
             &hits,
         );
 
-        // 4. REASON: invoke Dreadnought / CognitiveReasoner with cancellation and WorkPermit.
+        // 4. REASON: enforce queued_inference quota and invoke CognitiveReasoner.
+        let q = self.supervisor.quotas();
+        if q.queued_inference_count() >= q.limits().max_queued_inference {
+            if let Some((ev, permit)) = claimed.take() {
+                self.supervisor
+                    .store()
+                    .set_event_status(ev.id, EventStatus::Pending)?;
+                drop(permit);
+            }
+            self.supervisor
+                .transition_to(
+                    LifecycleState::AwaitingResources,
+                    Some("inference queue quota saturated"),
+                )
+                .await?;
+            return Ok(CycleOutcome::BudgetRestrained);
+        }
+
         let mut signal_permit: Option<WorkPermit> = None;
         if claimed.is_none() {
-            let cur_state = self.supervisor.state().await;
+            let mut cur_state = self.supervisor.state().await;
+            if cur_state == LifecycleState::AwaitingResources
+                && q.has_event_window_capacity(now)
+                && q.active_work_count() == 0
+                && q.queued_inference_count() < q.limits().max_queued_inference
+            {
+                let _ = self
+                    .supervisor
+                    .transition_to(LifecycleState::Idle, Some("resource quotas cleared"))
+                    .await;
+                cur_state = self.supervisor.state().await;
+            }
             if matches!(
                 cur_state,
                 LifecycleState::Suspended | LifecycleState::ShuttingDown | LifecycleState::AwaitingResources

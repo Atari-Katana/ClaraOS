@@ -1,5 +1,6 @@
 //! Bounded priority scheduler and token accounting for shared inference.
 
+use std::any::Any;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +16,23 @@ use crate::types::{
     GenerateResponse, InferenceBackend, InferencePriority,
 };
 
+/// Type-erased RAII permit held by a [`QueuedJob`] while waiting in the scheduler queue.
+pub struct QueueSlotPermit(#[allow(dead_code)] Box<dyn Any + Send + Sync>);
+
+impl QueueSlotPermit {
+    /// Wrap any `Send + Sync + 'static` RAII guard (such as `clara_supervisor::InferencePermit`).
+    #[must_use]
+    pub fn new<T: Send + Sync + 'static>(permit: T) -> Self {
+        Self(Box::new(permit))
+    }
+}
+
+/// External queue quota gate (e.g., `QuotaTracker`) coupled to [`InferenceScheduler`].
+pub trait InferenceQueueGate: Send + Sync {
+    fn try_acquire(&self) -> Option<QueueSlotPermit>;
+    fn limit(&self) -> usize;
+}
+
 struct ActiveJob {
     priority: InferencePriority,
     cancel_tx: watch::Sender<bool>,
@@ -28,6 +46,7 @@ struct QueuedJob {
     cancel_rx: watch::Receiver<bool>,
     on_delta: Option<mpsc::Sender<String>>,
     resp_tx: oneshot::Sender<Result<GenerateResponse>>,
+    quota_permit: Option<QueueSlotPermit>,
 }
 
 impl PartialEq for QueuedJob {
@@ -54,6 +73,7 @@ pub struct InferenceScheduler {
     backend: Arc<dyn InferenceBackend>,
     llamacpp_backend: Option<Arc<LlamaCppBackend>>,
     max_queued: usize,
+    queue_gate: Option<Arc<dyn InferenceQueueGate>>,
     queue: Mutex<BinaryHeap<QueuedJob>>,
     active_job: Mutex<Option<ActiveJob>>,
     seq_gen: AtomicU64,
@@ -71,6 +91,7 @@ impl InferenceScheduler {
             backend: dyn_backend,
             llamacpp_backend: Some(backend),
             max_queued: max_queued.max(1),
+            queue_gate: None,
             queue: Mutex::new(BinaryHeap::new()),
             active_job: Mutex::new(None),
             seq_gen: AtomicU64::new(0),
@@ -87,6 +108,7 @@ impl InferenceScheduler {
             backend,
             llamacpp_backend: None,
             max_queued: max_queued.max(1),
+            queue_gate: None,
             queue: Mutex::new(BinaryHeap::new()),
             active_job: Mutex::new(None),
             seq_gen: AtomicU64::new(0),
@@ -94,6 +116,14 @@ impl InferenceScheduler {
             total_prompt_tokens: AtomicU64::new(0),
             total_completion_tokens: AtomicU64::new(0),
         }
+    }
+
+    /// Attach an external [`InferenceQueueGate`] (such as `QuotaTracker`) to enforce
+    /// workspace-wide queued inference limits.
+    #[must_use]
+    pub fn with_queue_gate(mut self, gate: Arc<dyn InferenceQueueGate>) -> Self {
+        self.queue_gate = Some(gate);
+        self
     }
 
     /// Submit a non-streaming generation request into the priority queue and await its response.
@@ -129,7 +159,9 @@ impl InferenceScheduler {
         let (resp_tx, mut resp_rx) = oneshot::channel();
         {
             let mut q = self.queue.lock().await;
-            if q.len() >= self.max_queued {
+            let mut permit = self.queue_gate.as_ref().and_then(|g| g.try_acquire());
+            let gate_saturated = self.queue_gate.is_some() && permit.is_none();
+            if q.len() >= self.max_queued || gate_saturated {
                 // Prune jobs whose callers already timed out or cancelled before rejecting.
                 let live: Vec<QueuedJob> = q
                     .drain()
@@ -138,6 +170,14 @@ impl InferenceScheduler {
                 *q = BinaryHeap::from(live);
                 if q.len() >= self.max_queued {
                     return Err(InferenceError::QueueFull(self.max_queued));
+                }
+                if permit.is_none() {
+                    if let Some(ref gate) = self.queue_gate {
+                        permit = gate.try_acquire();
+                        if permit.is_none() {
+                            return Err(InferenceError::QueueFull(gate.limit()));
+                        }
+                    }
                 }
             }
             let seq = self.seq_gen.fetch_add(1, Ordering::Relaxed);
@@ -149,6 +189,7 @@ impl InferenceScheduler {
                 cancel_rx: cancel_rx.clone(),
                 on_delta,
                 resp_tx,
+                quota_permit: permit,
             });
         }
         if priority == InferencePriority::UserInterrupt {
@@ -193,12 +234,17 @@ impl InferenceScheduler {
             let mut q = self.queue.lock().await;
             q.pop()
         };
-        let Some(job) = job else {
+        let Some(mut job) = job else {
             return false;
         };
+        drop(job.quota_permit.take());
 
         if job.resp_tx.is_closed() || *job.cancel_rx.borrow() {
             let _ = job.resp_tx.send(Err(InferenceError::Cancelled));
+            return true;
+        }
+        if let Err(err) = self.backend.ensure_loaded().await {
+            let _ = job.resp_tx.send(Err(err));
             return true;
         }
 
@@ -359,6 +405,7 @@ mod tests {
                 cancel_rx: rx.clone(),
                 on_delta: None,
                 resp_tx: tx1,
+                quota_permit: None,
             });
             q.push(QueuedJob {
                 priority: req2.priority,
@@ -368,6 +415,7 @@ mod tests {
                 cancel_rx: rx.clone(),
                 on_delta: None,
                 resp_tx: tx2,
+                quota_permit: None,
             });
             assert_eq!(q.pop().unwrap().priority, InferencePriority::UserInterrupt);
             assert_eq!(q.pop().unwrap().priority, InferencePriority::Background);
@@ -386,6 +434,7 @@ mod tests {
                 cancel_rx: rx.clone(),
                 on_delta: None,
                 resp_tx: t1,
+                quota_permit: None,
             });
             q.push(QueuedJob {
                 priority: InferencePriority::Normal,
@@ -395,6 +444,7 @@ mod tests {
                 cancel_rx: rx.clone(),
                 on_delta: None,
                 resp_tx: t2,
+                quota_permit: None,
             });
         }
         let err = sched

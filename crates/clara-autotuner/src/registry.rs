@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use clara_cognition::CognitiveBudget;
 use clara_core::{AutonomyConfig, ClaraConfig, InferenceConfig, ResourceLimits};
-use clara_inference::{DreadnoughtConfig, LlamaCppConfig, MiniVllmConfig};
+use clara_inference::LlamaCppConfig;
 use clara_sandbox::SandboxPolicy;
 use serde::{Deserialize, Serialize};
 
@@ -722,7 +722,6 @@ impl TunableSnapshot {
     pub fn from_configs(
         core: &ClaraConfig,
         llamacpp: &LlamaCppConfig,
-        minivllm: Option<&MiniVllmConfig>,
         budget: &CognitiveBudget,
         sandbox: &SandboxPolicy,
         sampling: &SamplingDefaults,
@@ -797,17 +796,6 @@ impl TunableSnapshot {
             "inference.llamacpp.ubatch_size".into(),
             SettingValue::OptionalInt(llamacpp.ubatch_size.map(|v| v as i64)),
         );
-
-        if let Some(mv) = minivllm {
-            values.insert(
-                "inference.minivllm.gpu_memory_utilization".into(),
-                SettingValue::Float(f64::from(mv.gpu_memory_utilization)),
-            );
-            values.insert(
-                "inference.minivllm.enforce_eager".into(),
-                SettingValue::Bool(mv.enforce_eager),
-            );
-        }
 
         // AutonomyConfig
         values.insert(
@@ -1104,57 +1092,6 @@ impl TunableSnapshot {
         }
         if let Some(val) = self.values.get("inference.llamacpp.ubatch_size") {
             apply_optional_usize(val, &mut cfg.ubatch_size);
-        }
-    }
-
-    pub fn apply_to_minivllm_config(&self, cfg: &mut MiniVllmConfig) {
-        if let Some(v) = self
-            .values
-            .get("inference.max_context_tokens")
-            .and_then(SettingValue::as_usize)
-        {
-            cfg.max_ctx = v;
-        }
-        if let Some(f) = self
-            .values
-            .get("inference.minivllm.gpu_memory_utilization")
-            .and_then(SettingValue::as_f64)
-        {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                cfg.gpu_memory_utilization = f as f32;
-            }
-        }
-        if let Some(b) = self
-            .values
-            .get("inference.minivllm.enforce_eager")
-            .and_then(SettingValue::as_bool)
-        {
-            cfg.enforce_eager = b;
-        }
-    }
-
-    pub fn apply_to_dreadnought_config(&self, cfg: &mut DreadnoughtConfig) {
-        if let Some(v) = self
-            .values
-            .get("inference.max_context_tokens")
-            .and_then(SettingValue::as_usize)
-        {
-            cfg.max_ctx = v;
-        }
-        if let Some(b) = self
-            .values
-            .get("inference.spec_enabled")
-            .and_then(SettingValue::as_bool)
-        {
-            cfg.spec_enabled = b;
-        }
-        if let Some(v) = self
-            .values
-            .get("inference.spec_depth")
-            .and_then(SettingValue::as_usize)
-        {
-            cfg.spec_depth = v;
         }
     }
 

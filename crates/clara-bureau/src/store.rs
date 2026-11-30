@@ -9,7 +9,10 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
 use crate::error::{BureauError, Result};
-use crate::types::{AgentLifecycle, AgentResult, BureauRole, BureauTaskSpec, ToolCapability};
+use crate::types::{
+    AgentLifecycle, AgentResult, BureauCheckpoint, BureauRecoverySummary, BureauRole,
+    BureauTaskSpec, ToolCapability,
+};
 
 /// Stored task record in the Bureau database.
 #[derive(Debug, Clone)]
@@ -415,6 +418,137 @@ impl BureauStore {
             params![task_id.to_string(), step, payload_json, now.to_rfc3339()],
         )?;
         Ok(())
+    }
+
+    /// Load a persisted checkpoint for `task_id`, if any.
+    pub fn load_checkpoint(&self, task_id: RecordId) -> Result<Option<BureauCheckpoint>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let row: Option<(u32, String, String)> = conn
+            .query_row(
+                "SELECT step, payload_json, updated_at FROM bureau_checkpoints WHERE task_id = ?1",
+                params![task_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(step, payload_json, updated_str)| {
+            let updated_at = DateTime::parse_from_rfc3339(&updated_str)
+                .map(|d| d.with_timezone(&Utc))
+                .map_err(|e| {
+                    BureauError::PolicyViolation(format!(
+                        "corrupt checkpoint timestamp for {task_id}: {e}"
+                    ))
+                })?;
+            Ok(BureauCheckpoint {
+                task_id,
+                step,
+                payload_json,
+                updated_at,
+            })
+        })
+        .transpose()
+    }
+
+    /// Delete any persisted checkpoint for `task_id`.
+    pub fn delete_checkpoint(&self, task_id: RecordId) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "DELETE FROM bureau_checkpoints WHERE task_id = ?1",
+            params![task_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Recover any `Running` or `Verifying` tasks after a crash with a detailed summary.
+    pub fn recover_interrupted_with_summary(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<BureauRecoverySummary> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now_str = now.to_rfc3339();
+
+        let rows: Vec<(String, u32, u32, String, bool)> = {
+            let mut stmt = tx.prepare(
+                "SELECT t.id, t.attempts, t.max_retries, t.deadline, c.step IS NOT NULL
+                 FROM bureau_tasks t
+                 LEFT JOIN bureau_checkpoints c ON c.task_id = t.id
+                 WHERE t.lifecycle IN ('running', 'verifying')",
+            )?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            mapped
+        };
+
+        let mut summary = BureauRecoverySummary::default();
+        for (id_s, attempts, max_retries, deadline_s, has_ckpt) in rows {
+            if has_ckpt {
+                summary.checkpoints_available += 1;
+            }
+            let expired = DateTime::parse_from_rfc3339(&deadline_s)
+                .is_ok_and(|d| now > d.with_timezone(&Utc));
+            if expired {
+                tx.execute(
+                    "UPDATE bureau_tasks SET lifecycle = 'failed', error = 'deadline exceeded during crash recovery', updated_at = ?1 WHERE id = ?2",
+                    params![now_str, id_s],
+                )?;
+                tx.execute(
+                    "INSERT INTO bureau_audit (task_id, event, detail, recorded_at) VALUES (?1, 'failed', 'deadline exceeded during crash recovery', ?2)",
+                    params![id_s, now_str],
+                )?;
+                tx.execute(
+                    "DELETE FROM bureau_checkpoints WHERE task_id = ?1",
+                    params![id_s],
+                )?;
+                summary.failed_expired += 1;
+            } else if attempts > max_retries {
+                tx.execute(
+                    "UPDATE bureau_tasks SET lifecycle = 'failed', error = 'max retries exceeded during crash recovery', updated_at = ?1 WHERE id = ?2",
+                    params![now_str, id_s],
+                )?;
+                tx.execute(
+                    "INSERT INTO bureau_audit (task_id, event, detail, recorded_at) VALUES (?1, 'failed', 'max retries exceeded during crash recovery', ?2)",
+                    params![id_s, now_str],
+                )?;
+                tx.execute(
+                    "DELETE FROM bureau_checkpoints WHERE task_id = ?1",
+                    params![id_s],
+                )?;
+                summary.failed_max_retries += 1;
+            } else {
+                let detail = if has_ckpt {
+                    "recovered to queued with checkpoint"
+                } else {
+                    "recovered to queued (no checkpoint)"
+                };
+                tx.execute(
+                    "UPDATE bureau_tasks SET lifecycle = 'queued', updated_at = ?1 WHERE id = ?2",
+                    params![now_str, id_s],
+                )?;
+                tx.execute(
+                    "INSERT INTO bureau_audit (task_id, event, detail, recorded_at) VALUES (?1, 'recovering', ?2, ?3)",
+                    params![id_s, detail, now_str],
+                )?;
+                tx.execute(
+                    "INSERT INTO bureau_audit (task_id, event, detail, recorded_at) VALUES (?1, 'queued', ?2, ?3)",
+                    params![id_s, detail, now_str],
+                )?;
+                summary.requeued += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(summary)
     }
 
     /// Recover any `Running` or `Verifying` tasks after a crash: fail tasks that

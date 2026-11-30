@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use clara_conversation::{SessionRecord, TurnRecord};
 use clara_core::temporal::RecordId;
 use clara_core::ClaraConfig;
+use clara_inference::VramBudgetSnapshot;
 use clara_projects::{ManagedProject, ProjectStatus};
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +81,11 @@ pub enum RuntimeOp {
     },
     StepProjects,
     ToggleEmergencyStop,
+    GetVramStatus,
+    VoiceSpeakText {
+        text: String,
+    },
+    VoiceCancel,
     SubscribeEvents {
         since_seq: u64,
     },
@@ -154,6 +160,7 @@ pub enum RuntimePayload {
     EmergencyStopState {
         stopped: bool,
     },
+    VramStatus(VramBudgetSnapshot),
     ShuttingDown,
 }
 
@@ -200,5 +207,11 @@ pub enum RuntimeEvent {
     },
     AutonomyActivity {
         summary: String,
+    },
+    VoiceStateChanged {
+        state: String,
+    },
+    VoiceBargeIn {
+        request_id: String,
     },
 }

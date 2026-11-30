@@ -163,6 +163,7 @@ async fn stream_events<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn dispatch_op(runtime: &Arc<ClaraRuntime>, req: IpcRequest) -> IpcResponse {
     let req_id = req.request_id;
     let result: Result<RuntimePayload> = match req.op {
@@ -252,6 +253,15 @@ async fn dispatch_op(runtime: &Arc<ClaraRuntime>, req: IpcRequest) -> IpcRespons
             .toggle_emergency_stop()
             .await
             .map(|stopped| RuntimePayload::EmergencyStopState { stopped }),
+        RuntimeOp::GetVramStatus => runtime.vram_snapshot().map(RuntimePayload::VramStatus),
+        RuntimeOp::VoiceSpeakText { text } => runtime
+            .speak_text(&text)
+            .await
+            .map(|()| RuntimePayload::Pong),
+        RuntimeOp::VoiceCancel => {
+            runtime.cancel_voice();
+            Ok(RuntimePayload::Pong)
+        }
         RuntimeOp::SubscribeEvents { .. } => {
             Err(RuntimeError::Protocol("handled separately".to_string()))
         }

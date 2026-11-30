@@ -8,6 +8,7 @@ use std::time::Instant;
 use clara_conversation::ConversationCoordinator;
 use tokio::sync::{mpsc, watch};
 
+use crate::audio::AudioPlayback;
 use crate::cadence::ClauseChunker;
 use crate::error::{Result, VoiceError};
 
@@ -63,7 +64,94 @@ pub struct VoiceTurnMetrics {
 pub struct VoicePipeline {
     stt: Arc<dyn SttEngine>,
     tts: Arc<dyn TtsEngine>,
+    playback: Option<Arc<dyn AudioPlayback>>,
     conversation: Arc<ConversationCoordinator>,
+}
+
+/// Standalone streaming TTS + playback sink decoupled from [`ConversationCoordinator`].
+pub struct TtsStreamSink {
+    tts: Arc<dyn TtsEngine>,
+    playback: Option<Arc<dyn AudioPlayback>>,
+}
+
+impl TtsStreamSink {
+    /// Construct a new standalone TTS stream sink.
+    #[must_use]
+    pub fn new(tts: Arc<dyn TtsEngine>, playback: Option<Arc<dyn AudioPlayback>>) -> Self {
+        Self { tts, playback }
+    }
+
+    /// Consume streaming LLM token deltas, chunk into clauses, synthesize, and play back.
+    pub async fn consume_deltas(
+        &self,
+        mut delta_rx: mpsc::Receiver<String>,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> Result<VoiceTurnMetrics> {
+        if *cancel_rx.borrow() {
+            return Err(VoiceError::Cancelled);
+        }
+
+        let stream_start = Instant::now();
+        let mut chunker = ClauseChunker::default();
+        let mut full_reply = String::new();
+        let mut first_clause_ms = None;
+        let mut total_samples = 0usize;
+        let mut spoken = 0usize;
+        let mut cancel_closed = false;
+
+        loop {
+            let maybe_delta = tokio::select! {
+                res = cancel_rx.changed(), if !cancel_closed => {
+                    if res.is_err() {
+                        cancel_closed = true;
+                    }
+                    if *cancel_rx.borrow() {
+                        return Err(VoiceError::Cancelled);
+                    }
+                    continue;
+                }
+                delta = delta_rx.recv() => delta,
+            };
+            let Some(delta) = maybe_delta else {
+                break;
+            };
+
+            full_reply.push_str(&delta);
+            for clause in chunker.push_delta(&delta) {
+                let audio = self.tts.synthesize_clause(&clause, cancel_rx.clone()).await?;
+                if let Some(ref pb) = self.playback {
+                    pb.play_pcm(&audio, cancel_rx.clone()).await?;
+                }
+                if first_clause_ms.is_none() {
+                    first_clause_ms = Some(stream_start.elapsed().as_secs_f64() * 1000.0);
+                }
+                total_samples += audio.pcm_s16.len();
+                spoken += 1;
+            }
+        }
+
+        if let Some(tail) = chunker.flush() {
+            let audio = self.tts.synthesize_clause(&tail, cancel_rx.clone()).await?;
+            if let Some(ref pb) = self.playback {
+                pb.play_pcm(&audio, cancel_rx.clone()).await?;
+            }
+            if first_clause_ms.is_none() {
+                first_clause_ms = Some(stream_start.elapsed().as_secs_f64() * 1000.0);
+            }
+            total_samples += audio.pcm_s16.len();
+            spoken += 1;
+        }
+
+        Ok(VoiceTurnMetrics {
+            transcript: String::new(),
+            reply_text: full_reply,
+            stt_latency_ms: 0.0,
+            stt_rtf: 0.0,
+            tts_first_clause_ms: first_clause_ms.unwrap_or(0.0),
+            tts_clauses_spoken: spoken,
+            total_samples,
+        })
+    }
 }
 
 impl VoicePipeline {
@@ -77,8 +165,16 @@ impl VoicePipeline {
         Self {
             stt,
             tts,
+            playback: None,
             conversation,
         }
+    }
+
+    /// Attach an [`AudioPlayback`] sink for live PCM output per clause.
+    #[must_use]
+    pub fn with_playback(mut self, playback: Arc<dyn AudioPlayback>) -> Self {
+        self.playback = Some(playback);
+        self
     }
 
     /// Process one spoken user turn with barge-in cancellation support.
@@ -125,6 +221,14 @@ impl VoicePipeline {
                 }
                 Err(err) => return Err(err),
             };
+            if let Some(ref pb) = self.playback {
+                if let Err(err) = pb.play_pcm(&audio, cancel_rx.clone()).await {
+                    if matches!(err, VoiceError::Cancelled) {
+                        self.record_barge_in(spoken, total_clauses, &reply);
+                    }
+                    return Err(err);
+                }
+            }
             if first_clause_ms.is_none() {
                 first_clause_ms = Some(tts_start.elapsed().as_secs_f64() * 1000.0);
             }

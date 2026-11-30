@@ -35,6 +35,7 @@ pub fn bootstrap() -> Result<(ClaraPaths, ClaraConfig, PersonaIdentity)> {
     let paths = ClaraPaths::resolve()?;
     paths.ensure_dirs()?;
     let config = ClaraConfig::load_or_default(paths.clone())?;
+    let _ = clara_core::resolve_and_verify_license(&paths, &config)?;
     let identity = PersonaIdentity::default();
     Ok((paths, config, identity))
 }
@@ -49,6 +50,7 @@ pub async fn run_loop(
     mut shutdown_rx: watch::Receiver<bool>,
     once: bool,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let _ = clara_core::resolve_and_verify_license(paths, config)?;
     let runtime = match ClaraRuntime::start(paths.clone(), config.clone()).await {
         Ok(rt) => rt,
         Err(RuntimeError::AlreadyOwned(msg)) => {

@@ -61,6 +61,26 @@ pub struct VramDecision {
     pub evictions: Vec<EvictionAction>,
 }
 
+/// Snapshot of a single tracked VRAM allocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VramAllocationSnapshot {
+    pub id: String,
+    pub category: ModelCategory,
+    pub vram_mib: u64,
+    pub evictable: bool,
+    pub idle_secs: u64,
+}
+
+/// Point-in-time snapshot of the central VRAM budget tracker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VramBudgetSnapshot {
+    pub total_vram_mib: u64,
+    pub headroom_mib: u64,
+    pub usable_budget_mib: u64,
+    pub used_mib: u64,
+    pub allocations: Vec<VramAllocationSnapshot>,
+}
+
 /// Tracked VRAM allocation entry.
 #[derive(Debug, Clone)]
 struct VramAllocation {
@@ -168,6 +188,55 @@ impl VramBudgetTracker {
             .lock()
             .map_err(|_| InferenceError::Process("VRAM tracker mutex poisoned".to_string()))?;
         Ok(guard.values().map(|a| a.vram_mib).sum())
+    }
+
+    /// Return whether `id` is currently registered in the tracker.
+    pub fn is_registered(&self, id: &str) -> Result<bool> {
+        let guard = self
+            .allocations
+            .lock()
+            .map_err(|_| InferenceError::Process("VRAM tracker mutex poisoned".to_string()))?;
+        Ok(guard.contains_key(id))
+    }
+
+    /// Update the measured VRAM footprint of an existing allocation.
+    pub fn update_allocation_mib(&self, id: &str, vram_mib: u64) -> Result<()> {
+        let mut guard = self
+            .allocations
+            .lock()
+            .map_err(|_| InferenceError::Process("VRAM tracker mutex poisoned".to_string()))?;
+        if let Some(entry) = guard.get_mut(id) {
+            entry.vram_mib = vram_mib;
+        }
+        Ok(())
+    }
+
+    /// Capture a point-in-time snapshot of all tracked VRAM allocations.
+    pub fn snapshot(&self) -> Result<VramBudgetSnapshot> {
+        let now = Instant::now();
+        let guard = self
+            .allocations
+            .lock()
+            .map_err(|_| InferenceError::Process("VRAM tracker mutex poisoned".to_string()))?;
+        let mut allocations: Vec<VramAllocationSnapshot> = guard
+            .values()
+            .map(|a| VramAllocationSnapshot {
+                id: a.id.clone(),
+                category: a.category,
+                vram_mib: a.vram_mib,
+                evictable: a.evictable,
+                idle_secs: now.saturating_duration_since(a.last_used).as_secs(),
+            })
+            .collect();
+        allocations.sort_by(|a, b| a.id.cmp(&b.id));
+        let used_mib = allocations.iter().map(|a| a.vram_mib).sum();
+        Ok(VramBudgetSnapshot {
+            total_vram_mib: self.total_vram_mib,
+            headroom_mib: self.headroom_mib,
+            usable_budget_mib: self.usable_budget_mib(),
+            used_mib,
+            allocations,
+        })
     }
 
     /// Evaluate whether `requested_mib` for `requested_category` fits, and compute

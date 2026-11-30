@@ -23,6 +23,9 @@ clara-curiosity = { workspace = true }
 clara-projects = { workspace = true }
 clara-observatory = { workspace = true }
 clara-conversation = { workspace = true }
+clara-voice = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

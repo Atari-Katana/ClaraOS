@@ -4,22 +4,21 @@
 # ==============================================================================
 #  Verifies hardware, toolchains, release binaries, XDG directories, config,
 #  target/draft GGUF models, and speculative decoding settings with verbose
-#  diagnostics before launching `clara-os` and `clara-ui`.
+#  diagnostics before launching `clara-os`, `llama-server`, and `clara-gpui`.
 # ==============================================================================
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${ROOT_DIR}/scripts/resolve-model-path.sh"
-DREADNOUGHT_REPO="${DREADNOUGHT_REPO:-/home/davidjackson/dreadnought}"
 CONFIG_DIR="${CLARA_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/clara-os}"
 DATA_DIR="${CLARA_DATA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/clara-os}"
 STATE_DIR="${CLARA_STATE_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/clara-os}"
 CONFIG_FILE="${CONFIG_DIR}/clara.toml"
 PID_DIR="${ROOT_DIR}/.pids"
 DAEMON_LOG="${STATE_DIR}/clara-os-daemon.log"
-DREADNOUGHT_LOG="${STATE_DIR}/dreadnought.log"
-DREADNOUGHT_BIND_ADDR="${DREADNOUGHT_BIND:-127.0.0.1:8080}"
+LLAMA_SERVER_LOG="${STATE_DIR}/llama-server.log"
+LLAMA_SERVER_BIND_ADDR="${LLAMA_SERVER_BIND:-127.0.0.1:8080}"
 
 REBUILD=0
 CHECK_ONLY=0
@@ -56,7 +55,7 @@ banner() {
    ║     ╚██████╗███████╗██║  ██║██║  ██║██║  ██║    ╚██████╔╝███████║    ║
    ║      ╚═════╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝     ╚═════╝ ╚══════╝    ║
    ║                                                                      ║
-   ║         Local-First Autonomous OS  •  Dreadnought CUDA Engine        ║
+   ║         Local-First Autonomous OS  •  llama.cpp Inference Engine     ║
    ╚══════════════════════════════════════════════════════════════════════╝
 EOF
     printf "%s\n" "${C_RESET}"
@@ -119,8 +118,8 @@ Usage: $(basename "$0") [OPTIONS]
 
 Options:
   --check-only     Run all hardware, binary, config, and model checks without launching.
-  --rebuild        Force release rebuild of clara-os, clara-ui, and dreadnought.
-  --ui-only        Launch only clara-ui (skip starting clara-os background daemon).
+  --rebuild        Force release rebuild of clara-os and clara-gpui.
+  --ui-only        Launch only clara-gpui (skip starting clara-os background daemon).
   --daemon-only    Start only the clara-os daemon in the foreground.
   --no-spec        Override spec_enabled=false for this launch (via CLARA_SPEC_ENABLED=0).
   -h, --help       Show this help message.
@@ -189,45 +188,53 @@ else
     fail "cargo / rustc not found in PATH."
 fi
 
-# Locate Dreadnought binary
-RESOLVED_DREADNOUGHT="${DREADNOUGHT_BIN:-}"
-if [[ -z "$RESOLVED_DREADNOUGHT" && -x "${DREADNOUGHT_REPO}/target/release/dreadnought" ]]; then
-    RESOLVED_DREADNOUGHT="${DREADNOUGHT_REPO}/target/release/dreadnought"
-elif [[ -z "$RESOLVED_DREADNOUGHT" ]] && command -v dreadnought >/dev/null 2>&1; then
-    RESOLVED_DREADNOUGHT="$(command -v dreadnought)"
+# Locate llama-server binary
+RESOLVED_LLAMA_SERVER="${LLAMA_SERVER_BIN:-}"
+if [[ -z "$RESOLVED_LLAMA_SERVER" ]]; then
+    for candidate in \
+        "${HOME}/.local/share/clara-os/llama-cuda-sm120/bin/llama-server" \
+        "${HOME}/.unsloth/llama.cpp/llama-server" \
+        "${HOME}/Applications/llama.cpp/build/bin/llama-server" \
+        "${HOME}/Applications/llama.cpp/llama-server"; do
+        if [[ -x "$candidate" ]]; then
+            RESOLVED_LLAMA_SERVER="$candidate"
+            break
+        fi
+    done
+fi
+if [[ -z "$RESOLVED_LLAMA_SERVER" ]] && command -v llama-server >/dev/null 2>&1; then
+    RESOLVED_LLAMA_SERVER="$(command -v llama-server)"
 fi
 
 # ==============================================================================
 #  3. Release Binaries (Check & Auto-Build if Missing or --rebuild)
 # ==============================================================================
-section "3/6" "Release Binaries (clara-os, clara-ui, dreadnought)"
+section "3/6" "Release Binaries (clara-os, clara-gpui, llama-server)"
 
 CLARA_OS_BIN="${ROOT_DIR}/target/release/clara-os"
-CLARA_UI_BIN="${ROOT_DIR}/target/release/clara-ui"
+CLARA_GPUI_BIN="${ROOT_DIR}/target/release/clara-gpui"
 
-if [[ "$REBUILD" -eq 1 || ! -x "$CLARA_OS_BIN" || ! -x "$CLARA_UI_BIN" ]]; then
-    info "Building release binaries \`clara-os\` and \`clara-ui\` (offline)..."
-    cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" --release --offline --bin clara-os --bin clara-ui
+if [[ "$REBUILD" -eq 1 || ! -x "$CLARA_OS_BIN" ]]; then
+    info "Building release binary \`clara-os\` (offline)..."
+    cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" --release --offline --bin clara-os
+fi
+
+if [[ "$REBUILD" -eq 1 || ! -x "$CLARA_GPUI_BIN" ]]; then
+    info "Building nightly release binary \`clara-gpui\` (offline)..."
+    cargo +nightly build --manifest-path "${ROOT_DIR}/Cargo.toml" --release --offline --bin clara-gpui
 fi
 
 [[ -x "$CLARA_OS_BIN" ]] || fail "Missing executable: ${CLARA_OS_BIN}"
-[[ -x "$CLARA_UI_BIN" ]] || fail "Missing executable: ${CLARA_UI_BIN}"
+[[ -x "$CLARA_GPUI_BIN" ]] || fail "Missing executable: ${CLARA_GPUI_BIN}"
 ok "clara-os:       ${CLARA_OS_BIN} ($(human_size "$CLARA_OS_BIN"))"
-ok "clara-ui:       ${CLARA_UI_BIN} ($(human_size "$CLARA_UI_BIN"))"
+ok "clara-gpui:     ${CLARA_GPUI_BIN} ($(human_size "$CLARA_GPUI_BIN"))"
 
-if [[ "$REBUILD" -eq 1 || -z "$RESOLVED_DREADNOUGHT" || ! -x "$RESOLVED_DREADNOUGHT" ]]; then
-    if [[ -f "${DREADNOUGHT_REPO}/Cargo.toml" ]]; then
-        info "Building Dreadnought CUDA release binary from ${DREADNOUGHT_REPO}..."
-        cargo build --manifest-path "${DREADNOUGHT_REPO}/Cargo.toml" --release --features cuda --bin dreadnought --offline
-        RESOLVED_DREADNOUGHT="${DREADNOUGHT_REPO}/target/release/dreadnought"
-    else
-        fail "Dreadnought binary not found. Set DREADNOUGHT_BIN or DREADNOUGHT_REPO."
-    fi
+if [[ -z "$RESOLVED_LLAMA_SERVER" || ! -x "$RESOLVED_LLAMA_SERVER" ]]; then
+    fail "llama-server binary not found. Set LLAMA_SERVER_BIN or install llama-server in PATH."
 fi
 
-[[ -x "$RESOLVED_DREADNOUGHT" ]] || fail "Dreadnought binary is not executable: ${RESOLVED_DREADNOUGHT}"
-export DREADNOUGHT_BIN="$RESOLVED_DREADNOUGHT"
-ok "dreadnought:    ${DREADNOUGHT_BIN} ($(human_size "$DREADNOUGHT_BIN"))"
+export LLAMA_SERVER_BIN="$RESOLVED_LLAMA_SERVER"
+ok "llama-server:   ${LLAMA_SERVER_BIN} ($(human_size "$LLAMA_SERVER_BIN"))"
 
 # ==============================================================================
 #  4. XDG Directories & Configuration Validation
@@ -247,7 +254,7 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
 persona_name = "Clara Pennington"
 
 [inference]
-engine = "dreadnought"
+engine = "llamacpp"
 default_model = "${DEFAULT_MAIN}"
 draft_model = "${DEFAULT_DRAFT}"
 spec_enabled = true
@@ -314,7 +321,7 @@ if [[ "$CFG_SPEC_ENABLED" == "true" ]]; then
         ok "Draft model:    ${CFG_DRAFT_MODEL} (Hugging Face repo)"
         ok "Speculative:    ${C_GREEN}ENABLED${C_RESET} (spec_depth=${CFG_SPEC_DEPTH})"
     else
-        warn "spec_enabled=true but draft model was not found ('${CFG_DRAFT_MODEL}'). Dreadnought will run target-only."
+        warn "spec_enabled=true but draft model was not found ('${CFG_DRAFT_MODEL}'). llama-server will run target-only."
     fi
 else
     info "Speculative:    DISABLED (target-only mode)"
@@ -331,8 +338,8 @@ fi
 section "6/6" "Launch Summary"
 
 info "Launch mode:    ${C_BOLD}${MODE}${C_RESET}"
-info "DREADNOUGHT_BIN=${DREADNOUGHT_BIN}"
-info "Dreadnought:    http://${DREADNOUGHT_BIND_ADDR} (logs -> ${DREADNOUGHT_LOG})"
+info "LLAMA_SERVER_BIN=${LLAMA_SERVER_BIN}"
+info "llama-server:   http://${LLAMA_SERVER_BIND_ADDR} (logs -> ${LLAMA_SERVER_LOG})"
 info "Daemon log:     ${DAEMON_LOG}"
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
@@ -341,7 +348,7 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
 fi
 
 DAEMON_PID=""
-DREADNOUGHT_PID=""
+LLAMA_SERVER_PID=""
 stop_pid() {
     local pid="$1"
     kill -TERM "$pid" 2>/dev/null || true
@@ -362,10 +369,10 @@ cleanup() {
         stop_pid "$DAEMON_PID"
         rm -f "${PID_DIR}/clara-os.pid"
     fi
-    if [[ -n "$DREADNOUGHT_PID" ]] && kill -0 "$DREADNOUGHT_PID" 2>/dev/null; then
-        printf "%sStopping dreadnought (PID %s)...%s\n" "${C_DIM}" "$DREADNOUGHT_PID" "${C_RESET}"
-        stop_pid "$DREADNOUGHT_PID"
-        rm -f "${PID_DIR}/dreadnought.pid"
+    if [[ -n "$LLAMA_SERVER_PID" ]] && kill -0 "$LLAMA_SERVER_PID" 2>/dev/null; then
+        printf "%sStopping llama-server (PID %s)...%s\n" "${C_DIM}" "$LLAMA_SERVER_PID" "${C_RESET}"
+        stop_pid "$LLAMA_SERVER_PID"
+        rm -f "${PID_DIR}/llama-server.pid"
     fi
 }
 trap cleanup EXIT INT TERM
@@ -375,46 +382,45 @@ if [[ "$MODE" == "daemon-only" ]]; then
     exec "$CLARA_OS_BIN"
 fi
 
-if [[ -z "${DREADNOUGHT_URL:-}" ]]; then
-    if command -v curl >/dev/null 2>&1 && curl -sf --connect-timeout 2 --max-time 5 "http://${DREADNOUGHT_BIND_ADDR}/health" >/dev/null 2>&1; then
-        ok "Dreadnought already healthy at http://${DREADNOUGHT_BIND_ADDR}"
-        export DREADNOUGHT_URL="http://${DREADNOUGHT_BIND_ADDR}"
-    else
-        info "Starting Dreadnought inference engine (logs -> ${DREADNOUGHT_LOG})..."
-        mkdir -p "${STATE_DIR}/dreadnought-state"
-        SPEC_FLAG="0"
-        [[ "$CFG_SPEC_ENABLED" == "true" ]] && SPEC_FLAG="1"
-        (
-            export DREADNOUGHT_BIND="$DREADNOUGHT_BIND_ADDR"
-            export DREADNOUGHT_UNIX_SOCKET="${STATE_DIR}/dreadnought.sock"
-            export DREADNOUGHT_DATA_DIR="${STATE_DIR}/dreadnought-state"
-            export DREADNOUGHT_MAX_CTX="${DREADNOUGHT_MAX_CTX:-4096}"
-            export DREADNOUGHT_TARGET_MODEL="$MAIN_MODEL_PATH"
-            if [[ "$CFG_SPEC_ENABLED" == "true" && -n "$DRAFT_MODEL_PATH" ]] && { [[ -f "$DRAFT_MODEL_PATH" ]] || is_hf_repo_spec "$CFG_DRAFT_MODEL"; }; then
-                export DREADNOUGHT_DRAFT_MODEL="$DRAFT_MODEL_PATH"
-                export DREADNOUGHT_SPEC_ENABLED="$SPEC_FLAG"
-                export DREADNOUGHT_SPEC_DEPTH="$CFG_SPEC_DEPTH"
-            fi
-            exec "$DREADNOUGHT_BIN"
-        ) >"$DREADNOUGHT_LOG" 2>&1 &
-        DREADNOUGHT_PID=$!
-        echo "$DREADNOUGHT_PID" > "${PID_DIR}/dreadnought.pid"
+if [[ -z "${LLAMA_SERVER_URL:-}" ]]; then
+    if command -v curl >/dev/null 2>&1 && curl -sf --connect-timeout 2 --max-time 5 "http://${LLAMA_SERVER_BIND_ADDR}/health" >/dev/null 2>&1; then
+        ok "llama-server already healthy at http://${LLAMA_SERVER_BIND_ADDR}"
+        export LLAMA_SERVER_URL="http://${LLAMA_SERVER_BIND_ADDR}"
+    elif [[ -n "${MAIN_MODEL_PATH:-}" && -f "${MAIN_MODEL_PATH:-}" ]]; then
+        info "Starting llama-server inference engine (logs -> ${LLAMA_SERVER_LOG})..."
+        LLAMA_HOST="${LLAMA_SERVER_BIND_ADDR%:*}"
+        LLAMA_PORT="${LLAMA_SERVER_BIND_ADDR##*:}"
+        LLAMA_ARGS=(
+            -m "$MAIN_MODEL_PATH"
+            --host "$LLAMA_HOST"
+            --port "$LLAMA_PORT"
+            -c "${LLAMA_SERVER_CTX:-4096}"
+            -ngl "${LLAMA_SERVER_NGL:-99}"
+        )
+        if [[ "$CFG_SPEC_ENABLED" == "true" && -n "${DRAFT_MODEL_PATH:-}" && -f "${DRAFT_MODEL_PATH:-}" ]]; then
+            LLAMA_ARGS+=(-md "$DRAFT_MODEL_PATH" --draft-max "${CFG_SPEC_DEPTH:-2}")
+        fi
+        "$LLAMA_SERVER_BIN" "${LLAMA_ARGS[@]}" >"$LLAMA_SERVER_LOG" 2>&1 &
+        LLAMA_SERVER_PID=$!
+        echo "$LLAMA_SERVER_PID" > "${PID_DIR}/llama-server.pid"
 
-        info "Waiting for Dreadnought to load model weights into VRAM..."
+        info "Waiting for llama-server to load model weights into VRAM..."
         READY=0
         for i in $(seq 1 180); do
-            if ! kill -0 "$DREADNOUGHT_PID" 2>/dev/null; then
-                fail "Dreadnought exited during startup. Check ${DREADNOUGHT_LOG}"
+            if ! kill -0 "$LLAMA_SERVER_PID" 2>/dev/null; then
+                fail "llama-server exited during startup. Check ${LLAMA_SERVER_LOG}"
             fi
-            if command -v curl >/dev/null 2>&1 && curl -sf --connect-timeout 2 --max-time 5 "http://${DREADNOUGHT_BIND_ADDR}/health" >/dev/null 2>&1; then
+            if command -v curl >/dev/null 2>&1 && curl -sf --connect-timeout 2 --max-time 5 "http://${LLAMA_SERVER_BIND_ADDR}/health" >/dev/null 2>&1; then
                 READY=1
                 break
             fi
             sleep 1
         done
-        [[ "$READY" -eq 1 ]] || fail "Timed out waiting for Dreadnought health check. Check ${DREADNOUGHT_LOG}"
-        export DREADNOUGHT_URL="http://${DREADNOUGHT_BIND_ADDR}"
-        ok "Dreadnought ready at ${DREADNOUGHT_URL} (PID ${DREADNOUGHT_PID})."
+        [[ "$READY" -eq 1 ]] || fail "Timed out waiting for llama-server health check. Check ${LLAMA_SERVER_LOG}"
+        export LLAMA_SERVER_URL="http://${LLAMA_SERVER_BIND_ADDR}"
+        ok "llama-server ready at ${LLAMA_SERVER_URL} (PID ${LLAMA_SERVER_PID})."
+    else
+        info "No local GGUF path resolved for pre-launch; clara-gpui will manage llama-server."
     fi
 fi
 
@@ -431,4 +437,4 @@ if [[ "$MODE" == "both" ]]; then
 fi
 
 printf "\n%sLaunching Clara OS Desktop UI...%s\n\n" "${C_GREEN}${C_BOLD}" "${C_RESET}"
-"$CLARA_UI_BIN"
+"$CLARA_GPUI_BIN"

@@ -27,7 +27,6 @@ clara-observatory = { workspace = true }
 clara-projects = { workspace = true }
 clara-runtime = { workspace = true }
 clara-supervisor = { workspace = true }
-clara-ui = { workspace = true }
 clara-uto = { workspace = true }
 gpui = { workspace = true }
 gpui_platform = { workspace = true }

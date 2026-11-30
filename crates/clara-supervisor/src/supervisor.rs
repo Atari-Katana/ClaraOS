@@ -152,6 +152,16 @@ impl Supervisor {
             return Ok(None);
         };
 
+        if !self.quotas.has_event_window_capacity(now) {
+            drop(permit);
+            self.transition_to(
+                LifecycleState::AwaitingResources,
+                Some("event window quota exhausted"),
+            )
+            .await?;
+            return Ok(None);
+        }
+
         self.transition_to(LifecycleState::Evaluating, Some("checking event queue"))
             .await?;
 
@@ -172,6 +182,7 @@ impl Supervisor {
                 }
                 return Ok(None);
             }
+            self.quotas.record_event_dispatched(now);
             self.transition_to(LifecycleState::Executing, Some("dispatching event"))
                 .await?;
             Ok(Some((event, permit)))

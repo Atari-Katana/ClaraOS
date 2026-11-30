@@ -7,7 +7,61 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 
+use crate::config::{ClaraConfig, ClaraPaths};
 use crate::error::{ClaraError, Result};
+
+/// Embedded Ed25519 public key for offline commercial license verification.
+pub const CLARA_LICENSE_PUBLIC_KEY: [u8; 32] = [
+    0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
+    0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+];
+
+/// Opt-in startup license check: returns `Ok(None)` unless `config.require_license`
+/// or `CLARA_REQUIRE_LICENSE=1` is set; otherwise resolves and verifies the offline token.
+pub fn resolve_and_verify_license(
+    paths: &ClaraPaths,
+    config: &ClaraConfig,
+) -> Result<Option<LicensePayload>> {
+    let env_required = std::env::var("CLARA_REQUIRE_LICENSE")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+    if !config.require_license && !env_required {
+        return Ok(None);
+    }
+
+    let token = if let Ok(env_tok) = std::env::var("CLARA_LICENSE_TOKEN") {
+        let trimmed = env_tok.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    } else {
+        None
+    }
+    .or_else(|| {
+        let key_path = paths.license_file();
+        std::fs::read_to_string(key_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+    .or_else(|| {
+        config
+            .license_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+    .ok_or_else(|| {
+        ClaraError::InvalidConfig(
+            "offline commercial license required (set CLARA_LICENSE_TOKEN or license.key)"
+                .to_string(),
+        )
+    })?;
+
+    verify_offline_license(&token, &CLARA_LICENSE_PUBLIC_KEY).map(Some)
+}
 
 /// Decoded commercial license payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

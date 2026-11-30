@@ -176,7 +176,7 @@ pub fn coverage_manifest() -> Vec<CheckDefinition> {
             &[],
             15,
             &["Supervisor store opens and records state cleanly in isolated TempDir"],
-            &[EvidenceKind::Simulated],
+            &[EvidenceKind::Deterministic],
         ),
         def(
             "GOV-ISOLATED",
@@ -189,7 +189,7 @@ pub fn coverage_manifest() -> Vec<CheckDefinition> {
             &[],
             15,
             &["Governor store opens and enforces resource limits in isolated TempDir"],
-            &[EvidenceKind::Simulated],
+            &[EvidenceKind::Deterministic],
         ),
         def(
             "UTO-ISOLATED",
@@ -202,7 +202,7 @@ pub fn coverage_manifest() -> Vec<CheckDefinition> {
             &[],
             15,
             &["TemporalStore opens and passes integrity check in isolated TempDir"],
-            &[EvidenceKind::Simulated],
+            &[EvidenceKind::Deterministic],
         ),
         def(
             "CUR-ISOLATED",
@@ -215,7 +215,7 @@ pub fn coverage_manifest() -> Vec<CheckDefinition> {
             &[],
             15,
             &["CuriosityEngine initializes with in-memory MemoryEngine"],
-            &[EvidenceKind::Simulated],
+            &[EvidenceKind::Deterministic],
         ),
         def(
             "PROJ-ISOLATED",
@@ -228,7 +228,7 @@ pub fn coverage_manifest() -> Vec<CheckDefinition> {
             &[],
             15,
             &["ProjectManager opens and lists projects in isolated TempDir"],
-            &[EvidenceKind::Simulated],
+            &[EvidenceKind::Deterministic],
         ),
         def(
             "SANDBOX-ISOLATED",
@@ -254,7 +254,7 @@ pub fn coverage_manifest() -> Vec<CheckDefinition> {
             &[],
             15,
             &["ObservatoryStore opens and records events in isolated TempDir"],
-            &[EvidenceKind::Simulated],
+            &[EvidenceKind::Deterministic],
         ),
         def(
             "TUNE-ISOLATED",
@@ -403,7 +403,7 @@ pub fn coverage_manifest() -> Vec<CheckDefinition> {
         def(
             "GUI-HEADLESS",
             SubsystemPrefix::GUI,
-            "Run headless UI/state tests in clara-ui",
+            "Run headless UI/state tests in clara-gpui",
             &[RunProfile::OfflineTests, RunProfile::FullTest],
             true,
             false,

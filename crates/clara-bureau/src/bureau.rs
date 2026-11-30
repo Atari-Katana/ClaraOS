@@ -20,7 +20,8 @@ use crate::error::{BureauError, Result};
 use crate::policy::PolicyEngine;
 use crate::store::{BureauStore, StoredBureauTask};
 use crate::types::{
-    AgentLifecycle, AgentResult, BureauTaskSpec, HandoffContract, ToolCapability, TransitionGuard,
+    AgentLifecycle, AgentResult, BureauCheckpointStage, BureauRecoverySummary, BureauTaskSpec,
+    HandoffContract, ToolCapability, TransitionGuard,
 };
 
 /// Future alias for Critic/Verifier checks.
@@ -384,38 +385,89 @@ impl BureauRuntime {
             break (now, task);
         };
         let id = task.spec.id;
+        let checkpoint = self.store.load_checkpoint(id)?;
+        let stage = checkpoint
+            .as_ref()
+            .and_then(|c| serde_json::from_str::<BureauCheckpointStage>(&c.payload_json).ok());
 
-        let tool_ctx = if task
-            .spec
-            .allowed_tools
-            .contains(&ToolCapability::ReadMemory)
-        {
-            match self.run_read_memory_tool(&task.spec, &task.spec.goal) {
-                Ok(ctx) => ctx,
-                Err(err) => return self.transition_on_error(id, err, "cancelled during tool"),
+        let mut draft = match stage {
+            Some(BureauCheckpointStage::Verifying { draft, .. }) => draft,
+            Some(BureauCheckpointStage::Executing { tool_context }) => {
+                let d = match self
+                    .executor
+                    .execute_task(&task, tool_context.clone(), cancel_rx.clone())
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let _ = self.store.delete_checkpoint(id);
+                        return self.transition_on_error(id, err, "cancelled during execution");
+                    }
+                };
+                if *cancel_rx.borrow() {
+                    let _ = self.store.delete_checkpoint(id);
+                    return self.transition_on_error(
+                        id,
+                        BureauError::Cancelled,
+                        "cancelled after execution",
+                    );
+                }
+                if let Ok(payload) = serde_json::to_string(&BureauCheckpointStage::Verifying {
+                    tool_context,
+                    draft: d.clone(),
+                }) {
+                    let _ = self.store.save_checkpoint(id, 2, &payload, Utc::now());
+                }
+                d
             }
-        } else {
-            String::new()
-        };
+            None => {
+                let tool_ctx = if task
+                    .spec
+                    .allowed_tools
+                    .contains(&ToolCapability::ReadMemory)
+                {
+                    match self.run_read_memory_tool(&task.spec, &task.spec.goal) {
+                        Ok(ctx) => ctx,
+                        Err(err) => return self.transition_on_error(id, err, "cancelled during tool"),
+                    }
+                } else {
+                    String::new()
+                };
 
-        self.store
-            .save_checkpoint(id, 1, r#"{"stage":"executing"}"#, now)?;
+                if let Ok(payload) = serde_json::to_string(&BureauCheckpointStage::Executing {
+                    tool_context: tool_ctx.clone(),
+                }) {
+                    self.store.save_checkpoint(id, 1, &payload, now)?;
+                }
 
-        let mut draft = match self
-            .executor
-            .execute_task(&task, tool_ctx, cancel_rx.clone())
-            .await
-        {
-            Ok(res) => res,
-            Err(err) => return self.transition_on_error(id, err, "cancelled during execution"),
+                let d = match self
+                    .executor
+                    .execute_task(&task, tool_ctx.clone(), cancel_rx.clone())
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let _ = self.store.delete_checkpoint(id);
+                        return self.transition_on_error(id, err, "cancelled during execution");
+                    }
+                };
+                if *cancel_rx.borrow() {
+                    let _ = self.store.delete_checkpoint(id);
+                    return self.transition_on_error(
+                        id,
+                        BureauError::Cancelled,
+                        "cancelled after execution",
+                    );
+                }
+                if let Ok(payload) = serde_json::to_string(&BureauCheckpointStage::Verifying {
+                    tool_context: tool_ctx,
+                    draft: d.clone(),
+                }) {
+                    let _ = self.store.save_checkpoint(id, 2, &payload, Utc::now());
+                }
+                d
+            }
         };
-        if *cancel_rx.borrow() {
-            return self.transition_on_error(
-                id,
-                BureauError::Cancelled,
-                "cancelled after execution",
-            );
-        }
 
         // Transition to Verifying (Critic / Verifier gate)
         self.store.transition(
@@ -456,6 +508,7 @@ impl BureauRuntime {
                 .any(|finding| PolicyEngine::contains_escalation_or_injection(finding));
 
         if !ok || untrusted_auth || has_injection {
+            let _ = self.store.delete_checkpoint(id);
             if task.attempts <= task.spec.max_retries {
                 self.store.transition(
                     id,
@@ -483,6 +536,7 @@ impl BureauRuntime {
             Utc::now(),
         )?;
         self.store.save_result(id, &draft, Utc::now())?;
+        let _ = self.store.delete_checkpoint(id);
         if let Err(err) = self.promote_verified_findings(id, &task, &draft) {
             return self.transition_on_error(id, err, "cancelled during promotion");
         }
@@ -496,7 +550,7 @@ impl BureauRuntime {
         task: &StoredBureauTask,
         draft: &AgentResult,
     ) -> Result<()> {
-        for finding in &draft.findings {
+        for (idx, finding) in draft.findings.iter().enumerate() {
             if finding.trim().is_empty() {
                 continue;
             }
@@ -522,11 +576,16 @@ impl BureauRuntime {
                     access_class: AccessClass::Internal,
                     project_id: None,
                     event_id: None,
-                    idempotency_key: None,
+                    idempotency_key: Some(format!("bureau:{id}:finding:{idx}")),
                 })?;
             }
         }
         Ok(())
+    }
+
+    /// Recover any interrupted tasks (`Running` / `Verifying`) using persisted checkpoints.
+    pub fn recover_interrupted(&self, now: chrono::DateTime<Utc>) -> Result<BureauRecoverySummary> {
+        self.store.recover_interrupted_with_summary(now)
     }
 
     /// Access the underlying Bureau store.

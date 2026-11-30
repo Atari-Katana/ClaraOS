@@ -2,9 +2,9 @@
 # ==============================================================================
 #  Clara OS — Full Workspace Rebuild Script
 # ==============================================================================
-#  Rebuilds all stable workspace crates (`clara-os`, `clara-ui`, libraries,
-#  benchmarks) and the nightly `clara-gpui` desktop binary, then runs headless
-#  smoke checks on the built binaries.
+#  Rebuilds all stable workspace crates (`clara-os`, libraries) and the nightly
+#  `clara-gpui` desktop binary, then runs headless smoke checks on the built
+#  binaries.
 # ==============================================================================
 
 set -euo pipefail

@@ -15,8 +15,8 @@ pub use error::{BureauError, Result};
 pub use policy::PolicyEngine;
 pub use store::{BureauStore, StoredBureauTask};
 pub use types::{
-    AgentLifecycle, AgentResult, BureauRole, BureauTaskSpec, HandoffContract, ToolCapability,
-    TransitionGuard,
+    AgentLifecycle, AgentResult, BureauCheckpoint, BureauCheckpointStage, BureauRecoverySummary,
+    BureauRole, BureauTaskSpec, HandoffContract, ToolCapability, TransitionGuard,
 };
 pub use verifier::{
     ClaimOutcome, CommandCheckResult, CompletionPredicate, EvidenceKind, EvidenceVerifier,

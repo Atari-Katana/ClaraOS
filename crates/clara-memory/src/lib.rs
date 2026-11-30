@@ -11,7 +11,7 @@ pub mod library;
 pub mod types;
 pub mod vector;
 
-pub use embedder::{EmbeddingProvider, LexicalHashEmbedder};
+pub use embedder::{EmbedderDevice, EmbeddingProvider, LexicalHashEmbedder};
 pub use engine::MemoryEngine;
 pub use error::{MemoryError, Result};
 pub use graph::MemoryGraph;

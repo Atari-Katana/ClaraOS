@@ -589,7 +589,7 @@ mod tests {
         let sandbox = SandboxPolicy::strict(tmp.path().to_path_buf());
         let sampling = SamplingDefaults::default();
         let snap =
-            TunableSnapshot::from_configs(&core, &llamacpp, None, &budget, &sandbox, &sampling);
+            TunableSnapshot::from_configs(&core, &llamacpp, &budget, &sandbox, &sampling);
 
         let target = vec![
             "inference.spec_depth".to_string(),

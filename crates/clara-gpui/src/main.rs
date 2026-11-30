@@ -4,6 +4,7 @@ mod app;
 mod backend;
 mod state;
 mod theme;
+mod ui_model;
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,6 +78,14 @@ fn main() -> ExitCode {
     }
 
     let bench_first_render = std::env::args().any(|a| a == "--bench-first-render");
+    if let Ok(paths) = clara_core::ClaraPaths::resolve() {
+        if let Ok(loaded) = load_settings_preserving_malformed(paths.clone()) {
+            if let Err(err) = clara_core::resolve_and_verify_license(&paths, &loaded.core_config) {
+                eprintln!("offline commercial license check failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let bench_succeeded = Arc::new(AtomicBool::new(false));
     let bench_succeeded_for_window = Arc::clone(&bench_succeeded);
 

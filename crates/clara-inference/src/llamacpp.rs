@@ -24,6 +24,7 @@ use crate::types::{
     ChatTokenCount, EngineHealth, EngineTelemetry, GenerateRequest, GenerateResponse,
     InferenceBackend, MemoryTelemetry, TokenCountMethod, TokenDelta, TokenUsage,
 };
+use crate::vram::{ModelCategory, VramBudgetTracker, VramEvictionHandler};
 
 /// Configuration for launching or connecting to `llama-server`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,6 +325,10 @@ pub struct LlamaCppBackend {
     http: reqwest::Client,
     base_url: Mutex<String>,
     external: bool,
+    vram_tracker: Option<std::sync::Arc<VramBudgetTracker>>,
+    eviction_handler: Option<std::sync::Arc<dyn VramEvictionHandler>>,
+    vram_allocation_id: String,
+    estimated_vram_mib: u64,
 }
 
 impl LlamaCppBackend {
@@ -337,6 +342,10 @@ impl LlamaCppBackend {
             http: build_http_client(),
             base_url: Mutex::new(base_url),
             external: false,
+            vram_tracker: None,
+            eviction_handler: None,
+            vram_allocation_id: "llm-primary".to_string(),
+            estimated_vram_mib: 0,
         }
     }
 
@@ -374,7 +383,50 @@ impl LlamaCppBackend {
             http: build_http_client(),
             base_url: Mutex::new(url),
             external: true,
+            vram_tracker: None,
+            eviction_handler: None,
+            vram_allocation_id: "llm-primary".to_string(),
+            estimated_vram_mib: 0,
         }
+    }
+
+    /// Attach a central [`VramBudgetTracker`] to reserve/release LLM VRAM across `start` and `unload`.
+    #[must_use]
+    pub fn with_vram_tracker(
+        mut self,
+        tracker: std::sync::Arc<VramBudgetTracker>,
+        allocation_id: impl Into<String>,
+        estimated_vram_mib: u64,
+    ) -> Self {
+        self.vram_tracker = Some(tracker);
+        self.vram_allocation_id = allocation_id.into();
+        self.estimated_vram_mib = estimated_vram_mib;
+        self
+    }
+
+    /// Attach a [`VramEvictionHandler`] used when [`Self::start`] needs to evict idle models.
+    #[must_use]
+    pub fn with_eviction_handler(
+        mut self,
+        handler: std::sync::Arc<dyn VramEvictionHandler>,
+    ) -> Self {
+        self.eviction_handler = Some(handler);
+        self
+    }
+
+    /// Return whether a managed `llama-server` process is currently running (or external).
+    pub async fn is_loaded(&self) -> bool {
+        if self.external {
+            return true;
+        }
+        let mut guard = self.child.lock().await;
+        if let Some(ref mut ch) = *guard {
+            if let Ok(None) = ch.try_wait() {
+                return true;
+            }
+            *guard = None;
+        }
+        false
     }
 
     /// Attach target/draft model and speculation metadata (useful for `connect_existing`).
@@ -398,6 +450,22 @@ impl LlamaCppBackend {
     /// Returns cold-load duration in milliseconds.
     #[allow(clippy::too_many_lines)]
     pub async fn start(&self) -> Result<f64> {
+        if self.external {
+            return Ok(0.0);
+        }
+        if let (Some(ref tracker), Some(ref handler)) = (&self.vram_tracker, &self.eviction_handler) {
+            if self.estimated_vram_mib > 0 {
+                let _ = tracker
+                    .ensure_capacity_and_reserve(
+                        &self.vram_allocation_id,
+                        ModelCategory::Llm,
+                        self.estimated_vram_mib,
+                        false,
+                        handler.as_ref(),
+                    )
+                    .await?;
+            }
+        }
         let cfg = self.config.lock().await.clone();
         std::fs::create_dir_all(&cfg.data_dir)
             .map_err(|e| InferenceError::Process(format!("create data_dir failed: {e}")))?;
@@ -529,6 +597,9 @@ impl LlamaCppBackend {
             let _ = child.kill().await;
             let _ = child.wait().await;
             info!("llama-server unloaded and process reaped");
+        }
+        if let Some(ref tracker) = self.vram_tracker {
+            let _ = tracker.release(&self.vram_allocation_id);
         }
         Ok(())
     }
@@ -1159,6 +1230,22 @@ impl InferenceBackend for LlamaCppBackend {
         messages: &'a [ChatMessage],
     ) -> Pin<Box<dyn Future<Output = Result<ChatTokenCount>> + Send + 'a>> {
         Box::pin(self.count_chat_tokens(messages, Duration::from_secs(5)))
+    }
+
+    fn ensure_loaded<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if !self.is_loaded().await {
+                let _ = self.start().await?;
+            }
+            if let Some(ref tracker) = self.vram_tracker {
+                let _ = tracker.touch(&self.vram_allocation_id);
+            }
+            Ok(())
+        })
+    }
+
+    fn unload_backend<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.unload())
     }
 }
 

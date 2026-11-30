@@ -23,6 +23,7 @@ async fn main() -> ExitCode {
     let once = args.iter().any(|a| a == "--once");
     let check_config = args.iter().any(|a| a == "--check-config");
     let print_paths = args.iter().any(|a| a == "--print-paths");
+    let onboard = args.iter().any(|a| a == "--onboard");
     let autotune_list = args.iter().any(|a| a == "--autotune-list");
     let mut autotune_set: Option<String> = None;
     let mut idx = 0;
@@ -54,6 +55,26 @@ async fn main() -> ExitCode {
         }
     };
 
+    if onboard {
+        let profile = clara_core::probe_hardware();
+        let recommendation = clara_core::recommend_model(&profile);
+        let payload = serde_json::json!({
+            "hardware": profile,
+            "recommendation": recommendation,
+            "models_dir": paths.models_dir(),
+        });
+        match serde_json::to_string_pretty(&payload) {
+            Ok(json) => {
+                println!("{json}");
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                error!(error = %err, "failed to serialize onboarding probe");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     if autotune_list {
         let registry = SettingRegistry::new();
         let Ok(llamacpp) = LlamaCppConfig::isolated(
@@ -67,7 +88,6 @@ async fn main() -> ExitCode {
         let mut snap = TunableSnapshot::from_configs(
             &config,
             &llamacpp,
-            None,
             &CognitiveBudget::default(),
             &SandboxPolicy::strict(paths.state_dir.clone()),
             &SamplingDefaults::default(),
@@ -121,7 +141,6 @@ async fn main() -> ExitCode {
         let mut snap = TunableSnapshot::from_configs(
             &config,
             &llamacpp,
-            None,
             &CognitiveBudget::default(),
             &SandboxPolicy::strict(paths.state_dir.clone()),
             &SamplingDefaults::default(),

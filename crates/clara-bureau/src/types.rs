@@ -176,6 +176,39 @@ pub struct HandoffContract {
     pub required_capabilities: Vec<ToolCapability>,
 }
 
+/// Persisted Bureau checkpoint row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BureauCheckpoint {
+    pub task_id: RecordId,
+    pub step: u32,
+    pub payload_json: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Typed stage payload stored in `bureau_checkpoints.payload_json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum BureauCheckpointStage {
+    Executing {
+        #[serde(default)]
+        tool_context: String,
+    },
+    Verifying {
+        #[serde(default)]
+        tool_context: String,
+        draft: AgentResult,
+    },
+}
+
+/// Summary returned by checkpoint-aware Bureau crash recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BureauRecoverySummary {
+    pub requeued: usize,
+    pub failed_max_retries: usize,
+    pub failed_expired: usize,
+    pub checkpoints_available: usize,
+}
+
 /// Bounded multi-agent state machine guard enforcing turn budgets and cycle detection.
 #[derive(Debug, Clone)]
 pub struct TransitionGuard {

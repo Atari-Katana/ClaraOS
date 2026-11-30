@@ -17,8 +17,9 @@ use clara_core::{ClaraConfig, ClaraPaths};
 use clara_curiosity::{CuriosityEngine, CuriosityPolicy};
 use clara_governor::{AutonomyControlState, AutonomyGovernor, GovernorStore};
 use clara_inference::{
-    ChatMessage, GenerateRequest, InferenceBackend, InferenceError, InferencePriority,
-    InferenceScheduler, LlamaCppBackend,
+    ChatMessage, EvictionAction, GenerateRequest, InferenceBackend, InferenceError,
+    InferencePriority, InferenceQueueGate, InferenceScheduler, LlamaCppBackend, ModelCategory,
+    QueueSlotPermit, VramBudgetSnapshot, VramBudgetTracker, VramDecision, VramEvictionHandler,
 };
 use clara_memory::{
     default_library_dir, AccessClass, LexicalHashEmbedder, LibraryAutoChecker, MemoryClass,
@@ -26,8 +27,9 @@ use clara_memory::{
 };
 use clara_observatory::{BehaviorOrigin, NewObservation, ObservationCategory, ObservatoryStore};
 use clara_projects::{ManagedProject, ProjectManager, ProjectStatus};
-use clara_supervisor::{ResourceQuota, Supervisor, SupervisorStore};
+use clara_supervisor::{QuotaTracker, ResourceQuota, Supervisor, SupervisorStore};
 use clara_uto::TemporalStore;
+use clara_voice::{build_tts_engine, SubprocessAudioBackend, TtsStreamSink};
 use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -278,6 +280,65 @@ pub struct ChatDispatch {
     pub request_id: String,
 }
 
+/// Adapter coupling [`QuotaTracker::try_acquire_queued_inference`] to [`InferenceScheduler`].
+struct SupervisorQueueGate {
+    quotas: QuotaTracker,
+}
+
+impl SupervisorQueueGate {
+    const fn new(quotas: QuotaTracker) -> Self {
+        Self { quotas }
+    }
+}
+
+impl InferenceQueueGate for SupervisorQueueGate {
+    fn try_acquire(&self) -> Option<QueueSlotPermit> {
+        self.quotas
+            .try_acquire_queued_inference()
+            .map(QueueSlotPermit::new)
+    }
+
+    fn limit(&self) -> usize {
+        self.quotas.limits().max_queued_inference
+    }
+}
+
+/// Central VRAM eviction handler delegating to `MemoryEngine` and `InferenceBackend`.
+struct RuntimeVramEvictionHandler {
+    memory: Arc<MemoryEngine>,
+    backend: Option<Arc<dyn InferenceBackend>>,
+}
+
+impl VramEvictionHandler for RuntimeVramEvictionHandler {
+    fn execute_eviction<'a>(
+        &'a self,
+        action: &'a EvictionAction,
+    ) -> Pin<Box<dyn Future<Output = clara_inference::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            match action {
+                EvictionAction::OffloadToCpu { .. } => {
+                    let mem = Arc::clone(&self.memory);
+                    tokio::task::spawn_blocking(move || mem.offload_embedder_to_cpu())
+                        .await
+                        .map_err(|e| InferenceError::Process(format!("offload join error: {e}")))?
+                        .map_err(|e| InferenceError::Process(e.to_string()))?;
+                    Ok(())
+                }
+                EvictionAction::UnloadModel {
+                    category: ModelCategory::Llm,
+                    ..
+                } => {
+                    if let Some(ref b) = self.backend {
+                        b.unload_backend().await?;
+                    }
+                    Ok(())
+                }
+                EvictionAction::UnloadModel { .. } => Ok(()),
+            }
+        })
+    }
+}
+
 /// Single common Clara OS runtime owning all durable stores, the namespace lock,
 /// the shared inference scheduler, project evaluation, and event broadcast.
 pub struct ClaraRuntime {
@@ -295,6 +356,10 @@ pub struct ClaraRuntime {
     projects: Arc<ProjectManager>,
     sessions: Arc<SessionStore>,
     scheduler: Option<Arc<InferenceScheduler>>,
+    vram_tracker: Arc<VramBudgetTracker>,
+    eviction_handler: Arc<RuntimeVramEvictionHandler>,
+    tts_sink: Option<Arc<TtsStreamSink>>,
+    voice_cancel_tx: StdMutex<Option<watch::Sender<bool>>>,
     cancellations: Arc<CancellationRegistry>,
     shutdown_tx: watch::Sender<bool>,
     worker_handle: AsyncMutex<Option<JoinHandle<()>>>,
@@ -370,11 +435,27 @@ impl ClaraRuntime {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut degraded_subsystems = Vec::new();
+        let hw_profile = clara_core::probe_hardware();
+        let total_vram_mib = hw_profile.gpu_vram_total_mib.unwrap_or(8192);
+        let vram_tracker = Arc::new(VramBudgetTracker::new(total_vram_mib, 512));
+        if memory.embedder().vram_footprint_mib() > 0 {
+            let _ = vram_tracker.register_allocation(
+                "embed-primary",
+                ModelCategory::Embedding,
+                memory.embedder().vram_footprint_mib(),
+                true,
+            );
+        }
+        let eviction_handler = Arc::new(RuntimeVramEvictionHandler {
+            memory: Arc::clone(&memory),
+            backend: backend.clone(),
+        });
+        let queue_gate = Arc::new(SupervisorQueueGate::new(supervisor.quotas().clone()));
         let (scheduler, worker_handle) = if let Some(b) = backend {
-            let sched = Arc::new(InferenceScheduler::from_backend(
-                b,
-                config.inference.max_queued_requests,
-            ));
+            let sched = Arc::new(
+                InferenceScheduler::from_backend(b, config.inference.max_queued_requests)
+                    .with_queue_gate(queue_gate),
+            );
             let worker_sched = Arc::clone(&sched);
             let worker_shutdown = shutdown_rx;
             let handle = tokio::spawn(async move {
@@ -384,6 +465,19 @@ impl ClaraRuntime {
         } else {
             degraded_subsystems.push("inference".to_string());
             (None, None)
+        };
+
+        let tts_sink = if config.voice.enabled {
+            if let Some(tts) = build_tts_engine(&config.voice) {
+                let playback: Arc<dyn clara_voice::AudioPlayback> =
+                    Arc::new(SubprocessAudioBackend::probe());
+                Some(Arc::new(TtsStreamSink::new(tts, Some(playback))))
+            } else {
+                degraded_subsystems.push("voice".to_string());
+                None
+            }
+        } else {
+            None
         };
 
         let model_name = config
@@ -404,6 +498,9 @@ impl ClaraRuntime {
             BureauRuntime::new(bureau_store, Arc::clone(&memory), executor)
                 .with_governor(Arc::clone(&governor)),
         );
+        if let Err(err) = bureau.recover_interrupted(Utc::now()) {
+            warn!(error = %err, "bureau crash recovery reported error during startup");
+        }
         let projects = Arc::new(ProjectManager::open(
             &paths.data_dir.join("projects.sqlite3"),
             paths.data_dir.join("artifacts"),
@@ -431,6 +528,10 @@ impl ClaraRuntime {
             projects,
             sessions,
             scheduler,
+            vram_tracker,
+            eviction_handler,
+            tts_sink,
+            voice_cancel_tx: StdMutex::new(None),
             cancellations: Arc::new(CancellationRegistry::new()),
             shutdown_tx,
             worker_handle: AsyncMutex::new(worker_handle),
@@ -479,6 +580,83 @@ impl ClaraRuntime {
     #[must_use]
     pub const fn supervisor(&self) -> &Arc<Supervisor> {
         &self.supervisor
+    }
+
+    /// Access the central VRAM budget tracker.
+    #[must_use]
+    pub const fn vram_tracker(&self) -> &Arc<VramBudgetTracker> {
+        &self.vram_tracker
+    }
+
+    /// Capture a point-in-time snapshot of tracked VRAM allocations.
+    pub fn vram_snapshot(&self) -> Result<VramBudgetSnapshot> {
+        self.vram_tracker
+            .snapshot()
+            .map_err(|e| RuntimeError::Unavailable(e.to_string()))
+    }
+
+    /// Reserve VRAM for a subsystem, evicting idle lower-priority models if needed.
+    pub async fn reserve_vram(
+        &self,
+        id: &str,
+        category: ModelCategory,
+        requested_mib: u64,
+        evictable: bool,
+    ) -> Result<VramDecision> {
+        self.vram_tracker
+            .ensure_capacity_and_reserve(
+                id,
+                category,
+                requested_mib,
+                evictable,
+                self.eviction_handler.as_ref(),
+            )
+            .await
+            .map_err(|e| RuntimeError::Unavailable(e.to_string()))
+    }
+
+    /// Speak `text` through the wired local TTS stream sink (if voice is enabled).
+    pub async fn speak_text(&self, text: &str) -> Result<()> {
+        let Some(ref sink) = self.tts_sink else {
+            return Err(RuntimeError::Unavailable(
+                "voice TTS subsystem is not enabled or unavailable".to_string(),
+            ));
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        if let Ok(mut guard) = self.voice_cancel_tx.lock() {
+            if let Some(prev) = guard.replace(cancel_tx) {
+                let _ = prev.send(true);
+            }
+        }
+        let (delta_tx, delta_rx) = mpsc::channel(16);
+        let _ = delta_tx.send(text.to_string()).await;
+        drop(delta_tx);
+        let _ = self.emit_event(RuntimeEvent::VoiceStateChanged {
+            state: "speaking".to_string(),
+        });
+        let res = sink.consume_deltas(delta_rx, cancel_rx).await;
+        let _ = self.emit_event(RuntimeEvent::VoiceStateChanged {
+            state: "idle".to_string(),
+        });
+        match res {
+            Ok(_) => Ok(()),
+            Err(clara_voice::VoiceError::Cancelled) => {
+                let _ = self.emit_event(RuntimeEvent::VoiceBargeIn {
+                    request_id: "voice-direct".to_string(),
+                });
+                Ok(())
+            }
+            Err(err) => Err(RuntimeError::Unavailable(err.to_string())),
+        }
+    }
+
+    /// Cancel any active voice playback or synthesis (barge-in).
+    pub fn cancel_voice(&self) {
+        if let Ok(mut guard) = self.voice_cancel_tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(true);
+            }
+        }
     }
 
     /// Access the memory engine.

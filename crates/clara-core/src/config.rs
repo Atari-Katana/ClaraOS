@@ -111,6 +111,18 @@ impl ClaraPaths {
         }
         Ok(())
     }
+
+    /// Directory where local quantized GGUF models are stored.
+    #[must_use]
+    pub fn models_dir(&self) -> PathBuf {
+        self.data_dir.join("models")
+    }
+
+    /// Path to the offline license token file (`config_dir/license.key`).
+    #[must_use]
+    pub fn license_file(&self) -> PathBuf {
+        self.config_dir.join("license.key")
+    }
 }
 
 fn non_empty_path(env: &BTreeMap<String, String>, key: &str) -> Option<PathBuf> {
@@ -462,6 +474,43 @@ impl PersonaConfig {
     }
 }
 
+/// Local voice subsystem configuration (`clara-voice`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceConfig {
+    pub enabled: bool,
+    pub stt_engine: String,
+    pub stt_binary: Option<PathBuf>,
+    pub stt_model: Option<PathBuf>,
+    pub tts_engine: String,
+    pub tts_binary: Option<PathBuf>,
+    pub tts_model: Option<PathBuf>,
+    pub audio_backend: String,
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub sample_rate_hz: u32,
+    pub barge_in_enabled: bool,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            stt_engine: "whisper-cli".to_string(),
+            stt_binary: None,
+            stt_model: None,
+            tts_engine: "auto".to_string(),
+            tts_binary: None,
+            tts_model: None,
+            audio_backend: "auto".to_string(),
+            input_device: None,
+            output_device: None,
+            sample_rate_hz: 16_000,
+            barge_in_enabled: true,
+        }
+    }
+}
+
 /// Top-level Clara OS configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaraConfig {
@@ -477,6 +526,15 @@ pub struct ClaraConfig {
     /// Autonomy Governor policy and scheduling configuration.
     #[serde(default)]
     pub autonomy: AutonomyConfig,
+    /// Local voice STT/TTS and audio I/O configuration.
+    #[serde(default)]
+    pub voice: VoiceConfig,
+    /// Optional inline offline license token (`<payload_hex>.<signature_hex>`).
+    #[serde(default)]
+    pub license_token: Option<String>,
+    /// Opt-in commercial offline license enforcement at startup (default `false`).
+    #[serde(default)]
+    pub require_license: bool,
     /// Resolved paths (populated at load time, not required in TOML).
     #[serde(skip)]
     pub paths: Option<ClaraPaths>,
@@ -490,6 +548,9 @@ impl Default for ClaraConfig {
             inference: InferenceConfig::default(),
             limits: ResourceLimits::default(),
             autonomy: AutonomyConfig::default(),
+            voice: VoiceConfig::default(),
+            license_token: None,
+            require_license: false,
             paths: None,
         }
     }

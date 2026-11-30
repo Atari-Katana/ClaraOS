@@ -7,6 +7,13 @@
 
 use crate::error::Result;
 
+/// Execution device for an [`EmbeddingProvider`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedderDevice {
+    Cpu,
+    Gpu,
+}
+
 /// Trait for local embedding generation.
 pub trait EmbeddingProvider: Send + Sync {
     /// Output vector dimensionality.
@@ -17,6 +24,26 @@ pub trait EmbeddingProvider: Send + Sync {
 
     /// Embed `text` into an L2-normalized `f32` vector of length `dimensions()`.
     fn embed(&self, text: &str) -> Result<Vec<f32>>;
+
+    /// Current execution device (defaults to `Cpu`).
+    fn device(&self) -> EmbedderDevice {
+        EmbedderDevice::Cpu
+    }
+
+    /// Approximate VRAM footprint in MiB when resident on GPU (`0` for CPU-only).
+    fn vram_footprint_mib(&self) -> u64 {
+        0
+    }
+
+    /// Offload model weights from GPU VRAM to host CPU RAM.
+    fn offload_to_cpu(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Reload model weights onto GPU VRAM if previously offloaded.
+    fn reload_to_gpu(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Deterministic, zero-dependency pure-Rust feature-hash embedder (384-dim).

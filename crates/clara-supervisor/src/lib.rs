@@ -9,7 +9,7 @@ pub mod store;
 pub mod supervisor;
 
 pub use error::{Result, SupervisorError};
-pub use quota::{QuotaTracker, ResourceQuota, WorkPermit};
+pub use quota::{InferencePermit, QuotaTracker, ResourceQuota, WorkPermit, DEFAULT_EVENT_WINDOW_SECS};
 pub use state::LifecycleState;
 pub use store::{
     Checkpoint, EnqueueOutcome, EventPriority, EventStatus, RecoverySummary, ScheduledTrigger,
