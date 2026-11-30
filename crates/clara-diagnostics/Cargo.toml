@@ -24,6 +24,7 @@ clara-bureau = { workspace = true }
 clara-uto = { workspace = true }
 clara-curiosity = { workspace = true }
 clara-projects = { workspace = true }
+clara-sandbox = { workspace = true }
 clara-observatory = { workspace = true }
 clara-conversation = { workspace = true }
 clara-runtime = { workspace = true }

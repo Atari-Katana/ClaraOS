@@ -964,6 +964,7 @@ impl ClaraGpuiApp {
         let content = draft.trim().to_string();
         let session_id = self.conversation.current_session_id;
         let fresh_context = self.conversation.fresh_context;
+        let durable_request_id = self.conversation.durable_request_id(request_id);
         self.connection = ConnectionState::Generating;
         self.status_notice = None;
         self.pinned_to_bottom = true;
@@ -972,6 +973,7 @@ impl ClaraGpuiApp {
         if !self.send_backend(BackendCommand::SendChat {
             session_id,
             request_id,
+            durable_request_id: Some(durable_request_id),
             content,
             max_tokens: self.ui_prefs.reasoning_effort.max_tokens(),
             temperature: 0.4,

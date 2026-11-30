@@ -168,6 +168,10 @@ async fn dispatch_op(runtime: &Arc<ClaraRuntime>, req: IpcRequest) -> IpcRespons
     let result: Result<RuntimePayload> = match req.op {
         RuntimeOp::Ping => Ok(RuntimePayload::Pong),
         RuntimeOp::GetStatus => runtime.status().map(RuntimePayload::Status),
+        RuntimeOp::Configure { core_config } => {
+            runtime.configure(*core_config);
+            runtime.status().map(RuntimePayload::Status)
+        }
         RuntimeOp::SendChat {
             session_id,
             request_id,

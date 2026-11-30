@@ -1247,6 +1247,7 @@ dependencies = [
  "clara-observatory",
  "clara-projects",
  "clara-runtime",
+ "clara-sandbox",
  "clara-supervisor",
  "clara-uto",
  "rusqlite",

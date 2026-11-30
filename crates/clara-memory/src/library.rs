@@ -130,9 +130,27 @@ impl LibraryAutoChecker {
                 content_hash TEXT NOT NULL,
                 normalized_hash TEXT NOT NULL,
                 chunk_count INTEGER NOT NULL,
-                ingested_at TEXT NOT NULL
+                ingested_at TEXT NOT NULL,
+                ingest_seq INTEGER NOT NULL DEFAULT 1
             );",
         )?;
+        let has_ingest_seq = {
+            let mut stmt = conn.prepare("PRAGMA table_info(library_ingested_files)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for col in cols {
+                if col? == "ingest_seq" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_ingest_seq {
+            conn.execute_batch(
+                "ALTER TABLE library_ingested_files ADD COLUMN ingest_seq INTEGER NOT NULL DEFAULT 1;",
+            )?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             library_dir,
@@ -161,11 +179,68 @@ impl LibraryAutoChecker {
         collect_supported_files(&self.library_dir, &mut files)?;
         files.sort();
 
+        let mut seen_keys = BTreeSet::new();
         for path in files {
+            seen_keys.insert(canonical_path_key(&path));
             self.process_file(memory, path, now, &mut report)?;
         }
 
+        self.supersede_deleted_files(memory, &seen_keys, now)?;
+
         Ok(report)
+    }
+
+    fn supersede_deleted_files(
+        &self,
+        memory: &MemoryEngine,
+        seen_keys: &BTreeSet<String>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let tracked: Vec<(String, String, i64)> = {
+            let conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut stmt = conn.prepare(
+                "SELECT file_path, content_hash, chunk_count FROM library_ingested_files",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        let canonical_lib_dir =
+            std::fs::canonicalize(&self.library_dir).unwrap_or_else(|_| self.library_dir.clone());
+
+        for (file_path, content_hash, chunk_count) in tracked {
+            if seen_keys.contains(&file_path) || (content_hash.is_empty() && chunk_count == 0) {
+                continue;
+            }
+            let tracked_path = Path::new(&file_path);
+            let rel = tracked_path
+                .strip_prefix(&canonical_lib_dir)
+                .or_else(|_| tracked_path.strip_prefix(&self.library_dir))
+                .unwrap_or(tracked_path)
+                .display()
+                .to_string();
+            let subject_key = format!("library:{rel}");
+            memory.supersede_by_subject_key(&subject_key, now)?;
+
+            let conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            conn.execute(
+                "UPDATE library_ingested_files
+                 SET content_hash = '', normalized_hash = '', chunk_count = 0, ingested_at = ?1
+                 WHERE file_path = ?2",
+                params![now.to_rfc3339(), file_path],
+            )?;
+        }
+        Ok(())
     }
 
     fn process_file(
@@ -181,30 +256,29 @@ impl LibraryAutoChecker {
             .unwrap_or(&path)
             .display()
             .to_string();
-        let path_key = path.display().to_string();
+        let path_key = canonical_path_key(&path);
 
         let Some(bytes) = read_bounded_file(&path, &rel, report) else {
             return Ok(());
         };
         let content_hash = sha256_hex(&bytes);
 
-        let prev_hash: Option<String> = {
+        let prev_state: Option<(String, i64, u64)> = {
             let conn = self
                 .conn
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             conn.query_row(
-                "SELECT content_hash FROM library_ingested_files WHERE file_path = ?1",
+                "SELECT content_hash, chunk_count, ingest_seq FROM library_ingested_files WHERE file_path = ?1",
                 params![path_key],
-                |r| r.get(0),
+                |r| {
+                    let seq_i64: i64 = r.get(2)?;
+                    let seq = u64::try_from(seq_i64.max(0)).unwrap_or(1);
+                    Ok((r.get(0)?, r.get(1)?, seq))
+                },
             )
             .optional()?
         };
-
-        if prev_hash.as_deref() == Some(content_hash.as_str()) {
-            report.skipped_unchanged += 1;
-            return Ok(());
-        }
 
         let Ok(text) = std::str::from_utf8(&bytes) else {
             report
@@ -214,13 +288,25 @@ impl LibraryAutoChecker {
         };
         let trimmed = text.trim();
         let subject_key = format!("library:{rel}");
-        let is_update = prev_hash.is_some();
+
+        if let Some((ref prev_hash, prev_chunk_count, _)) = prev_state {
+            if prev_hash == &content_hash
+                && (prev_chunk_count <= 0
+                    || has_active_memory_record(memory, trimmed, &subject_key)?)
+            {
+                report.skipped_unchanged += 1;
+                return Ok(());
+            }
+        }
+
+        let is_update = prev_state.is_some();
+        let next_seq = prev_state.map_or(1, |(_, _, seq)| seq.saturating_add(1));
 
         if trimmed.is_empty() {
             if is_update {
                 memory.supersede_by_subject_key(&subject_key, now)?;
             }
-            self.record_file(&path_key, &content_hash, &sha256_hex(b""), 0, now)?;
+            self.record_file(&path, &content_hash, &sha256_hex(b""), 0, next_seq, now)?;
             return Ok(());
         }
 
@@ -229,7 +315,7 @@ impl LibraryAutoChecker {
 
         // Check against existing information already stored in MemoryEngine.
         if !is_update && is_already_in_memory(memory, trimmed, now)? {
-            self.record_file(&path_key, &content_hash, &norm_hash, 0, now)?;
+            self.record_file(&path, &content_hash, &norm_hash, 0, next_seq, now)?;
             report.skipped_duplicate_in_memory += 1;
             return Ok(());
         }
@@ -241,12 +327,13 @@ impl LibraryAutoChecker {
             &rel,
             &subject_key,
             &content_hash,
+            next_seq,
             &chunks,
             is_update,
             now,
         )?;
 
-        self.record_file(&path_key, &content_hash, &norm_hash, committed, now)?;
+        self.record_file(&path, &content_hash, &norm_hash, committed, next_seq, now)?;
         let doc = IngestedDocument {
             path,
             relative_path: rel,
@@ -269,13 +356,14 @@ impl LibraryAutoChecker {
         rel: &str,
         subject_key: &str,
         content_hash: &str,
+        ingest_seq: u64,
         chunks: &[String],
         is_update: bool,
         now: DateTime<Utc>,
     ) -> Result<usize> {
         let rel_hash = sha256_hex(rel.as_bytes());
-        let batch_id = deterministic_batch_id(path, content_hash);
-        let batch_prefix = format!("lib:{rel_hash}:{content_hash}:{batch_id}:");
+        let batch_id = deterministic_batch_id(path, content_hash, ingest_seq);
+        let batch_prefix = format!("lib:{rel_hash}:{content_hash}:{ingest_seq}:{batch_id}:");
         let mut committed = 0usize;
 
         for (idx, chunk) in chunks.iter().enumerate() {
@@ -310,34 +398,54 @@ impl LibraryAutoChecker {
 
     fn record_file(
         &self,
-        file_path: &str,
+        path: &Path,
         content_hash: &str,
         normalized_hash: &str,
         chunk_count: usize,
+        ingest_seq: u64,
         now: DateTime<Utc>,
     ) -> Result<()> {
+        let file_path = canonical_path_key(path);
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
-            "INSERT INTO library_ingested_files (file_path, content_hash, normalized_hash, chunk_count, ingested_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO library_ingested_files (file_path, content_hash, normalized_hash, chunk_count, ingested_at, ingest_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(file_path) DO UPDATE SET
                 content_hash = excluded.content_hash,
                 normalized_hash = excluded.normalized_hash,
                 chunk_count = excluded.chunk_count,
-                ingested_at = excluded.ingested_at",
+                ingested_at = excluded.ingested_at,
+                ingest_seq = excluded.ingest_seq",
             params![
                 file_path,
                 content_hash,
                 normalized_hash,
                 i64::try_from(chunk_count).unwrap_or(i64::MAX),
-                now.to_rfc3339()
+                now.to_rfc3339(),
+                i64::try_from(ingest_seq).unwrap_or(i64::MAX)
             ],
         )?;
         Ok(())
     }
+}
+
+fn has_active_memory_record(
+    memory: &MemoryEngine,
+    trimmed_text: &str,
+    subject_key: &str,
+) -> Result<bool> {
+    let chunks = chunk_document(trimmed_text, MAX_CHUNK_CHARS);
+    let Some(first_chunk) = chunks.first() else {
+        return Ok(true);
+    };
+    let query_slice: String = first_chunk.chars().take(400).collect();
+    let hits = memory.search_semantic(&query_slice, 8, AccessClass::Internal, false, None)?;
+    Ok(hits
+        .iter()
+        .any(|hit| hit.record.subject_key.as_deref() == Some(subject_key)))
 }
 
 fn read_bounded_file(path: &Path, rel: &str, report: &mut LibraryCheckReport) -> Option<Vec<u8>> {
@@ -404,33 +512,67 @@ fn normalize_text(s: &str) -> String {
 }
 
 fn chunk_document(text: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(1);
+    let normalized = text.replace("\r\n", "\n");
     let mut chunks = Vec::new();
     let mut current = String::new();
+    let mut current_chars = 0usize;
 
-    for para in text.split("\n\n") {
+    for para in normalized.split("\n\n") {
         let p = para.trim();
         if p.is_empty() {
             continue;
         }
-        if !current.is_empty() && current.len() + p.len() + 2 > max_chars {
+        let p_chars = p.chars().count();
+        if !current.is_empty() && current_chars + p_chars + 2 > max_chars {
             chunks.push(current.clone());
             current.clear();
+            current_chars = 0;
         }
-        if p.len() > max_chars {
+        if p_chars > max_chars {
             if !current.is_empty() {
                 chunks.push(current.clone());
                 current.clear();
+                current_chars = 0;
             }
             let mut buf = String::new();
+            let mut buf_chars = 0usize;
             for word in p.split_whitespace() {
-                if !buf.is_empty() && buf.len() + word.len() + 1 > max_chars {
+                let word_chars = word.chars().count();
+                if word_chars > max_chars {
+                    if !buf.is_empty() {
+                        chunks.push(buf.clone());
+                        buf.clear();
+                        buf_chars = 0;
+                    }
+                    let mut piece = String::new();
+                    let mut piece_chars = 0usize;
+                    for ch in word.chars() {
+                        if piece_chars >= max_chars {
+                            chunks.push(piece.clone());
+                            piece.clear();
+                            piece_chars = 0;
+                        }
+                        piece.push(ch);
+                        piece_chars += 1;
+                    }
+                    if !piece.is_empty() {
+                        buf = piece;
+                        buf_chars = piece_chars;
+                    }
+                    continue;
+                }
+                if !buf.is_empty() && buf_chars + word_chars + 1 > max_chars {
                     chunks.push(buf.clone());
                     buf.clear();
+                    buf_chars = 0;
                 }
                 if !buf.is_empty() {
                     buf.push(' ');
+                    buf_chars += 1;
                 }
                 buf.push_str(word);
+                buf_chars += word_chars;
             }
             if !buf.is_empty() {
                 chunks.push(buf);
@@ -438,8 +580,10 @@ fn chunk_document(text: &str, max_chars: usize) -> Vec<String> {
         } else {
             if !current.is_empty() {
                 current.push_str("\n\n");
+                current_chars += 2;
             }
             current.push_str(p);
+            current_chars += p_chars;
         }
     }
 
@@ -496,12 +640,21 @@ fn collect_supported_files_inner(dir: &Path, out: &mut Vec<PathBuf>, depth: usiz
     Ok(())
 }
 
-fn deterministic_batch_id(path: &Path, content_hash: &str) -> RecordId {
-    let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+fn canonical_path_key(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
+
+fn deterministic_batch_id(path: &Path, content_hash: &str, ingest_seq: u64) -> RecordId {
+    let canonical_path = canonical_path_key(path);
     let mut hasher = Sha256::new();
-    hasher.update(canonical_path.to_string_lossy().as_bytes());
+    hasher.update(canonical_path.as_bytes());
     hasher.update(b"\0");
     hasher.update(content_hash.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(ingest_seq.to_le_bytes());
     let digest = hasher.finalize();
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
@@ -710,5 +863,153 @@ mod tests {
         assert_eq!(r4.skipped_duplicate_in_memory, 0);
         assert_eq!(r4.ingested_files.len(), 1);
         assert_eq!(r4.ingested_files[0].chunks_committed, 2);
+    }
+
+    #[test]
+    fn revert_v1_to_v2_to_v1_keeps_v1_active_and_supersedes_v2() {
+        let tmp = TempDir::new().unwrap();
+        let lib_dir = tmp.path().join("library");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let mem = MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
+        let checker = LibraryAutoChecker::open_in_memory(lib_dir.clone()).unwrap();
+        let now = Utc::now();
+
+        let doc_path = lib_dir.join("policy.md");
+        let v1 = "Orion telemetry protocol uses deterministic framing version one.";
+        let v2 = "Orion telemetry protocol switched to adaptive compression version two.";
+
+        // V1 ingest
+        std::fs::write(&doc_path, v1).unwrap();
+        let r1 = checker.scan_and_ingest(&mem, now).unwrap();
+        assert_eq!(r1.ingested_files.len(), 1);
+
+        // V2 update
+        std::fs::write(&doc_path, v2).unwrap();
+        let r2 = checker.scan_and_ingest(&mem, now).unwrap();
+        assert_eq!(r2.updated_files.len(), 1);
+
+        // Revert back to V1
+        std::fs::write(&doc_path, v1).unwrap();
+        let r3 = checker.scan_and_ingest(&mem, now).unwrap();
+        assert_eq!(r3.updated_files.len(), 1);
+
+        let v1_hits = mem
+            .search_semantic(
+                "deterministic framing version one",
+                10,
+                AccessClass::Internal,
+                false,
+                Some(now),
+            )
+            .unwrap();
+        assert!(
+            v1_hits.iter().any(|h| h
+                .record
+                .content
+                .contains("deterministic framing version one")),
+            "expected V1 to be active after revert"
+        );
+
+        let v2_hits = mem
+            .search_semantic(
+                "adaptive compression version two",
+                10,
+                AccessClass::Internal,
+                false,
+                Some(now),
+            )
+            .unwrap();
+        assert!(
+            v2_hits.iter().all(|h| !h
+                .record
+                .content
+                .contains("adaptive compression version two")),
+            "expected V2 to be superseded after revert to V1"
+        );
+    }
+
+    #[test]
+    fn chunk_document_normalizes_crlf_counts_chars_and_splits_oversized_tokens() {
+        let doc = "First paragraph.\r\n\r\nSecond paragraph.";
+        let chunks = chunk_document(doc, 20);
+        assert_eq!(
+            chunks,
+            vec![
+                "First paragraph.".to_string(),
+                "Second paragraph.".to_string()
+            ]
+        );
+
+        // Multi-byte UTF-8 chars: 5 chars, 20 bytes; should fit in max_chars=5 without splitting.
+        let emoji_word = "🦀🦀🦀🦀🦀";
+        let emoji_chunks = chunk_document(emoji_word, 5);
+        assert_eq!(emoji_chunks, vec![emoji_word.to_string()]);
+
+        // Oversized token > max_chars should split cleanly at char boundaries.
+        let oversized = "🦀a🦀b🦀c";
+        let split_chunks = chunk_document(oversized, 2);
+        assert_eq!(
+            split_chunks,
+            vec!["🦀a".to_string(), "🦀b".to_string(), "🦀c".to_string()]
+        );
+    }
+
+    #[test]
+    fn resyncs_when_memory_desynced_and_supersedes_deleted_files() {
+        let tmp = TempDir::new().unwrap();
+        let lib_dir = tmp.path().join("library");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let checker = LibraryAutoChecker::open_in_memory(lib_dir.clone()).unwrap();
+        let now = Utc::now();
+
+        let doc_path = lib_dir.join("notes.md");
+        std::fs::write(
+            &doc_path,
+            "Helios solar array telemetry calibration baseline.",
+        )
+        .unwrap();
+
+        let mem1 = MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
+        let r1 = checker.scan_and_ingest(&mem1, now).unwrap();
+        assert_eq!(r1.ingested_files.len(), 1);
+
+        // Simulate DB desync: same checker state, fresh empty MemoryEngine.
+        let mem2 = MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
+        let r2 = checker.scan_and_ingest(&mem2, now).unwrap();
+        assert_eq!(r2.skipped_unchanged, 0);
+        assert_eq!(r2.updated_files.len(), 1);
+
+        let hits = mem2
+            .search_semantic(
+                "Helios solar array telemetry",
+                10,
+                AccessClass::Internal,
+                false,
+                Some(now),
+            )
+            .unwrap();
+        assert!(hits
+            .iter()
+            .any(|h| h.record.content.contains("Helios solar array")));
+
+        // Delete file from disk -> should supersede active records in mem2.
+        std::fs::remove_file(&doc_path).unwrap();
+        let r3 = checker.scan_and_ingest(&mem2, now).unwrap();
+        assert_eq!(r3.scanned_files, 0);
+
+        let hits_after_delete = mem2
+            .search_semantic(
+                "Helios solar array telemetry",
+                10,
+                AccessClass::Internal,
+                false,
+                Some(now),
+            )
+            .unwrap();
+        assert!(hits_after_delete
+            .iter()
+            .all(|h| !h.record.content.contains("Helios solar array")));
     }
 }

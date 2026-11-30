@@ -14,6 +14,9 @@ pub enum VoiceError {
     #[error("voice pipeline cancelled (barge-in or emergency stop)")]
     Cancelled,
 
+    #[error("empty speech transcript")]
+    EmptyTranscript,
+
     #[error("voice engine error: {0}")]
     Engine(String),
 }

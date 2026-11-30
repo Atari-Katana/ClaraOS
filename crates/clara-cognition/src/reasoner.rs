@@ -153,7 +153,7 @@ impl CognitiveReasoner for DreadnoughtReasoner {
 }
 
 /// Parse a structured JSON decision from model output, falling back safely to
-/// `RecordInsight` (or `StayIdle` if empty) without failing the cycle.
+/// `StayIdle` when empty or unparseable without promoting arbitrary text to `RecordInsight`.
 #[must_use]
 pub fn parse_decision_or_insight(raw: &str) -> CognitiveDecision {
     let trimmed = raw.trim();
@@ -173,9 +173,8 @@ pub fn parse_decision_or_insight(raw: &str) -> CognitiveDecision {
             }
         }
     }
-    CognitiveDecision::RecordInsight {
-        content: trimmed.to_string(),
-        subject_key: None,
+    CognitiveDecision::StayIdle {
+        reason: "unparseable model response".to_string(),
     }
 }
 
@@ -232,5 +231,53 @@ mod tests {
         let sys = reasoner.system_prompt();
         assert!(sys.contains("AUTHORITATIVE AUTONOMY POLICY"));
         assert!(sys.contains("PAUSED/DISABLED"));
+    }
+
+    #[test]
+    fn parse_decision_valid_json_variants() {
+        assert_eq!(
+            parse_decision_or_insight(r#"{"action":"stay_idle","reason":"quiet"}"#),
+            CognitiveDecision::StayIdle {
+                reason: "quiet".into(),
+            }
+        );
+        assert_eq!(
+            parse_decision_or_insight(
+                r#"```json
+{"action":"record_insight","content":"observed pattern","subject_key":"pat_1"}
+```"#
+            ),
+            CognitiveDecision::RecordInsight {
+                content: "observed pattern".into(),
+                subject_key: Some("pat_1".into()),
+            }
+        );
+        assert_eq!(
+            parse_decision_or_insight(
+                r#"{"action":"schedule_followup","kind":"probe","delay_seconds":120,"note":"recheck"}"#
+            ),
+            CognitiveDecision::ScheduleFollowup {
+                kind: "probe".into(),
+                delay_seconds: 120,
+                note: "recheck".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_decision_rejects_unparseable_and_refusal_prose_to_stay_idle() {
+        for raw in [
+            "",
+            "   ",
+            "I'm sorry, I cannot assist with that request.",
+            "{not valid json}",
+            r#"{"unexpected":"object"}"#,
+        ] {
+            let parsed = parse_decision_or_insight(raw);
+            assert!(
+                matches!(parsed, CognitiveDecision::StayIdle { .. }),
+                "expected StayIdle for {raw:?}, got {parsed:?}"
+            );
+        }
     }
 }

@@ -368,7 +368,7 @@ impl DiagnosticsRunner {
             "BUILD-FMT" => {
                 self.run_cargo_check(
                     def,
-                    &["fmt", "--all", "--", "--check"],
+                    &["+nightly", "fmt", "--all", "--", "--check"],
                     false,
                     run_id,
                     cancel_rx,
@@ -385,6 +385,8 @@ impl DiagnosticsRunner {
                         "--exclude",
                         "clara-gpui",
                         "--all-targets",
+                        "--locked",
+                        "--offline",
                         "--",
                         "-D",
                         "warnings",
@@ -399,7 +401,14 @@ impl DiagnosticsRunner {
             "BUILD-TEST-STABLE" => {
                 self.run_cargo_check(
                     def,
-                    &["test", "--workspace", "--exclude", "clara-gpui"],
+                    &[
+                        "test",
+                        "--workspace",
+                        "--exclude",
+                        "clara-gpui",
+                        "--locked",
+                        "--offline",
+                    ],
                     true,
                     run_id,
                     cancel_rx,
@@ -411,10 +420,13 @@ impl DiagnosticsRunner {
                 self.run_cargo_check(
                     def,
                     &[
+                        "+nightly",
                         "clippy",
                         "-p",
                         "clara-gpui",
                         "--all-targets",
+                        "--locked",
+                        "--offline",
                         "--",
                         "-D",
                         "warnings",
@@ -429,7 +441,14 @@ impl DiagnosticsRunner {
             "BUILD-TEST-GPUI" => {
                 self.run_cargo_check(
                     def,
-                    &["test", "-p", "clara-gpui"],
+                    &[
+                        "+nightly",
+                        "test",
+                        "-p",
+                        "clara-gpui",
+                        "--locked",
+                        "--offline",
+                    ],
                     true,
                     run_id,
                     cancel_rx,
@@ -475,22 +494,50 @@ impl DiagnosticsRunner {
                 }
                 self.run_cargo_check(
                     def,
-                    &["test", "-p", "clara-gpui", "--", "--ignored"],
-                    true,
+                    &[
+                        "+nightly",
+                        "run",
+                        "--release",
+                        "--offline",
+                        "-p",
+                        "clara-gpui",
+                        "--",
+                        "--headless-check",
+                    ],
+                    false,
                     run_id,
                     cancel_rx,
                     progress_tx,
                 )
                 .await
             }
-            "CHAT-BENCH-CONV" | "INF-LIVE" | "BUR-LIVE" | "COG-LIVE" => {
+            "CHAT-BENCH-CONV" => {
+                self.run_cargo_check(
+                    def,
+                    &[
+                        "run",
+                        "--release",
+                        "--offline",
+                        "-p",
+                        "clara-bench",
+                        "--example",
+                        "conversation_bench",
+                    ],
+                    false,
+                    run_id,
+                    cancel_rx,
+                    progress_tx,
+                )
+                .await
+            }
+            "INF-LIVE" | "BUR-LIVE" | "COG-LIVE" => {
                 if !self.config.allow_live {
                     return CheckResult {
                         check_id: def.id.clone(),
                         attempt: 1,
                         outcome: CheckOutcome::Blocked,
                         evidence_kind: EvidenceKind::Live,
-                        observed: "live model checks disabled in runner configuration".to_string(),
+                        observed: "CLARA_TEST_MODEL not set or live checks disabled".to_string(),
                         expected,
                         duration_ms: elapsed_ms(timer),
                         reason_code: Some("live_checks_disabled".to_string()),
@@ -499,18 +546,12 @@ impl DiagnosticsRunner {
                         redacted_output: String::new(),
                         artifact_hashes: BTreeMap::new(),
                         next_action: Some(
-                            "Enable live checks with a running inference endpoint".to_string(),
+                            "Set CLARA_TEST_MODEL to a local GGUF path to run live model tests"
+                                .to_string(),
                         ),
                     };
                 }
                 let args: &[&str] = match def.id.as_str() {
-                    "CHAT-BENCH-CONV" => &[
-                        "run",
-                        "-p",
-                        "clara-bench",
-                        "--example",
-                        "conversation_bench",
-                    ],
                     "INF-LIVE" => &["test", "-p", "clara-inference", "--", "--ignored"],
                     "BUR-LIVE" => &[
                         "test",
@@ -1434,9 +1475,12 @@ fn check_projects_isolated(dir: &Path) -> std::result::Result<String, String> {
 
 fn check_sandbox_isolated(dir: &Path) -> std::result::Result<String, String> {
     let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    let outside = canonical.join("..").join("outside_escape");
-    if outside.starts_with(&canonical) {
-        return Err("path traversal check failed".to_string());
+    let policy = clara_sandbox::SandboxPolicy::strict(canonical);
+    if policy
+        .resolve_workspace_path(Path::new("../outside_escape"))
+        .is_ok()
+    {
+        return Err("path traversal check failed: escape was permitted".to_string());
     }
     Ok("Sandbox boundary path invariant verified".to_string())
 }

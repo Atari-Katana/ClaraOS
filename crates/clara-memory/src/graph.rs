@@ -36,7 +36,13 @@ impl MemoryGraph {
     pub fn add_edge(&mut self, from: RecordId, to: RecordId, kind: EdgeKind) {
         let a = self.ensure_node(from);
         let b = self.ensure_node(to);
-        self.graph.add_edge(a, b, kind);
+        if !self
+            .graph
+            .edges_connecting(a, b)
+            .any(|e| *e.weight() == kind)
+        {
+            self.graph.add_edge(a, b, kind);
+        }
     }
 
     /// Remove a node and all incident edges.
@@ -86,5 +92,25 @@ impl MemoryGraph {
     #[must_use]
     pub fn edge_count(&self) -> usize {
         self.graph.edge_count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_edge_deduplicates_parallel_edges_with_same_kind() {
+        let mut graph = MemoryGraph::new();
+        let a = RecordId::new();
+        let b = RecordId::new();
+
+        graph.add_edge(a, b, EdgeKind::Supports);
+        graph.add_edge(a, b, EdgeKind::Supports);
+        assert_eq!(graph.edge_count(), 1);
+
+        // Different kind between the same nodes is still allowed.
+        graph.add_edge(a, b, EdgeKind::Supersedes);
+        assert_eq!(graph.edge_count(), 2);
     }
 }

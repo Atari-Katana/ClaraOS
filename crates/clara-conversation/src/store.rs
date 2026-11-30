@@ -269,7 +269,7 @@ impl SessionStore {
                 "SELECT id, title, status, fresh_context, latest_seq, last_completed_at, created_at, updated_at
                  FROM conversation_sessions
                  WHERE status IN ('active', 'interrupted')
-                 ORDER BY COALESCE(last_completed_at, '') DESC, latest_seq DESC, updated_at DESC
+                 ORDER BY updated_at DESC, COALESCE(last_completed_at, '') DESC, latest_seq DESC
                  LIMIT 1",
                 [],
                 row_to_session,
@@ -310,6 +310,29 @@ impl SessionStore {
     ) -> Result<Vec<TurnRecord>> {
         let conn = self.conn.lock().expect("session store mutex poisoned");
         list_turns_conn(&conn, session_id, limit, offset)
+    }
+
+    /// List the most recent `limit` turns for a session in chronological `seq ASC` order.
+    pub fn list_recent_turns(&self, session_id: RecordId, limit: usize) -> Result<Vec<TurnRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().expect("session store mutex poisoned");
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, seq, request_id, role, content, status,
+                    prompt_tokens, completion_tokens, reasoning_tokens,
+                    ttft_ms, total_ms, model, tool_evidence_json, created_at, updated_at
+             FROM conversation_turns
+             WHERE session_id = ?1
+             ORDER BY seq DESC
+             LIMIT ?2",
+        )?;
+        let mut rows = stmt
+            .query_map(params![session_id.to_string(), limit_i64], row_to_turn)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
     }
 
     /// Persist a user turn idempotently by `(session_id, request_id, 'user')` before dispatch.
@@ -585,6 +608,7 @@ impl SessionStore {
                 "SELECT s.id
                  FROM conversation_sessions s
                  WHERE (?1 IS NULL OR s.id != ?1)
+                   AND s.fresh_context = 0
                    AND s.last_completed_at IS NOT NULL
                    AND EXISTS (
                        SELECT 1 FROM conversation_turns t
@@ -954,7 +978,7 @@ mod tests {
         assert!(s2_loaded.last_completed_at.is_none());
 
         // Reopen from disk: s2 retains its interrupted partial turn, and restore_latest_session
-        // selects s1 (the most recent active session with last_completed_at).
+        // selects s2 (the most recently updated resumable session).
         drop(store);
         let reopened = SessionStore::open(&db_path).unwrap();
         let s2_turns = reopened.list_turns(s2.id, 10, 0).unwrap();
@@ -963,9 +987,9 @@ mod tests {
         assert_eq!(s2_turns[1].content, "Partial report: section 1");
 
         let (restored, turns) = reopened.restore_latest_session().unwrap().unwrap();
-        assert_eq!(restored.id, s1.id);
+        assert_eq!(restored.id, s2.id);
         assert_eq!(turns.len(), 2);
-        assert_eq!(turns[1].content, "Hi! How can I help?");
+        assert_eq!(turns[1].content, "Partial report: section 1");
 
         // Now complete a third session and verify restore_latest_session picks the most recent
         // active/completed exchange by last_completed_at DESC
@@ -1019,5 +1043,160 @@ mod tests {
         let superseded_count = store.supersede_summaries_from_seq(s.id, 10).unwrap();
         assert_eq!(superseded_count, 2);
         assert!(store.list_active_summaries(s.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn restore_latest_session_prefers_newer_interrupted_or_active_over_older_completed() {
+        let store = SessionStore::open_in_memory().unwrap();
+        let t0 = Utc::now();
+
+        let completed = store.create_session("Completed", false, t0).unwrap();
+        store
+            .submit_user_turn(completed.id, "req-c", "Old question", t0)
+            .unwrap();
+        let a_c = store
+            .begin_assistant_turn(completed.id, "req-c", Some("qwen3.5"), t0)
+            .unwrap();
+        store
+            .finish_assistant_turn(
+                a_c.id,
+                TurnStatus::Completed,
+                "Old answer",
+                10,
+                10,
+                0,
+                None,
+                50.0,
+                t0 + TimeDelta::seconds(1),
+            )
+            .unwrap();
+
+        // Newer interrupted session (last_completed_at is None) must win over older completed.
+        let t1 = t0 + TimeDelta::seconds(10);
+        let interrupted = store.create_session("Interrupted", false, t1).unwrap();
+        store
+            .submit_user_turn(interrupted.id, "req-i", "Interrupted question", t1)
+            .unwrap();
+        let a_i = store
+            .begin_assistant_turn(interrupted.id, "req-i", Some("qwen3.5"), t1)
+            .unwrap();
+        store
+            .finish_assistant_turn(
+                a_i.id,
+                TurnStatus::Interrupted,
+                "Partial",
+                10,
+                5,
+                0,
+                None,
+                25.0,
+                t1 + TimeDelta::seconds(1),
+            )
+            .unwrap();
+
+        let (restored, _) = store.restore_latest_session().unwrap().unwrap();
+        assert_eq!(restored.id, interrupted.id);
+
+        // Newer active session without any completed turns must also win.
+        let t2 = t1 + TimeDelta::seconds(10);
+        let active = store.create_session("Active fresh", false, t2).unwrap();
+        store
+            .submit_user_turn(active.id, "req-a", "New question", t2)
+            .unwrap();
+
+        let (restored2, turns2) = store.restore_latest_session().unwrap().unwrap();
+        assert_eq!(restored2.id, active.id);
+        assert_eq!(turns2.len(), 1);
+        assert_eq!(turns2[0].content, "New question");
+    }
+
+    #[test]
+    fn latest_completed_continuity_skips_fresh_context_sessions() {
+        let store = SessionStore::open_in_memory().unwrap();
+        let t0 = Utc::now();
+
+        let normal = store.create_session("Normal", false, t0).unwrap();
+        store
+            .submit_user_turn(normal.id, "req-n", "Normal prompt", t0)
+            .unwrap();
+        let a_n = store
+            .begin_assistant_turn(normal.id, "req-n", Some("qwen3.5"), t0)
+            .unwrap();
+        store
+            .finish_assistant_turn(
+                a_n.id,
+                TurnStatus::Completed,
+                "Normal reply",
+                10,
+                10,
+                0,
+                None,
+                50.0,
+                t0 + TimeDelta::seconds(1),
+            )
+            .unwrap();
+
+        let t1 = t0 + TimeDelta::seconds(10);
+        let fresh = store.create_session("Fresh", true, t1).unwrap();
+        store
+            .submit_user_turn(fresh.id, "req-f", "Secret fresh prompt", t1)
+            .unwrap();
+        let a_f = store
+            .begin_assistant_turn(fresh.id, "req-f", Some("qwen3.5"), t1)
+            .unwrap();
+        store
+            .finish_assistant_turn(
+                a_f.id,
+                TurnStatus::Completed,
+                "Secret fresh reply",
+                10,
+                10,
+                0,
+                None,
+                50.0,
+                t1 + TimeDelta::seconds(1),
+            )
+            .unwrap();
+
+        let current = store
+            .create_session("Current", false, t1 + TimeDelta::seconds(10))
+            .unwrap();
+
+        let (source_id, turns) = store
+            .latest_completed_continuity(Some(current.id), 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(source_id, normal.id);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].content, "Normal reply");
+
+        // Excluding `normal` when only `fresh` remains must yield None.
+        assert!(store
+            .latest_completed_continuity(Some(normal.id), 10)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn list_recent_turns_returns_latest_chronological_beyond_1000() {
+        let store = SessionStore::open_in_memory().unwrap();
+        let t0 = Utc::now();
+        let s = store.create_session("Long session", false, t0).unwrap();
+
+        for i in 1..=1050_u64 {
+            let req = format!("req-{i}");
+            let ts = t0 + TimeDelta::seconds(i64::try_from(i).unwrap_or(i64::MAX));
+            store
+                .submit_user_turn(s.id, &req, &format!("msg-{i}"), ts)
+                .unwrap();
+        }
+
+        let recent = store.list_recent_turns(s.id, 5).unwrap();
+        assert_eq!(recent.len(), 5);
+        let seqs: Vec<u64> = recent.iter().map(|t| t.seq).collect();
+        assert_eq!(seqs, vec![1046, 1047, 1048, 1049, 1050]);
+        assert_eq!(recent[0].content, "msg-1046");
+        assert_eq!(recent[4].content, "msg-1050");
+        assert!(store.list_recent_turns(s.id, 0).unwrap().is_empty());
     }
 }

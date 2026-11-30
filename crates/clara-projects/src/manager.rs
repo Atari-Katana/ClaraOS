@@ -19,6 +19,7 @@ use clara_governor::{
     ActionInitiator, ActionOperation, AutonomyGovernor, EffectfulAction, ExecutionEvidence,
     GovernorDecision, ProvenanceKind, WorkStatus,
 };
+use clara_memory::{AccessClass, MemoryClass, MemoryEngine, NewMemory, VerificationStatus};
 use clara_uto::TemporalStore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -97,6 +98,7 @@ pub struct ProjectManager {
     artifacts_root: PathBuf,
     uto: Arc<TemporalStore>,
     bureau: Arc<BureauRuntime>,
+    memory: Option<Arc<MemoryEngine>>,
 }
 
 type ProjectNodesTuple = (
@@ -130,6 +132,13 @@ impl ProjectManager {
         })?;
         let conn = Connection::open(db_path)?;
         Self::init(conn, artifacts_root, uto, bureau)
+    }
+
+    /// Attach a `MemoryEngine` for persisting project milestones and verified artifacts.
+    #[must_use]
+    pub fn with_memory(mut self, memory: Arc<MemoryEngine>) -> Self {
+        self.memory = Some(memory);
+        self
     }
 
     fn init(
@@ -192,6 +201,7 @@ impl ProjectManager {
             artifacts_root,
             uto,
             bureau,
+            memory: None,
         })
     }
 
@@ -388,6 +398,19 @@ impl ProjectManager {
             self.rollback_proposed_uto(proj_id, &task_ids);
             return Err(err.into());
         }
+
+        self.record_project_memory(
+            MemoryClass::ReflectiveProject,
+            proj_id,
+            format!(
+                "Project proposed: {} — {}",
+                interest.title, interest.rationale
+            ),
+            Some(format!("project:{proj_id}:proposed")),
+            VerificationStatus::Verified,
+            1.0,
+            now,
+        );
 
         Ok(ManagedProject {
             id: proj_id,
@@ -597,6 +620,7 @@ impl ProjectManager {
 
     /// Execute the next ready task synchronously using `AutonomyGovernor` for versioned
     /// artifact writes and `EvidenceVerifier::evaluate_completion` for completion predicates.
+    #[allow(clippy::too_many_lines)]
     pub fn step_project_governed(
         &self,
         project_id: RecordId,
@@ -694,8 +718,78 @@ impl ProjectManager {
             None,
             now,
         )?;
-        let _ = self.complete_project_if_all_tasks_done(project_id, expected_gen, now)?;
-        self.get_project(project_id)
+        let completed_now =
+            self.complete_project_if_all_tasks_done(project_id, expected_gen, now)?;
+        let updated = self.get_project(project_id)?;
+        if verified_ok {
+            self.record_project_memory(
+                MemoryClass::Semantic,
+                project_id,
+                format!(
+                    "Project artifact verified for task '{}': {}",
+                    task.title,
+                    artifact_path.display()
+                ),
+                Some(format!("project:{project_id}:artifact:{task_id}")),
+                VerificationStatus::Verified,
+                1.0,
+                now,
+            );
+        }
+        if completed_now {
+            self.record_project_memory(
+                MemoryClass::ReflectiveProject,
+                project_id,
+                format!(
+                    "Project completed: {} ({} artifacts)",
+                    updated.title,
+                    updated.artifact_paths.len()
+                ),
+                Some(format!("project:{project_id}:completed")),
+                VerificationStatus::Verified,
+                1.0,
+                now,
+            );
+        }
+        Ok(updated)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_project_memory(
+        &self,
+        memory_class: MemoryClass,
+        project_id: RecordId,
+        content: String,
+        subject_key: Option<String>,
+        verification_status: VerificationStatus,
+        confidence: f64,
+        now: DateTime<Utc>,
+    ) {
+        if let Some(ref mem) = self.memory {
+            if let Err(err) = mem.write_record(NewMemory {
+                memory_class,
+                content,
+                subject_key,
+                actor: Actor::Clara,
+                source_provenance: "project_manager".to_string(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: Some(now),
+                valid_until: None,
+                confidence,
+                verification_status,
+                access_class: AccessClass::Internal,
+                project_id: Some(project_id),
+                event_id: None,
+                idempotency_key: None,
+            }) {
+                tracing::warn!(
+                    project_id = %project_id,
+                    error = %err,
+                    "failed to persist project memory record"
+                );
+            }
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -2768,5 +2862,100 @@ mod tests {
         assert_eq!(updated.artifact_paths.len(), 1);
         assert_eq!(updated.evidence_refs.len(), 1);
         assert!(updated.artifact_paths[0].exists());
+    }
+
+    #[test]
+    fn with_memory_persists_project_proposal_and_artifact_records() {
+        let tmp = TempDir::new().unwrap();
+        let now = Utc::now();
+        let mem = Arc::new(
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap(),
+        );
+        let curiosity =
+            CuriosityEngine::open_in_memory(mem.clone(), CuriosityPolicy::default()).unwrap();
+        let interest = curiosity
+            .propose_candidate(
+                "Memory Integration Project",
+                "Verify ProjectManager persists proposal, artifact, and completion memories.",
+                vec!["memory".into()],
+                0.85,
+                now,
+            )
+            .unwrap();
+        let uto = Arc::new(TemporalStore::open_in_memory().unwrap());
+        let bureau_store = Arc::new(BureauStore::open_in_memory().unwrap());
+        let bureau = Arc::new(BureauRuntime::new(
+            bureau_store,
+            mem.clone(),
+            Arc::new(PassExecutor),
+        ));
+        let mgr = ProjectManager::open(
+            &tmp.path().join("mem_proj.sqlite3"),
+            tmp.path().join("artifacts"),
+            uto,
+            bureau,
+        )
+        .unwrap()
+        .with_memory(mem.clone());
+
+        let proj = mgr
+            .propose_from_interest(
+                &curiosity,
+                &interest,
+                &[ProjectTaskNode {
+                    title: "Persist memory deliverable".into(),
+                    role: BureauRole::Engineer,
+                    estimated_minutes: 10,
+                    depends_on_indices: vec![],
+                }],
+                500,
+                now,
+            )
+            .unwrap();
+
+        let gov_store = Arc::new(clara_governor::GovernorStore::open_in_memory().unwrap());
+        let gov = AutonomyGovernor::new(gov_store);
+        let updated = mgr.step_project_governed(proj.id, &gov, now).unwrap();
+        assert_eq!(updated.status, ProjectStatus::Completed);
+
+        let hits = mem
+            .search_semantic(
+                "Memory Integration Project deliverable completed",
+                20,
+                AccessClass::Internal,
+                false,
+                None,
+            )
+            .unwrap();
+        let project_records: Vec<_> = hits
+            .into_iter()
+            .map(|h| h.record)
+            .filter(|r| r.project_id == Some(proj.id))
+            .collect();
+
+        assert!(
+            project_records.iter().any(|r| {
+                r.memory_class == MemoryClass::ReflectiveProject
+                    && r.valid_from == Some(now)
+                    && r.content.contains("Project proposed:")
+            }),
+            "expected ReflectiveProject proposal record with project_id and valid_from"
+        );
+        assert!(
+            project_records.iter().any(|r| {
+                r.memory_class == MemoryClass::Semantic
+                    && r.valid_from == Some(now)
+                    && r.content.contains("Project artifact verified")
+            }),
+            "expected Semantic artifact record with project_id and valid_from"
+        );
+        assert!(
+            project_records.iter().any(|r| {
+                r.memory_class == MemoryClass::ReflectiveProject
+                    && r.valid_from == Some(now)
+                    && r.content.contains("Project completed:")
+            }),
+            "expected ReflectiveProject completion record with project_id and valid_from"
+        );
     }
 }

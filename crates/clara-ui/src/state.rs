@@ -284,6 +284,7 @@ impl ClaraUiModel {
         self.routines_snapshot = self.temporal_store.list_routines()?;
         self.projects_snapshot = self.temporal_store.list_projects()?;
         self.observatory_summary = self.observatory_store.longitudinal_summary()?;
+        let _ = self.memory_engine.reindex_vectors();
         Ok(())
     }
 
@@ -471,9 +472,13 @@ impl ClaraUiModel {
             self.memory_results.clear();
             return Ok(());
         }
-        let hits = self
-            .memory_engine
-            .search_semantic(q, 10, AccessClass::Internal, false, None)?;
+        let hits = self.memory_engine.search_semantic(
+            q,
+            10,
+            AccessClass::PrivateUser,
+            false,
+            Some(Utc::now()),
+        )?;
         self.memory_results = hits
             .into_iter()
             .map(|h| {

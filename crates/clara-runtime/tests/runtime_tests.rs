@@ -3,17 +3,19 @@
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::Utc;
 use clara_bureau::BureauRole;
+use clara_core::temporal::Actor;
 use clara_core::{ClaraConfig, ClaraPaths};
 use clara_governor::AutonomyControlState;
 use clara_inference::{
-    GenerateRequest, GenerateResponse, InferenceBackend, Result as InferenceResult,
+    ChatMessage, GenerateRequest, GenerateResponse, InferenceBackend, Result as InferenceResult,
     TokenCountMethod, TokenUsage,
 };
+use clara_memory::{AccessClass, MemoryClass, NewMemory, VerificationStatus};
 use clara_projects::{ProjectStatus, ProjectTaskNode};
 use clara_runtime::{
     ClaraRuntime, NamespaceLock, RuntimeClient, RuntimeError, RuntimeEvent, RuntimeOp,
@@ -258,6 +260,267 @@ async fn ipc_socket_restricts_permissions_and_replays_events_without_duplicating
     match turns_after {
         RuntimePayload::Turns(turns) => assert_eq!(turns.len(), 2),
         other => panic!("expected Turns, got {other:?}"),
+    }
+
+    runtime.shutdown().await.expect("shutdown should succeed");
+}
+
+struct RecordingBackend {
+    chunks: Vec<String>,
+    recorded_prompts: Arc<StdMutex<Vec<Vec<ChatMessage>>>>,
+}
+
+impl RecordingBackend {
+    fn new(chunks: Vec<&str>, recorded_prompts: Arc<StdMutex<Vec<Vec<ChatMessage>>>>) -> Self {
+        Self {
+            chunks: chunks.into_iter().map(String::from).collect(),
+            recorded_prompts,
+        }
+    }
+}
+
+impl InferenceBackend for RecordingBackend {
+    fn generate<'a>(
+        &'a self,
+        req: &'a GenerateRequest,
+        _cancel_rx: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = InferenceResult<GenerateResponse>> + Send + 'a>> {
+        self.recorded_prompts
+            .lock()
+            .unwrap()
+            .push(req.messages.clone());
+        let full = self.chunks.concat();
+        Box::pin(async move {
+            Ok(GenerateResponse {
+                content: full,
+                finish_reason: Some("stop".to_string()),
+                usage: TokenUsage {
+                    prompt_tokens: 12,
+                    completion_tokens: 4,
+                    total_tokens: 16,
+                },
+                ttft_ms: 5.0,
+                total_ms: 15.0,
+                decode_tps: 200.0,
+                backend_ttft_ms: Some(5.0),
+                scheduler_queue_wait_ms: 0.5,
+                end_to_end_tps: Some(200.0),
+                engine_decode_tps: Some(200.0),
+                reasoning_tokens: 0,
+                token_count_method: TokenCountMethod::BackendUsage,
+                cancellation_delay_ms: None,
+            })
+        })
+    }
+
+    fn generate_stream<'a>(
+        &'a self,
+        req: &'a GenerateRequest,
+        _cancel_rx: watch::Receiver<bool>,
+        on_delta: mpsc::Sender<String>,
+    ) -> Pin<Box<dyn Future<Output = InferenceResult<GenerateResponse>> + Send + 'a>> {
+        self.recorded_prompts
+            .lock()
+            .unwrap()
+            .push(req.messages.clone());
+        let chunks = self.chunks.clone();
+        Box::pin(async move {
+            let mut full = String::new();
+            for c in &chunks {
+                full.push_str(c);
+                let _ = on_delta.send(c.clone()).await;
+            }
+            Ok(GenerateResponse {
+                content: full,
+                finish_reason: Some("stop".to_string()),
+                usage: TokenUsage {
+                    prompt_tokens: 12,
+                    completion_tokens: chunks.len(),
+                    total_tokens: 12 + chunks.len(),
+                },
+                ttft_ms: 4.0,
+                total_ms: 12.0,
+                decode_tps: 250.0,
+                backend_ttft_ms: Some(4.0),
+                scheduler_queue_wait_ms: 0.5,
+                end_to_end_tps: Some(250.0),
+                engine_decode_tps: Some(250.0),
+                reasoning_tokens: 0,
+                token_count_method: TokenCountMethod::BackendUsage,
+                cancellation_delay_ms: None,
+            })
+        })
+    }
+}
+
+async fn wait_for_chat_completed(
+    rx: &mut tokio::sync::broadcast::Receiver<clara_runtime::RuntimeEventEnvelope>,
+    target_request_id: &str,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            if let RuntimeEvent::ChatCompleted { request_id, .. } = env.event {
+                if request_id == target_request_id {
+                    return;
+                }
+            }
+        }
+    }
+    panic!("timed out waiting for ChatCompleted for {target_request_id}");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn send_chat_persists_episodic_memories_and_retrieves_private_and_internal_memories() {
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(&tmp);
+    let mut config = ClaraConfig::default();
+    config.persona.bio = "A meticulous systems researcher.".to_string();
+
+    let recorded_prompts: Arc<StdMutex<Vec<Vec<ChatMessage>>>> =
+        Arc::new(StdMutex::new(Vec::new()));
+    let backend: Arc<dyn InferenceBackend> = Arc::new(RecordingBackend::new(
+        vec!["Noted, ", "Cobalt-42 ", "acknowledged."],
+        Arc::clone(&recorded_prompts),
+    ));
+
+    let runtime = ClaraRuntime::start_with_backend(paths.clone(), config.clone(), Some(backend))
+        .expect("runtime should start");
+
+    // Seed a PrivateUser memory that should be retrieved on send_chat.
+    let now = Utc::now();
+    runtime
+        .memory()
+        .write_record(NewMemory {
+            memory_class: MemoryClass::Semantic,
+            content: "PrivateUser note: the launch codename is Cobalt-42.".to_string(),
+            subject_key: None,
+            actor: Actor::User,
+            source_provenance: "test_seed".to_string(),
+            untrusted_source: false,
+            observed_at: now,
+            valid_from: Some(now),
+            valid_until: None,
+            confidence: 1.0,
+            verification_status: VerificationStatus::Verified,
+            access_class: AccessClass::PrivateUser,
+            project_id: None,
+            event_id: None,
+            idempotency_key: None,
+        })
+        .expect("seed PrivateUser memory");
+
+    let mut rx = runtime.subscribe();
+    let ack1 = runtime
+        .send_chat(
+            None,
+            "req-mem-1".to_string(),
+            "What is the Cobalt-42 codename?",
+            64,
+            0.0,
+            false,
+        )
+        .expect("first send_chat should succeed");
+    wait_for_chat_completed(&mut rx, &ack1.request_id).await;
+
+    // Verify first prompt used persona.assemble_chat_system_prompt and retrieved the PrivateUser memory.
+    {
+        let prompts = recorded_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        let system_content = &prompts[0][0].content;
+        assert!(
+            system_content.contains("A meticulous systems researcher."),
+            "expected persona bio in system prompt, got: {system_content}"
+        );
+        assert!(
+            system_content.contains("Cobalt-42"),
+            "expected PrivateUser memory in system prompt, got: {system_content}"
+        );
+    }
+
+    // Verify episodic memories (User + Clara) were persisted with AccessClass::Internal.
+    let hits = runtime
+        .memory()
+        .search_semantic(
+            "Cobalt-42",
+            10,
+            AccessClass::Internal,
+            false,
+            Some(Utc::now()),
+        )
+        .expect("search_semantic should succeed");
+    assert!(
+        hits.iter()
+            .any(|h| h.record.memory_class == MemoryClass::Episodic
+                && h.record.content == "User: What is the Cobalt-42 codename?"),
+        "expected User episodic memory, got: {hits:?}"
+    );
+    assert!(
+        hits.iter()
+            .any(|h| h.record.memory_class == MemoryClass::Episodic
+                && h.record.content == "Clara: Noted, Cobalt-42 acknowledged."),
+        "expected Clara episodic memory, got: {hits:?}"
+    );
+
+    // Test live reconfiguration via RuntimeOp::Configure over IPC.
+    let server =
+        RuntimeServer::bind(&paths.state_dir, Arc::clone(&runtime)).expect("server should bind");
+    let sock_path = server.sock_path().to_path_buf();
+    let _server_handle = server.spawn();
+
+    let client = RuntimeClient::connect(&sock_path)
+        .await
+        .expect("client should connect");
+    let mut updated_config = config;
+    updated_config.persona_name = "Clara Prime".to_string();
+    updated_config.persona.bio = "Updated live persona biography.".to_string();
+    updated_config.inference.max_context_tokens = 8192;
+
+    let resp = client
+        .call(RuntimeOp::Configure {
+            core_config: Box::new(updated_config),
+        })
+        .await
+        .expect("Configure should succeed");
+    assert!(matches!(resp, RuntimePayload::Status(_)));
+    assert_eq!(runtime.config().persona_name, "Clara Prime");
+    assert_eq!(runtime.config().inference.max_context_tokens, 8192);
+
+    // Start a fresh_context session so prior turns are not replayed from SessionStore;
+    // the second prompt must retrieve the Internal episodic memories via MemoryEngine.
+    let fresh_session = runtime
+        .new_session(Some("Fresh follow-up"), true)
+        .expect("new_session should succeed");
+    let ack2 = runtime
+        .send_chat(
+            Some(fresh_session.id),
+            "req-mem-2".to_string(),
+            "Did you acknowledge Cobalt-42 earlier?",
+            64,
+            0.0,
+            true,
+        )
+        .expect("second send_chat should succeed");
+    wait_for_chat_completed(&mut rx, &ack2.request_id).await;
+
+    {
+        let prompts = recorded_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        let system_content = &prompts[1][0].content;
+        assert!(
+            system_content.contains("Clara Prime"),
+            "expected updated persona_name in system prompt, got: {system_content}"
+        );
+        assert!(
+            system_content.contains("Updated live persona biography."),
+            "expected updated persona bio in system prompt, got: {system_content}"
+        );
+        assert!(
+            system_content.contains("Clara: Noted, Cobalt-42 acknowledged.")
+                || system_content.contains("User: What is the Cobalt-42 codename?"),
+            "expected persisted Internal episodic memory in subsequent prompt, got: {system_content}"
+        );
     }
 
     runtime.shutdown().await.expect("shutdown should succeed");

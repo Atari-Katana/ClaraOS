@@ -1,9 +1,10 @@
 //! Unified `ClaraRuntime` owning lock, stores, scheduler, projects, and session orchestration.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -12,7 +13,7 @@ use clara_conversation::{
     assemble_prompt_with_budget, SessionRecord, SessionStore, TurnRecord, TurnStatus,
 };
 use clara_core::temporal::{Actor, RecordId};
-use clara_core::{ClaraConfig, ClaraPaths, PersonaIdentity};
+use clara_core::{ClaraConfig, ClaraPaths};
 use clara_curiosity::{CuriosityEngine, CuriosityPolicy};
 use clara_governor::{AutonomyControlState, AutonomyGovernor, GovernorStore};
 use clara_inference::{
@@ -20,7 +21,8 @@ use clara_inference::{
     InferenceScheduler, LlamaCppBackend,
 };
 use clara_memory::{
-    default_library_dir, AccessClass, LexicalHashEmbedder, LibraryAutoChecker, MemoryEngine,
+    default_library_dir, AccessClass, LexicalHashEmbedder, LibraryAutoChecker, MemoryClass,
+    MemoryEngine, NewMemory, VerificationStatus,
 };
 use clara_observatory::{BehaviorOrigin, NewObservation, ObservationCategory, ObservatoryStore};
 use clara_projects::{ManagedProject, ProjectManager, ProjectStatus};
@@ -281,7 +283,7 @@ pub struct ChatDispatch {
 pub struct ClaraRuntime {
     lock: StdMutex<Option<NamespaceLock>>,
     paths: ClaraPaths,
-    config: ClaraConfig,
+    config: RwLock<ClaraConfig>,
     supervisor: Arc<Supervisor>,
     memory: Arc<MemoryEngine>,
     temporal: Arc<TemporalStore>,
@@ -417,7 +419,7 @@ impl ClaraRuntime {
         let runtime = Arc::new(Self {
             lock: StdMutex::new(Some(lock)),
             paths,
-            config,
+            config: RwLock::new(config),
             supervisor,
             memory,
             temporal,
@@ -457,8 +459,20 @@ impl ClaraRuntime {
 
     /// Configuration owned by this runtime instance.
     #[must_use]
-    pub const fn config(&self) -> &ClaraConfig {
-        &self.config
+    pub fn config(&self) -> ClaraConfig {
+        self.config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Update the runtime configuration live.
+    pub fn configure(&self, new_config: ClaraConfig) {
+        let mut guard = self
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = new_config;
     }
 
     /// Access the supervisor.
@@ -662,8 +676,8 @@ impl ClaraRuntime {
             ));
         };
 
-        let model_name = self
-            .config
+        let cfg = self.config();
+        let model_name = cfg
             .inference
             .default_model
             .clone()
@@ -682,14 +696,18 @@ impl ClaraRuntime {
         };
         let memory_hits = self
             .memory
-            .search_semantic(content, 5, AccessClass::Public, false, Some(now))
+            .search_semantic(content, 5, AccessClass::PrivateUser, false, Some(now))
             .unwrap_or_default();
 
-        let identity = PersonaIdentity::default();
-        let system_prompt = format!(
-            "You are {}, a persistent autonomous cognitive system.",
-            identity.name
-        );
+        let mut system_prompt = cfg.persona.assemble_chat_system_prompt(&cfg.persona_name);
+        if let Ok(summaries) = self.sessions.list_active_summaries(session.id) {
+            if !summaries.is_empty() {
+                system_prompt.push_str("\n\nActive session summaries:\n");
+                for summary in summaries {
+                    let _ = writeln!(system_prompt, "- {}", summary.summary);
+                }
+            }
+        }
         let messages = assemble_prompt_with_budget(
             &system_prompt,
             Some(&session),
@@ -698,7 +716,7 @@ impl ClaraRuntime {
             &memory_hits,
             content,
             Some(&request_id),
-            self.config.inference.max_context_tokens,
+            cfg.inference.max_context_tokens,
             None,
         );
 
@@ -706,6 +724,7 @@ impl ClaraRuntime {
         let scheduler = Arc::clone(scheduler);
         let runtime = Arc::clone(self);
         let req_id_clone = request_id.clone();
+        let user_content = content.to_string();
         let session_id_val = session.id;
         let user_turn_id = user_turn.id;
         let assistant_turn_id = assistant_turn.id;
@@ -797,6 +816,48 @@ impl ClaraRuntime {
                         Utc::now(),
                     ) {
                         warn!(error = %err, "failed to finalize completed assistant turn");
+                    }
+
+                    let completed_at = Utc::now();
+                    if let Err(err) = runtime.memory.write_record(NewMemory {
+                        memory_class: MemoryClass::Episodic,
+                        content: format!("User: {user_content}"),
+                        subject_key: None,
+                        actor: Actor::User,
+                        source_provenance: "live_chat".to_string(),
+                        untrusted_source: false,
+                        observed_at: completed_at,
+                        valid_from: Some(completed_at),
+                        valid_until: None,
+                        confidence: 1.0,
+                        verification_status: VerificationStatus::Verified,
+                        access_class: AccessClass::Internal,
+                        project_id: None,
+                        event_id: None,
+                        idempotency_key: Some(format!("chat:{session_id_val}:{req_id_clone}:user")),
+                    }) {
+                        warn!(error = %err, "failed to persist user episodic memory");
+                    }
+                    if let Err(err) = runtime.memory.write_record(NewMemory {
+                        memory_class: MemoryClass::Episodic,
+                        content: format!("Clara: {final_content}"),
+                        subject_key: None,
+                        actor: Actor::Clara,
+                        source_provenance: "live_chat".to_string(),
+                        untrusted_source: false,
+                        observed_at: completed_at,
+                        valid_from: Some(completed_at),
+                        valid_until: None,
+                        confidence: 1.0,
+                        verification_status: VerificationStatus::Verified,
+                        access_class: AccessClass::Internal,
+                        project_id: None,
+                        event_id: None,
+                        idempotency_key: Some(format!(
+                            "chat:{session_id_val}:{req_id_clone}:assistant"
+                        )),
+                    }) {
+                        warn!(error = %err, "failed to persist assistant episodic memory");
                     }
 
                     runtime.emit_event(RuntimeEvent::ChatCompleted {

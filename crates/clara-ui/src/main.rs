@@ -54,7 +54,10 @@ enum Message {
     SelectTab(UiTab),
     ChatInputChanged(String),
     SendChat,
-    ChatReplyReceived(std::result::Result<String, String>),
+    ChatReplyReceived {
+        user_msg: String,
+        res: std::result::Result<String, String>,
+    },
     TaskTitleChanged(String),
     AddTask,
     EventTitleChanged(String),
@@ -124,7 +127,9 @@ impl ClaraApp {
             Message::SelectTab(tab) => self.model.active_tab = tab,
             Message::ChatInputChanged(s) => self.model.chat_input = s,
             Message::SendChat => return self.handle_send_chat(),
-            Message::ChatReplyReceived(res) => self.handle_chat_reply(res),
+            Message::ChatReplyReceived { user_msg, res } => {
+                self.handle_chat_reply(&user_msg, res);
+            }
             Message::TaskTitleChanged(s) => self.model.new_task_title = s,
             Message::AddTask => {
                 if let Err(err) = self.model.add_user_task() {
@@ -222,7 +227,7 @@ impl ClaraApp {
         let mem_hits = self
             .model
             .memory_engine
-            .search_semantic(&msg, 4, AccessClass::Internal, false, None)
+            .search_semantic(&msg, 4, AccessClass::PrivateUser, false, Some(Utc::now()))
             .unwrap_or_default();
         let mut sys_prompt = self
             .model
@@ -250,16 +255,38 @@ impl ClaraApp {
             .clone()
             .unwrap_or_else(|| "default".to_string());
 
+        let user_msg = msg.clone();
         Task::perform(
-            async move { query_dreadnought(scheduler, backend, model_name, sys_prompt, msg).await },
-            Message::ChatReplyReceived,
+            async move {
+                let res = query_dreadnought(scheduler, backend, model_name, sys_prompt, msg).await;
+                (user_msg, res)
+            },
+            |(user_msg, res)| Message::ChatReplyReceived { user_msg, res },
         )
     }
 
-    fn handle_chat_reply(&mut self, res: std::result::Result<String, String>) {
+    fn handle_chat_reply(&mut self, user_msg: &str, res: std::result::Result<String, String>) {
         self.thinking = false;
         match res {
             Ok(reply) => {
+                let now = Utc::now();
+                let _ = self.model.memory_engine.write_record(NewMemory {
+                    memory_class: MemoryClass::Episodic,
+                    content: format!("User: {user_msg}"),
+                    subject_key: None,
+                    actor: Actor::User,
+                    source_provenance: "clara_ui_chat".into(),
+                    untrusted_source: false,
+                    observed_at: now,
+                    valid_from: Some(now),
+                    valid_until: None,
+                    confidence: 1.0,
+                    verification_status: VerificationStatus::Verified,
+                    access_class: AccessClass::Internal,
+                    project_id: None,
+                    event_id: None,
+                    idempotency_key: None,
+                });
                 let _ = self.model.memory_engine.write_record(NewMemory {
                     memory_class: MemoryClass::Episodic,
                     content: format!("Clara: {reply}"),
@@ -267,8 +294,8 @@ impl ClaraApp {
                     actor: Actor::Clara,
                     source_provenance: "clara_ui_chat".into(),
                     untrusted_source: false,
-                    observed_at: Utc::now(),
-                    valid_from: None,
+                    observed_at: now,
+                    valid_from: Some(now),
                     valid_until: None,
                     confidence: 1.0,
                     verification_status: VerificationStatus::Verified,

@@ -500,6 +500,7 @@ pub struct ConversationState {
     pub current_session_id: Option<RecordId>,
     pub current_session_title: Option<String>,
     pub fresh_context: bool,
+    session_nonce: String,
     next_id: u64,
     next_request_id: u64,
     pub rendered_limit: usize,
@@ -526,6 +527,7 @@ impl ConversationState {
             current_session_id: None,
             current_session_title: None,
             fresh_context: false,
+            session_nonce: uuid::Uuid::now_v7().to_string(),
             next_id: 1,
             next_request_id: 1,
             rendered_limit: DEFAULT_RENDER_WINDOW,
@@ -534,6 +536,12 @@ impl ConversationState {
             submitted_at: None,
             first_text_present_pending_paint: None,
         }
+    }
+
+    /// Format a per-launch unique durable request ID for `SessionStore` while keeping `ui_request_id` for UI gating.
+    #[must_use]
+    pub fn durable_request_id(&self, ui_request_id: u64) -> String {
+        format!("{}:{ui_request_id}", self.session_nonce)
     }
 
     /// Begin a new chat turn. Prevents duplicate submission while a request is active.
@@ -1663,5 +1671,16 @@ mod tests {
             run.stale_reason = Some("interrupted".to_string());
         }
         assert!(ui.is_latest_run_stale(Some("hash-1")));
+    }
+
+    #[test]
+    fn durable_request_id_is_unique_per_conversation_launch() {
+        let conv_a = ConversationState::new();
+        let conv_b = ConversationState::new();
+        let id_a = conv_a.durable_request_id(1);
+        let id_b = conv_b.durable_request_id(1);
+        assert!(id_a.ends_with(":1"));
+        assert!(id_b.ends_with(":1"));
+        assert_ne!(id_a, id_b);
     }
 }

@@ -138,7 +138,7 @@ pub async fn run_loop(
                 model_name,
                 COGNITIVE_MAX_TOKENS,
                 Duration::from_secs(COGNITIVE_TIMEOUT_SECS),
-                identity.name.clone(),
+                config.persona_name.clone(),
                 config.persona.clone(),
             )
             .with_autonomy(config.autonomy.clone()),
@@ -436,7 +436,8 @@ mod tests {
     async fn daemon_starts_and_shuts_down_cleanly() {
         let tmp = TempDir::new().unwrap();
         let paths = test_paths(&tmp);
-        let cfg = ClaraConfig::load_or_default(paths.clone()).unwrap();
+        let mut cfg = ClaraConfig::load_or_default(paths.clone()).unwrap();
+        cfg.inference.endpoint = Some("http://127.0.0.1:1".to_string());
         let id = PersonaIdentity::default();
 
         let (tx, rx) = watch::channel(false);
@@ -459,7 +460,8 @@ mod tests {
     async fn daemon_once_opens_subsystems_and_records_observations() {
         let tmp = TempDir::new().unwrap();
         let paths = test_paths(&tmp);
-        let cfg = ClaraConfig::load_or_default(paths.clone()).unwrap();
+        let mut cfg = ClaraConfig::load_or_default(paths.clone()).unwrap();
+        cfg.inference.endpoint = Some("http://127.0.0.1:1".to_string());
         let id = PersonaIdentity::default();
 
         let (_tx, rx) = watch::channel(false);
@@ -487,7 +489,8 @@ mod tests {
     async fn daemon_exits_cleanly_when_namespace_already_owned() {
         let tmp = TempDir::new().unwrap();
         let paths = test_paths(&tmp);
-        let cfg = ClaraConfig::load_or_default(paths.clone()).unwrap();
+        let mut cfg = ClaraConfig::load_or_default(paths.clone()).unwrap();
+        cfg.inference.endpoint = Some("http://127.0.0.1:1".to_string());
         let id = PersonaIdentity::default();
 
         let first_runtime = ClaraRuntime::start_with_backend(paths.clone(), cfg.clone(), None)
@@ -504,7 +507,8 @@ mod tests {
     async fn daemon_shuts_down_on_ipc_shutdown_op() {
         let tmp = TempDir::new().unwrap();
         let paths = test_paths(&tmp);
-        let cfg = ClaraConfig::load_or_default(paths.clone()).unwrap();
+        let mut cfg = ClaraConfig::load_or_default(paths.clone()).unwrap();
+        cfg.inference.endpoint = Some("http://127.0.0.1:1".to_string());
         let id = PersonaIdentity::default();
 
         let (_tx, rx) = watch::channel(false);

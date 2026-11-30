@@ -61,14 +61,14 @@ impl EmbeddingProvider for LexicalHashEmbedder {
     fn embed(&self, text: &str) -> Result<Vec<f32>> {
         let mut vec = vec![0.0f32; self.dims];
         for raw in text.split(|c: char| !c.is_alphanumeric()) {
-            let token = raw.to_ascii_lowercase();
+            let token = raw.to_lowercase();
             if token.is_empty() {
                 continue;
             }
             let h = fnv1a_64(token.as_bytes());
             #[allow(clippy::cast_possible_truncation)]
             let idx = (h as usize) % self.dims;
-            let sign = if (h >> 63) == 0 { 1.0f32 } else { -1.0f32 };
+            let sign = if (h >> 63) == 0 { 2.0f32 } else { -2.0f32 };
             vec[idx] += sign;
 
             // Add character trigram features for morphological robustness
@@ -78,7 +78,8 @@ impl EmbeddingProvider for LexicalHashEmbedder {
                     let th = fnv1a_64(w);
                     #[allow(clippy::cast_possible_truncation)]
                     let tidx = (th as usize) % self.dims;
-                    vec[tidx] += 0.5;
+                    let tsign = if (th >> 63) == 0 { 0.25f32 } else { -0.25f32 };
+                    vec[tidx] += tsign;
                 }
             }
         }
@@ -88,6 +89,8 @@ impl EmbeddingProvider for LexicalHashEmbedder {
             for v in &mut vec {
                 *v /= norm;
             }
+        } else if !vec.is_empty() {
+            vec[0] = 1.0;
         }
         Ok(vec)
     }
@@ -100,4 +103,40 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_punctuation_return_unit_fallback() {
+        let embedder = LexicalHashEmbedder::default();
+        for input in ["", "   ", "...---!!!"] {
+            let v = embedder.embed(input).expect("embed");
+            assert_eq!(v.len(), embedder.dimensions());
+            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-5, "norm={norm} for {input:?}");
+            assert!((v[0] - 1.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn unicode_case_folding_matches() {
+        let embedder = LexicalHashEmbedder::default();
+        let upper = embedder.embed("ÜBER CAFÉ").expect("embed upper");
+        let lower = embedder.embed("über café").expect("embed lower");
+        assert_eq!(upper, lower);
+    }
+
+    #[test]
+    fn signed_trigrams_include_negative_components() {
+        let embedder = LexicalHashEmbedder::default();
+        let v = embedder
+            .embed("internationalization morphological robustness")
+            .expect("embed");
+        assert!(v.iter().any(|&x| x < 0.0), "expected negative components");
+        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5);
+    }
 }

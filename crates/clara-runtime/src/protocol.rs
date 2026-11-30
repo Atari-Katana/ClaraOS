@@ -3,6 +3,7 @@
 use chrono::{DateTime, Utc};
 use clara_conversation::{SessionRecord, TurnRecord};
 use clara_core::temporal::RecordId;
+use clara_core::ClaraConfig;
 use clara_projects::{ManagedProject, ProjectStatus};
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +46,9 @@ impl IpcRequest {
 pub enum RuntimeOp {
     Ping,
     GetStatus,
+    Configure {
+        core_config: Box<ClaraConfig>,
+    },
     SendChat {
         session_id: Option<RecordId>,
         request_id: String,

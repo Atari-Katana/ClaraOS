@@ -92,6 +92,9 @@ impl VoicePipeline {
         }
 
         let stt_res = self.stt.transcribe(pcm_16k_mono, cancel_rx.clone()).await?;
+        if stt_res.text.trim().is_empty() {
+            return Err(VoiceError::EmptyTranscript);
+        }
         let reply = self
             .conversation
             .handle_user_turn(&stt_res.text, cancel_rx.clone())
@@ -107,15 +110,21 @@ impl VoicePipeline {
         let mut first_clause_ms = None;
         let mut total_samples = 0usize;
         let mut spoken = 0usize;
+        let total_clauses = clauses.len();
 
         for clause in clauses {
             if *cancel_rx.borrow() {
+                self.record_barge_in(spoken, total_clauses, &reply);
                 return Err(VoiceError::Cancelled);
             }
-            let audio = self
-                .tts
-                .synthesize_clause(&clause, cancel_rx.clone())
-                .await?;
+            let audio = match self.tts.synthesize_clause(&clause, cancel_rx.clone()).await {
+                Ok(audio) => audio,
+                Err(VoiceError::Cancelled) => {
+                    self.record_barge_in(spoken, total_clauses, &reply);
+                    return Err(VoiceError::Cancelled);
+                }
+                Err(err) => return Err(err),
+            };
             if first_clause_ms.is_none() {
                 first_clause_ms = Some(tts_start.elapsed().as_secs_f64() * 1000.0);
             }
@@ -132,6 +141,14 @@ impl VoicePipeline {
             tts_clauses_spoken: spoken,
             total_samples,
         })
+    }
+
+    fn record_barge_in(&self, spoken: usize, total_clauses: usize, reply: &str) {
+        let _ = self.conversation.record_episodic_note(
+            format!("Clara (voice interrupted after {spoken}/{total_clauses} clauses): {reply}"),
+            clara_core::temporal::Actor::Clara,
+            "voice_barge_in",
+        );
     }
 }
 
@@ -212,7 +229,7 @@ mod tests {
         );
         let conv = Arc::new(ConversationCoordinator::new(
             Arc::new(sup),
-            mem,
+            mem.clone(),
             Arc::new(MockChat),
         ));
         conv.set_active_work(RecordId::new(), "Background task", 1)
@@ -248,5 +265,75 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, VoiceError::Cancelled));
+
+        let hits = mem
+            .search_semantic(
+                "voice interrupted",
+                5,
+                clara_memory::AccessClass::Internal,
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(
+            hits.iter()
+                .any(|h| h.record.content.starts_with("Clara (voice interrupted")),
+            "expected barge-in interruption episodic note in memory"
+        );
+    }
+
+    struct WhitespaceStt;
+    impl SttEngine for WhitespaceStt {
+        fn transcribe<'a>(
+            &'a self,
+            _pcm_16k_mono: &'a [i16],
+            _cancel_rx: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = Result<TranscriptResult>> + Send + 'a>> {
+            Box::pin(async move {
+                Ok(TranscriptResult {
+                    text: "   \n\t ".into(),
+                    latency_ms: 4.0,
+                    real_time_factor: 0.01,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_transcript_is_filtered_without_persisting_turn() {
+        let sup_store = Arc::new(SupervisorStore::open_in_memory().unwrap());
+        let (sup, _) = Supervisor::start(sup_store, ResourceQuota::default()).unwrap();
+        let mem = Arc::new(
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap(),
+        );
+        let conv = Arc::new(ConversationCoordinator::new(
+            Arc::new(sup),
+            mem.clone(),
+            Arc::new(MockChat),
+        ));
+        let pipe = VoicePipeline::new(
+            Arc::new(WhitespaceStt),
+            Arc::new(FixtureTts {
+                cancel_after_first: None,
+            }),
+            conv,
+        );
+        let (_tx, rx) = watch::channel(false);
+        let err = pipe
+            .process_voice_turn(&vec![0i16; 16_000], rx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VoiceError::EmptyTranscript));
+
+        let hits = mem
+            .search_semantic(
+                "First clause complete",
+                5,
+                clara_memory::AccessClass::Internal,
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(hits.is_empty(), "blank transcript must not persist a turn");
     }
 }

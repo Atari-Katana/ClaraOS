@@ -34,8 +34,7 @@ impl VectorIndex {
         Ok(Self { index, dimensions })
     }
 
-    /// Add or replace `key` with `vector`.
-    pub fn upsert(&self, key: u64, vector: &[f32]) -> Result<()> {
+    fn validate_vector(&self, vector: &[f32]) -> Result<()> {
         if vector.len() != self.dimensions {
             return Err(MemoryError::Validation(format!(
                 "vector dimension mismatch: expected {}, got {}",
@@ -43,6 +42,17 @@ impl VectorIndex {
                 vector.len()
             )));
         }
+        if vector.iter().any(|v| !v.is_finite()) {
+            return Err(MemoryError::Validation(
+                "vector contains non-finite values".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Add or replace `key` with `vector`.
+    pub fn upsert(&self, key: u64, vector: &[f32]) -> Result<()> {
+        self.validate_vector(vector)?;
         if self.index.size() >= self.index.capacity() {
             let next_cap = (self.index.capacity() * 2).max(128);
             self.index
@@ -67,6 +77,7 @@ impl VectorIndex {
 
     /// Search for the `limit` nearest neighbors, returning `(vector_key, cosine_similarity)`.
     pub fn search(&self, query: &[f32], limit: usize) -> Result<Vec<(u64, f32)>> {
+        self.validate_vector(query)?;
         if self.index.size() == 0 {
             return Ok(Vec::new());
         }
@@ -112,5 +123,45 @@ impl VectorIndex {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.index.size() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsert_rejects_non_finite_values() {
+        let index = VectorIndex::new(4, 16).expect("create index");
+        for bad in [
+            [1.0, f32::NAN, 0.0, 0.0],
+            [1.0, f32::INFINITY, 0.0, 0.0],
+            [1.0, f32::NEG_INFINITY, 0.0, 0.0],
+        ] {
+            let err = index.upsert(1, &bad).unwrap_err();
+            assert!(matches!(err, MemoryError::Validation(_)));
+        }
+    }
+
+    #[test]
+    fn search_validates_dimensions_and_finiteness() {
+        let index = VectorIndex::new(4, 16).expect("create index");
+
+        // Even on an empty index, dimension mismatch and non-finite queries must fail.
+        let dim_err = index.search(&[1.0, 0.0], 5).unwrap_err();
+        assert!(matches!(dim_err, MemoryError::Validation(_)));
+
+        let nan_err = index.search(&[1.0, f32::NAN, 0.0, 0.0], 5).unwrap_err();
+        assert!(matches!(nan_err, MemoryError::Validation(_)));
+
+        index.upsert(1, &[1.0, 0.0, 0.0, 0.0]).expect("upsert");
+        let inf_err = index
+            .search(&[1.0, f32::INFINITY, 0.0, 0.0], 5)
+            .unwrap_err();
+        assert!(matches!(inf_err, MemoryError::Validation(_)));
+
+        let hits = index.search(&[1.0, 0.0, 0.0, 0.0], 5).expect("search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 1);
     }
 }

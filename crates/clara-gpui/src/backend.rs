@@ -46,6 +46,7 @@ pub enum BackendCommand {
     SendChat {
         session_id: Option<RecordId>,
         request_id: u64,
+        durable_request_id: Option<String>,
         content: String,
         max_tokens: usize,
         temperature: f32,
@@ -266,6 +267,7 @@ async fn run_headless_benchmark_loop(
             .send(BackendCommand::SendChat {
                 session_id: None,
                 request_id,
+                durable_request_id: None,
                 content: BENCH_PROMPT.to_string(),
                 max_tokens: BENCH_OUTPUT_TOKENS,
                 temperature: 0.0,
@@ -555,6 +557,12 @@ impl RuntimeHandle {
                     .status()
                     .map(RuntimePayload::Status)
                     .map_err(|e| e.to_string()),
+                RuntimeOp::Configure { core_config } => {
+                    rt.configure(*core_config);
+                    rt.status()
+                        .map(RuntimePayload::Status)
+                        .map_err(|e| e.to_string())
+                }
                 RuntimeOp::SendChat {
                     session_id,
                     request_id,
@@ -716,38 +724,85 @@ fn spawn_runtime_event_reader(
                 }
             }
             RuntimeHandle::Remote(client) => {
-                let Ok(mut sub): Result<EventSubscription, _> = client.subscribe_events(0).await
-                else {
-                    tracing::warn!("failed to subscribe to remote runtime events");
-                    return;
-                };
-                loop {
-                    tokio::select! {
-                        biased;
-                        res = shutdown_rx.changed() => {
-                            if res.is_err() || *shutdown_rx.borrow() {
-                                break;
-                            }
+                run_remote_event_reader(client, queue, notify, shutdown_rx).await;
+            }
+        }
+    })
+}
+
+async fn sleep_or_shutdown(shutdown_rx: &mut watch::Receiver<bool>, dur: Duration) -> bool {
+    tokio::select! {
+        biased;
+        res = shutdown_rx.changed() => res.is_err() || *shutdown_rx.borrow(),
+        () = tokio::time::sleep(dur) => false,
+    }
+}
+
+async fn run_remote_event_reader(
+    client: Arc<clara_runtime::RuntimeClient>,
+    queue: Arc<StdMutex<VecDeque<RuntimeEventEnvelope>>>,
+    notify: Arc<Notify>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut last_seq = 0u64;
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let mut sub: EventSubscription = match client.subscribe_events(last_seq).await {
+            Ok(sub) => sub,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    last_seq,
+                    "failed to subscribe to remote runtime events; reconnecting"
+                );
+                if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(250)).await {
+                    break;
+                }
+                continue;
+            }
+        };
+        let mut reconnect = false;
+        loop {
+            tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                next = sub.next() => match next {
+                    Ok(Some(env)) => {
+                        if env.seq > last_seq {
+                            last_seq = env.seq;
+                            queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push_back(env);
+                            notify.notify_one();
                         }
-                        next = sub.next() => match next {
-                            Ok(Some(env)) => {
-                                queue
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .push_back(env);
-                                notify.notify_one();
-                            }
-                            Ok(None) => break,
-                            Err(err) => {
-                                tracing::warn!(error = %err, "remote runtime event stream error");
-                                break;
-                            }
-                        }
+                    }
+                    Ok(None) => {
+                        tracing::warn!(last_seq, "remote runtime event stream ended; reconnecting");
+                        reconnect = true;
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, last_seq, "remote runtime event stream error; reconnecting");
+                        reconnect = true;
+                        break;
                     }
                 }
             }
         }
-    })
+        if !reconnect
+            || *shutdown_rx.borrow()
+            || sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(250)).await
+        {
+            break;
+        }
+    }
 }
 
 fn spawn_event_forwarder(
@@ -756,6 +811,7 @@ fn spawn_event_forwarder(
     core_config: ClaraConfig,
     evt_tx: mpsc::Sender<BackendEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
+    durable_to_request_id: Arc<StdMutex<HashMap<String, u64>>>,
 ) -> tokio::task::JoinHandle<()> {
     let queue: Arc<StdMutex<VecDeque<RuntimeEventEnvelope>>> =
         Arc::new(StdMutex::new(VecDeque::new()));
@@ -782,6 +838,7 @@ fn spawn_event_forwarder(
                     env.event,
                     &mut token_counts,
                     &mut streamed_lens,
+                    &durable_to_request_id,
                     &paths,
                     &core_config,
                 ) {
@@ -807,10 +864,26 @@ fn spawn_event_forwarder(
     })
 }
 
+fn resolve_request_id(
+    durable_to_request_id: &StdMutex<HashMap<String, u64>>,
+    durable_id: &str,
+    remove: bool,
+) -> Option<u64> {
+    let mut guard = durable_to_request_id
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if remove {
+        guard.remove(durable_id)
+    } else {
+        guard.get(durable_id).copied()
+    }
+}
+
 fn translate_runtime_event(
     event: RuntimeEvent,
     token_counts: &mut HashMap<u64, usize>,
     streamed_lens: &mut HashMap<u64, usize>,
+    durable_to_request_id: &StdMutex<HashMap<String, u64>>,
     _paths: &ClaraPaths,
     core_config: &ClaraConfig,
 ) -> Vec<BackendEvent> {
@@ -819,7 +892,7 @@ fn translate_runtime_event(
             vec![status_to_health_event(&status, core_config, None)]
         }
         RuntimeEvent::ChatDelta { request_id, delta } => {
-            let Ok(req_id) = request_id.parse::<u64>() else {
+            let Some(req_id) = resolve_request_id(durable_to_request_id, &request_id, false) else {
                 return Vec::new();
             };
             let count = token_counts.entry(req_id).or_insert(0);
@@ -841,7 +914,7 @@ fn translate_runtime_event(
             completion_tokens,
             ..
         } => {
-            let Ok(req_id) = request_id.parse::<u64>() else {
+            let Some(req_id) = resolve_request_id(durable_to_request_id, &request_id, true) else {
                 return Vec::new();
             };
             let count = token_counts.remove(&req_id).unwrap_or(0);
@@ -870,7 +943,7 @@ fn translate_runtime_event(
             request_id,
             partial_content,
         } => {
-            let Ok(req_id) = request_id.parse::<u64>() else {
+            let Some(req_id) = resolve_request_id(durable_to_request_id, &request_id, true) else {
                 return Vec::new();
             };
             streamed_lens.remove(&req_id);
@@ -887,7 +960,7 @@ fn translate_runtime_event(
             error,
             partial_content,
         } => {
-            let Ok(req_id) = request_id.parse::<u64>() else {
+            let Some(req_id) = resolve_request_id(durable_to_request_id, &request_id, true) else {
                 return Vec::new();
             };
             streamed_lens.remove(&req_id);
@@ -1174,6 +1247,11 @@ async fn run_backend_loop_with_backend(
             None
         };
 
+    let request_nonce = Uuid::now_v7().to_string();
+    let durable_to_request_id: Arc<StdMutex<HashMap<String, u64>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
+    let mut request_id_to_durable: HashMap<u64, String> = HashMap::new();
+
     let (fwd_shutdown_tx, fwd_shutdown_rx) = watch::channel(false);
     let event_forwarder = spawn_event_forwarder(
         runtime.clone(),
@@ -1181,6 +1259,7 @@ async fn run_backend_loop_with_backend(
         core_config.clone(),
         evt_tx.clone(),
         fwd_shutdown_rx,
+        Arc::clone(&durable_to_request_id),
     );
 
     let mut last_activity_summary = "Autonomy standing by while ClaraOS is open.".to_string();
@@ -1271,6 +1350,14 @@ async fn run_backend_loop_with_backend(
                 core_config: new_cfg,
             } => {
                 core_config = *new_cfg;
+                if let Err(err) = runtime
+                    .call(RuntimeOp::Configure {
+                        core_config: Box::new(core_config.clone()),
+                    })
+                    .await
+                {
+                    tracing::warn!(error = %err, "failed to forward configuration to runtime");
+                }
                 emit_health(&runtime, &core_config, &evt_tx).await;
                 let snap = build_autonomy_snapshot(
                     &runtime,
@@ -1461,24 +1548,36 @@ async fn run_backend_loop_with_backend(
                 }
             }
             BackendCommand::CancelChat { request_id } => {
+                let durable_id = request_id_to_durable
+                    .get(&request_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{request_nonce}:{request_id}"));
                 let _ = runtime
                     .call(RuntimeOp::CancelChat {
-                        request_id: request_id.to_string(),
+                        request_id: durable_id,
                     })
                     .await;
             }
             BackendCommand::SendChat {
                 session_id,
                 request_id,
+                durable_request_id,
                 content,
                 max_tokens,
                 temperature,
                 fresh_context,
             } => {
+                let durable_id =
+                    durable_request_id.unwrap_or_else(|| format!("{request_nonce}:{request_id}"));
+                request_id_to_durable.insert(request_id, durable_id.clone());
+                durable_to_request_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(durable_id.clone(), request_id);
                 if let Err(err) = runtime
                     .call(RuntimeOp::SendChat {
                         session_id,
-                        request_id: request_id.to_string(),
+                        request_id: durable_id.clone(),
                         content,
                         max_tokens,
                         temperature,
@@ -1486,6 +1585,11 @@ async fn run_backend_loop_with_backend(
                     })
                     .await
                 {
+                    request_id_to_durable.remove(&request_id);
+                    durable_to_request_id
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&durable_id);
                     let _ = evt_tx
                         .send(BackendEvent::StreamFailed {
                             request_id,
@@ -1858,6 +1962,9 @@ fn spawn_diagnostic_run(
         let mut cfg = RunnerConfig::new(paths);
         cfg.source_root = source_root;
         cfg.parent_run_id = parent_run_id;
+        cfg.allow_display =
+            std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
+        cfg.allow_live = std::env::var_os("CLARA_TEST_MODEL").is_some();
         let runner = DiagnosticsRunner::new(cfg);
 
         let (prog_tx, mut prog_rx) = mpsc::channel::<DiagnosticProgressEvent>(128);
@@ -2251,6 +2358,7 @@ mod tests {
             .send(BackendCommand::SendChat {
                 session_id: None,
                 request_id: 1,
+                durable_request_id: None,
                 content: "hello".to_string(),
                 max_tokens: 8,
                 temperature: 0.0,
@@ -2323,6 +2431,7 @@ mod tests {
             .send(BackendCommand::SendChat {
                 session_id: None,
                 request_id: 7,
+                durable_request_id: None,
                 content: "hello".to_string(),
                 max_tokens: 600,
                 temperature: 0.0,
@@ -2416,6 +2525,7 @@ mod tests {
             .send(BackendCommand::SendChat {
                 session_id: None,
                 request_id: 9,
+                durable_request_id: None,
                 content: "Remember my favorite color is cobalt.".to_string(),
                 max_tokens: 32,
                 temperature: 0.0,
@@ -2450,5 +2560,140 @@ mod tests {
         assert_eq!(turns[1].role, "assistant");
         assert_eq!(turns[1].content, "Remembered reply.");
         assert_eq!(turns[1].status, TurnStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn send_chat_request_id_1_across_launches_does_not_collide_in_session_store() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let n = socket.read(&mut request).await.unwrap_or(0);
+                    let path = String::from_utf8_lossy(&request[..n]);
+                    if path.contains("GET /health") {
+                        let body = "{\"status\":\"ok\"}";
+                        let headers = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(headers.as_bytes()).await;
+                        let _ = socket.write_all(body.as_bytes()).await;
+                    } else if path.contains("POST /v1/chat/completions") {
+                        let body = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let headers = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(headers.as_bytes()).await;
+                        let _ = socket.write_all(body.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ClaraPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            cache_dir: tmp.path().join("cache"),
+            config_file: tmp.path().join("config/clara.toml"),
+        };
+        paths.ensure_dirs().unwrap();
+        let mut config = ClaraConfig::default();
+        config.inference.endpoint = Some(endpoint);
+
+        // First launch sends request_id = 1.
+        for turn_idx in 0..2 {
+            let (cmd_tx, cmd_rx) = mpsc::channel(8);
+            let (evt_tx, mut evt_rx) = mpsc::channel(8);
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let worker = tokio::spawn(run_backend_loop(
+                paths.clone(),
+                config.clone(),
+                cmd_rx,
+                evt_tx,
+                shutdown_rx,
+            ));
+
+            cmd_tx
+                .send(BackendCommand::SendChat {
+                    session_id: None,
+                    request_id: 1,
+                    durable_request_id: None,
+                    content: format!("turn {turn_idx}"),
+                    max_tokens: 16,
+                    temperature: 0.0,
+                    fresh_context: false,
+                })
+                .await
+                .unwrap();
+
+            let completed = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match evt_rx.recv().await {
+                        Some(BackendEvent::StreamCompleted { request_id: 1, .. }) => break Ok(()),
+                        Some(BackendEvent::StreamFailed {
+                            request_id: 1,
+                            error,
+                            ..
+                        }) => break Err(error),
+                        Some(_) => {}
+                        None => break Err("channel closed".to_string()),
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for chat completion");
+            assert!(
+                completed.is_ok(),
+                "launch {turn_idx} failed with {completed:?}"
+            );
+
+            let _ = cmd_tx.send(BackendCommand::Shutdown).await;
+            let _ = worker.await;
+        }
+        server.abort();
+
+        let sessions = SessionStore::open(&paths.data_dir.join("sessions.sqlite3")).unwrap();
+        let (_session, turns) = sessions.restore_latest_session().unwrap().unwrap();
+        assert_eq!(turns.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn configure_command_forwards_updated_config_to_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ClaraPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            cache_dir: tmp.path().join("cache"),
+            config_file: tmp.path().join("config/clara.toml"),
+        };
+        paths.ensure_dirs().unwrap();
+        let config = ClaraConfig::default();
+        let rt = ClaraRuntime::start_with_backend(paths.clone(), config.clone(), None).unwrap();
+        let handle = RuntimeHandle::InProcess(Arc::clone(&rt));
+
+        let mut updated = config;
+        updated.inference.max_context_tokens = 8192;
+        updated.persona_name = "Updated Clara".to_string();
+
+        handle
+            .call(RuntimeOp::Configure {
+                core_config: Box::new(updated),
+            })
+            .await
+            .unwrap();
+
+        let applied = rt.config();
+        assert_eq!(applied.inference.max_context_tokens, 8192);
+        assert_eq!(applied.persona_name, "Updated Clara");
+        rt.shutdown().await.unwrap();
     }
 }

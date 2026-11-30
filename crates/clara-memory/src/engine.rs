@@ -186,6 +186,13 @@ impl MemoryEngine {
                 "confidence must be between 0.0 and 1.0".to_string(),
             ));
         }
+        if let (Some(vf), Some(vu)) = (input.valid_from, input.valid_until) {
+            if vf > vu {
+                return Err(MemoryError::Validation(
+                    "valid_from cannot be after valid_until".to_string(),
+                ));
+            }
+        }
         if input.untrusted_source {
             if input.memory_class == MemoryClass::Autobiographical
                 || input.access_class == AccessClass::ImmutableFoundation
@@ -376,51 +383,65 @@ impl MemoryEngine {
         let now = Utc::now();
         let (new_rec, new_vkey) =
             write_or_get_idempotent_in_tx(&tx, replacement, &actor_json, emb_ver, now)?;
-        let Some(vk) = new_vkey else {
-            tx.commit()?;
-            return Ok(new_rec);
-        };
 
-        tx.execute(
-            "UPDATE memory_records
-             SET verification_status = 'superseded', valid_until = ?1, superseded_by = ?2, revision = ?3
-             WHERE id = ?4",
-            params![
-                now.to_rfc3339(),
-                new_rec.id.to_string(),
-                old.revision.next().0,
-                old_id.to_string(),
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO memory_audit (memory_id, action, actor_json, before_content, after_content, reason, recorded_at)
-             VALUES (?1, 'supersede', ?2, ?3, ?4, ?5, ?6)",
-            params![
-                old_id.to_string(),
-                actor_json,
-                old.content,
-                new_rec.content,
-                reason,
-                now.to_rfc3339(),
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO memory_edges (from_id, to_id, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                new_rec.id.to_string(),
-                old_id.to_string(),
-                EdgeKind::Supersedes.as_str(),
-                now.to_rfc3339(),
-            ],
-        )?;
+        if old.verification_status != VerificationStatus::Superseded {
+            tx.execute(
+                "UPDATE memory_records
+                 SET verification_status = 'superseded', valid_until = ?1, superseded_by = ?2, revision = ?3
+                 WHERE id = ?4",
+                params![
+                    now.to_rfc3339(),
+                    new_rec.id.to_string(),
+                    old.revision.next().0,
+                    old_id.to_string(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO memory_audit (memory_id, action, actor_json, before_content, after_content, reason, recorded_at)
+                 VALUES (?1, 'supersede', ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    old_id.to_string(),
+                    actor_json,
+                    old.content,
+                    new_rec.content,
+                    reason,
+                    now.to_rfc3339(),
+                ],
+            )?;
+        }
+
+        let edge_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM memory_edges WHERE from_id = ?1 AND to_id = ?2 AND kind = ?3 LIMIT 1",
+                params![
+                    new_rec.id.to_string(),
+                    old_id.to_string(),
+                    EdgeKind::Supersedes.as_str(),
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if edge_exists.is_none() {
+            tx.execute(
+                "INSERT INTO memory_edges (from_id, to_id, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    new_rec.id.to_string(),
+                    old_id.to_string(),
+                    EdgeKind::Supersedes.as_str(),
+                    now.to_rfc3339(),
+                ],
+            )?;
+        }
         tx.commit()?;
         drop(conn);
 
-        #[allow(clippy::cast_sign_loss)]
-        self.vectors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .upsert(vk as u64, &emb)?;
+        if let Some(vk) = new_vkey {
+            #[allow(clippy::cast_sign_loss)]
+            self.vectors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .upsert(vk as u64, &emb)?;
+        }
 
         let mut graph = self
             .graph
@@ -739,9 +760,10 @@ impl MemoryEngine {
             {
                 continue;
             }
-            if let Some(t) = at_time {
-                if rec.valid_from.is_some_and(|vf| t < vf)
-                    || rec.valid_until.is_some_and(|vu| t > vu)
+            if at_time.is_some() || !include_superseded {
+                let effective_time = at_time.unwrap_or_else(Utc::now);
+                if rec.valid_from.is_some_and(|vf| effective_time < vf)
+                    || rec.valid_until.is_some_and(|vu| effective_time > vu)
                 {
                     continue;
                 }
@@ -813,16 +835,34 @@ impl MemoryEngine {
         max_items: usize,
         project_id: Option<RecordId>,
     ) -> Result<Option<MemoryRecord>> {
-        let working = self.list_by_class(MemoryClass::Working, max_items)?;
+        if max_items == 0 {
+            return Ok(None);
+        }
+        let working = {
+            let conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            list_unconsolidated_working_in_conn(&conn, max_items, project_id)?
+        };
         if working.is_empty() {
             return Ok(None);
         }
+
+        let max_access = working
+            .iter()
+            .map(|r| r.access_class)
+            .max()
+            .unwrap_or(AccessClass::Internal)
+            .max(AccessClass::Internal);
+
         let summary_text = working
             .iter()
             .map(|r| format!("- {}", r.content))
             .collect::<Vec<_>>()
             .join("\n");
 
+        let now = Utc::now();
         let summary = self.write_record(NewMemory {
             memory_class: MemoryClass::ReflectiveProject,
             content: format!(
@@ -833,19 +873,32 @@ impl MemoryEngine {
             actor: Actor::Clara,
             source_provenance: "memory_consolidation".to_string(),
             untrusted_source: false,
-            observed_at: Utc::now(),
+            observed_at: now,
             valid_from: None,
             valid_until: None,
             confidence: 0.85,
             verification_status: VerificationStatus::Verified,
-            access_class: AccessClass::Internal,
+            access_class: max_access,
             project_id,
             event_id: None,
             idempotency_key: None,
         })?;
 
+        {
+            let mut conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            finalize_consolidation_in_conn(&mut conn, &summary, &working, now)?;
+        }
+
+        let mut graph = self
+            .graph
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        graph.ensure_node(summary.id);
         for src in &working {
-            self.add_edge(summary.id, src.id, EdgeKind::DerivedFrom)?;
+            graph.add_edge(summary.id, src.id, EdgeKind::DerivedFrom);
         }
         Ok(Some(summary))
     }
@@ -928,7 +981,60 @@ impl MemoryEngine {
             .len()
     }
 
-    fn list_by_class(&self, class: MemoryClass, limit: usize) -> Result<Vec<MemoryRecord>> {
+    /// List recent active memory records ordered by `observed_at DESC`,
+    /// filtered by optional `MemoryClass`, `max_access`, and temporal validity.
+    pub fn list_recent_records(
+        &self,
+        class: Option<MemoryClass>,
+        max_access: AccessClass,
+        limit: usize,
+        at_time: Option<DateTime<Utc>>,
+    ) -> Result<Vec<MemoryRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let effective_time = at_time.unwrap_or_else(Utc::now);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rows = if let Some(c) = class {
+            let mut stmt = conn.prepare(
+                "SELECT id, memory_class, content, subject_key, actor_json, source_provenance,
+                        untrusted_source, observed_at, valid_from, valid_until, confidence,
+                        verification_status, access_class, revision, superseded_by, embedding_version,
+                        project_id, event_id, idempotency_key
+                 FROM memory_records
+                 WHERE memory_class = ?1
+                   AND verification_status NOT IN ('superseded', 'retracted')
+                 ORDER BY observed_at DESC, id DESC",
+            )?;
+            let mapped = stmt.query_map(params![c.as_str()], row_to_record)?;
+            collect_recent_rows(mapped, max_access, effective_time, limit)?
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, memory_class, content, subject_key, actor_json, source_provenance,
+                        untrusted_source, observed_at, valid_from, valid_until, confidence,
+                        verification_status, access_class, revision, superseded_by, embedding_version,
+                        project_id, event_id, idempotency_key
+                 FROM memory_records
+                 WHERE verification_status NOT IN ('superseded', 'retracted')
+                 ORDER BY observed_at DESC, id DESC",
+            )?;
+            let mapped = stmt.query_map([], row_to_record)?;
+            collect_recent_rows(mapped, max_access, effective_time, limit)?
+        };
+        Ok(rows)
+    }
+
+    /// List memory records matching `subject_key`, ordered by `observed_at DESC`,
+    /// filtered by `max_access` and `include_superseded`.
+    pub fn list_by_subject_key(
+        &self,
+        subject_key: &str,
+        max_access: AccessClass,
+        include_superseded: bool,
+    ) -> Result<Vec<MemoryRecord>> {
         let conn = self
             .conn
             .lock()
@@ -938,11 +1044,28 @@ impl MemoryEngine {
                     untrusted_source, observed_at, valid_from, valid_until, confidence,
                     verification_status, access_class, revision, superseded_by, embedding_version,
                     project_id, event_id, idempotency_key
-             FROM memory_records WHERE memory_class = ?1 LIMIT ?2",
+             FROM memory_records
+             WHERE subject_key = ?1
+             ORDER BY observed_at DESC, id DESC",
         )?;
-        let rows = stmt.query_map(params![class.as_str(), limit], row_to_record)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(MemoryError::from)
+        let rows = stmt.query_map(params![subject_key], row_to_record)?;
+        let mut results = Vec::new();
+        for row in rows {
+            let rec = row?;
+            if rec.access_class > max_access {
+                continue;
+            }
+            if !include_superseded
+                && matches!(
+                    rec.verification_status,
+                    VerificationStatus::Superseded | VerificationStatus::Retracted
+                )
+            {
+                continue;
+            }
+            results.push(rec);
+        }
+        Ok(results)
     }
 }
 
@@ -1032,18 +1155,133 @@ fn get_record_in_conn(conn: &Connection, id: RecordId) -> Result<Option<MemoryRe
     Ok(rec)
 }
 
-fn list_all_records_in_conn(conn: &Connection) -> Result<Vec<MemoryRecord>> {
+fn list_unconsolidated_working_in_conn(
+    conn: &Connection,
+    max_items: usize,
+    project_id: Option<RecordId>,
+) -> Result<Vec<MemoryRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, memory_class, content, subject_key, actor_json, source_provenance,
                 untrusted_source, observed_at, valid_from, valid_until, confidence,
                 verification_status, access_class, revision, superseded_by, embedding_version,
                 project_id, event_id, idempotency_key
          FROM memory_records
-         LIMIT 10000",
+         WHERE memory_class = 'working'
+           AND (?1 IS NULL OR project_id = ?1)
+           AND verification_status NOT IN ('superseded', 'retracted')
+           AND NOT EXISTS (
+               SELECT 1 FROM memory_edges e
+               WHERE e.to_id = memory_records.id AND e.kind = 'derived_from'
+           )
+         ORDER BY observed_at ASC, id ASC
+         LIMIT ?2",
     )?;
-    let rows = stmt.query_map([], row_to_record)?;
+    let pid_str = project_id.map(|p| p.to_string());
+    let rows = stmt.query_map(params![pid_str, max_items], row_to_record)?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
         .map_err(MemoryError::from)
+}
+
+fn finalize_consolidation_in_conn(
+    conn: &mut Connection,
+    summary: &MemoryRecord,
+    working: &[MemoryRecord],
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let actor_json = serde_json::to_string(&Actor::Clara)?;
+    let now_rfc3339 = now.to_rfc3339();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for src in working {
+        tx.execute(
+            "INSERT INTO memory_edges (from_id, to_id, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                summary.id.to_string(),
+                src.id.to_string(),
+                EdgeKind::DerivedFrom.as_str(),
+                now_rfc3339,
+            ],
+        )?;
+        if src.access_class != AccessClass::ImmutableFoundation {
+            tx.execute(
+                "UPDATE memory_records
+                 SET verification_status = 'superseded', valid_until = ?1, superseded_by = ?2, revision = ?3
+                 WHERE id = ?4",
+                params![
+                    now_rfc3339,
+                    summary.id.to_string(),
+                    src.revision.next().0,
+                    src.id.to_string(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO memory_audit (memory_id, action, actor_json, before_content, after_content, reason, recorded_at)
+                 VALUES (?1, 'supersede', ?2, ?3, ?4, 'consolidated into reflective_project summary', ?5)",
+                params![
+                    src.id.to_string(),
+                    actor_json,
+                    src.content,
+                    summary.content,
+                    now_rfc3339,
+                ],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn collect_recent_rows<F>(
+    rows: rusqlite::MappedRows<'_, F>,
+    max_access: AccessClass,
+    effective_time: DateTime<Utc>,
+    limit: usize,
+) -> Result<Vec<MemoryRecord>>
+where
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord>,
+{
+    let mut results = Vec::new();
+    for row in rows {
+        let rec = row?;
+        if rec.access_class > max_access {
+            continue;
+        }
+        if rec.valid_from.is_some_and(|vf| effective_time < vf)
+            || rec.valid_until.is_some_and(|vu| effective_time > vu)
+        {
+            continue;
+        }
+        results.push(rec);
+        if results.len() >= limit {
+            break;
+        }
+    }
+    Ok(results)
+}
+
+fn list_all_records_in_conn(conn: &Connection) -> Result<Vec<MemoryRecord>> {
+    const BATCH_SIZE: usize = 5000;
+    let mut all = Vec::new();
+    let mut offset = 0usize;
+    let mut stmt = conn.prepare(
+        "SELECT id, memory_class, content, subject_key, actor_json, source_provenance,
+                untrusted_source, observed_at, valid_from, valid_until, confidence,
+                verification_status, access_class, revision, superseded_by, embedding_version,
+                project_id, event_id, idempotency_key
+         FROM memory_records
+         ORDER BY observed_at ASC, id ASC
+         LIMIT ?1 OFFSET ?2",
+    )?;
+    loop {
+        let rows = stmt.query_map(params![BATCH_SIZE, offset], row_to_record)?;
+        let batch = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        let count = batch.len();
+        all.extend(batch);
+        if count < BATCH_SIZE {
+            break;
+        }
+        offset += count;
+    }
+    Ok(all)
 }
 
 fn build_memory_record(id: RecordId, input: NewMemory, embedding_version: String) -> MemoryRecord {
@@ -1085,8 +1323,16 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
     let proj_str: Option<String> = r.get(16)?;
     let ev_str: Option<String> = r.get(17)?;
 
-    let parse_dt = |s: &str| {
-        DateTime::parse_from_rfc3339(s).map_or_else(|_| Utc::now(), |d| d.with_timezone(&Utc))
+    let parse_dt = |col: usize, s: &str| -> rusqlite::Result<DateTime<Utc>> {
+        DateTime::parse_from_rfc3339(s)
+            .map(|d| d.with_timezone(&Utc))
+            .map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    col,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })
     };
     let parse_id = |col: usize, s: &str| -> rusqlite::Result<RecordId> {
         Uuid::parse_str(s).map(RecordId).map_err(|e| {
@@ -1112,9 +1358,15 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
         })?,
         source_provenance: r.get(5)?,
         untrusted_source: untrusted_i != 0,
-        observed_at: parse_dt(&obs_str),
-        valid_from: valid_from_str.as_deref().map(parse_dt),
-        valid_until: valid_until_str.as_deref().map(parse_dt),
+        observed_at: parse_dt(7, &obs_str)?,
+        valid_from: valid_from_str
+            .as_deref()
+            .map(|s| parse_dt(8, s))
+            .transpose()?,
+        valid_until: valid_until_str
+            .as_deref()
+            .map(|s| parse_dt(9, s))
+            .transpose()?,
         confidence: r.get(10)?,
         verification_status: VerificationStatus::from_db_str(&ver_str)
             .ok_or_else(|| from_db_err(11, "verification_status", &ver_str))?,
@@ -1433,5 +1685,407 @@ mod tests {
         // Unrelated active record remains active and searchable
         let active_rec = engine.get_record(active.id).unwrap().unwrap();
         assert_eq!(active_rec.verification_status, VerificationStatus::Verified);
+    }
+
+    #[test]
+    fn list_recent_records_orders_and_filters() {
+        let engine = MemoryEngine::open_in_memory(test_embedder()).unwrap();
+        let now = Utc::now();
+
+        let old_rec = engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Episodic,
+                content: "oldest episodic".into(),
+                subject_key: None,
+                actor: Actor::Clara,
+                source_provenance: "test".into(),
+                untrusted_source: false,
+                observed_at: now - chrono::Duration::hours(2),
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.9,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        let private_rec = engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Episodic,
+                content: "private episodic".into(),
+                subject_key: None,
+                actor: Actor::User,
+                source_provenance: "test".into(),
+                untrusted_source: false,
+                observed_at: now - chrono::Duration::hours(1),
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.9,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::PrivateUser,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        let new_rec = engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Semantic,
+                content: "newest semantic".into(),
+                subject_key: None,
+                actor: Actor::Clara,
+                source_provenance: "test".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.9,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        let recent_all = engine
+            .list_recent_records(None, AccessClass::Internal, 10, None)
+            .unwrap();
+        assert_eq!(recent_all.len(), 2);
+        assert_eq!(recent_all[0].id, new_rec.id);
+        assert_eq!(recent_all[1].id, old_rec.id);
+
+        let recent_episodic_private = engine
+            .list_recent_records(
+                Some(MemoryClass::Episodic),
+                AccessClass::PrivateUser,
+                10,
+                None,
+            )
+            .unwrap();
+        assert_eq!(recent_episodic_private.len(), 2);
+        assert_eq!(recent_episodic_private[0].id, private_rec.id);
+        assert_eq!(recent_episodic_private[1].id, old_rec.id);
+    }
+
+    #[test]
+    fn list_by_subject_key_filters_access_and_superseded() {
+        let engine = MemoryEngine::open_in_memory(test_embedder()).unwrap();
+        let now = Utc::now();
+
+        let v1 = engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Semantic,
+                content: "preferred editor is vim".into(),
+                subject_key: Some("editor".into()),
+                actor: Actor::User,
+                source_provenance: "test".into(),
+                untrusted_source: false,
+                observed_at: now - chrono::Duration::minutes(10),
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.9,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        let v2 = engine
+            .supersede_record(
+                v1.id,
+                NewMemory {
+                    memory_class: MemoryClass::Semantic,
+                    content: "preferred editor is neovim".into(),
+                    subject_key: Some("editor".into()),
+                    actor: Actor::User,
+                    source_provenance: "test".into(),
+                    untrusted_source: false,
+                    observed_at: now,
+                    valid_from: None,
+                    valid_until: None,
+                    confidence: 0.95,
+                    verification_status: VerificationStatus::Verified,
+                    access_class: AccessClass::PrivateUser,
+                    project_id: None,
+                    event_id: None,
+                    idempotency_key: None,
+                },
+                "updated",
+            )
+            .unwrap();
+
+        let internal_only = engine
+            .list_by_subject_key("editor", AccessClass::Internal, true)
+            .unwrap();
+        assert_eq!(internal_only.len(), 1);
+        assert_eq!(internal_only[0].id, v1.id);
+
+        let active_private = engine
+            .list_by_subject_key("editor", AccessClass::PrivateUser, false)
+            .unwrap();
+        assert_eq!(active_private.len(), 1);
+        assert_eq!(active_private[0].id, v2.id);
+
+        let all_private = engine
+            .list_by_subject_key("editor", AccessClass::PrivateUser, true)
+            .unwrap();
+        assert_eq!(all_private.len(), 2);
+        assert_eq!(all_private[0].id, v2.id);
+        assert_eq!(all_private[1].id, v1.id);
+    }
+
+    #[test]
+    fn valid_until_filters_expired_records_when_at_time_is_none() {
+        let engine = MemoryEngine::open_in_memory(test_embedder()).unwrap();
+        let now = Utc::now();
+
+        // Inverted validity window is rejected
+        let invalid = engine.write_record(NewMemory {
+            memory_class: MemoryClass::Semantic,
+            content: "invalid window".into(),
+            subject_key: None,
+            actor: Actor::Clara,
+            source_provenance: "test".into(),
+            untrusted_source: false,
+            observed_at: now,
+            valid_from: Some(now),
+            valid_until: Some(now - chrono::Duration::minutes(5)),
+            confidence: 0.8,
+            verification_status: VerificationStatus::Verified,
+            access_class: AccessClass::Internal,
+            project_id: None,
+            event_id: None,
+            idempotency_key: None,
+        });
+        assert!(matches!(invalid, Err(MemoryError::Validation(_))));
+
+        let expired = engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Semantic,
+                content: "temporary promotion token expired".into(),
+                subject_key: None,
+                actor: Actor::Clara,
+                source_provenance: "test".into(),
+                untrusted_source: false,
+                observed_at: now - chrono::Duration::hours(2),
+                valid_from: Some(now - chrono::Duration::hours(2)),
+                valid_until: Some(now - chrono::Duration::hours(1)),
+                confidence: 0.9,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        let hits_now = engine
+            .search_semantic(
+                "temporary promotion token expired",
+                10,
+                AccessClass::Internal,
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(hits_now.iter().all(|h| h.record.id != expired.id));
+
+        let hits_past = engine
+            .search_semantic(
+                "temporary promotion token expired",
+                10,
+                AccessClass::Internal,
+                false,
+                Some(now - chrono::Duration::minutes(90)),
+            )
+            .unwrap();
+        assert!(hits_past.iter().any(|h| h.record.id == expired.id));
+    }
+
+    #[test]
+    fn supersede_record_idempotency_still_supersedes_old_record() {
+        let engine = MemoryEngine::open_in_memory(test_embedder()).unwrap();
+        let now = Utc::now();
+
+        let old = engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Semantic,
+                content: "old claim".into(),
+                subject_key: Some("claim".into()),
+                actor: Actor::Clara,
+                source_provenance: "test".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.8,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        let replacement_mem = NewMemory {
+            memory_class: MemoryClass::Semantic,
+            content: "new claim".into(),
+            subject_key: Some("claim".into()),
+            actor: Actor::Clara,
+            source_provenance: "test".into(),
+            untrusted_source: false,
+            observed_at: now,
+            valid_from: None,
+            valid_until: None,
+            confidence: 0.95,
+            verification_status: VerificationStatus::Verified,
+            access_class: AccessClass::Internal,
+            project_id: None,
+            event_id: None,
+            idempotency_key: Some("idem-supersede-1".into()),
+        };
+
+        // Pre-insert the replacement via idempotency_key before calling supersede_record
+        let pre = engine.write_record(replacement_mem.clone()).unwrap();
+        let sup = engine
+            .supersede_record(old.id, replacement_mem, "idempotent supersede")
+            .unwrap();
+        assert_eq!(sup.id, pre.id);
+
+        let old_after = engine.get_record(old.id).unwrap().unwrap();
+        assert_eq!(
+            old_after.verification_status,
+            VerificationStatus::Superseded
+        );
+        assert_eq!(old_after.superseded_by, Some(pre.id));
+        assert_eq!(engine.audit_count(old.id).unwrap(), 2);
+
+        let neighbors = engine
+            .graph
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .neighbors_within_hops(pre.id, 1);
+        assert!(neighbors.contains(&old.id));
+    }
+
+    #[test]
+    fn consolidate_working_memories_filters_project_preserves_access_and_is_idempotent() {
+        let engine = MemoryEngine::open_in_memory(test_embedder()).unwrap();
+        let now = Utc::now();
+        let proj_a = RecordId::new();
+        let proj_b = RecordId::new();
+
+        engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Working,
+                content: "proj A private note".into(),
+                subject_key: None,
+                actor: Actor::User,
+                source_provenance: "test".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.9,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::PrivateUser,
+                project_id: Some(proj_a),
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Working,
+                content: "proj B internal note".into(),
+                subject_key: None,
+                actor: Actor::Clara,
+                source_provenance: "test".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.9,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: Some(proj_b),
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        let summary_a = engine
+            .consolidate_working_memories(10, Some(proj_a))
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary_a.access_class, AccessClass::PrivateUser);
+        assert!(summary_a.content.contains("proj A private note"));
+        assert!(!summary_a.content.contains("proj B internal note"));
+
+        // Second consolidation for proj_a produces no duplicate summary
+        assert!(engine
+            .consolidate_working_memories(10, Some(proj_a))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn paraphrased_recall_ranks_corrected_deployment_region_in_top_5() {
+        let engine =
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
+        let now = Utc::now();
+        for txt in [
+            "User: Remember our release code name is Orion-9.",
+            "Clara: Clara acknowledged: Remember our release code name is Orion-9.",
+            "User: Summarize what we just decided.",
+            "Clara: Clara acknowledged: Summarize what we just decided.",
+            "User: What was our release code name?",
+            "Clara: Clara acknowledged: What was our release code name?",
+            "User: Continue after restart.",
+            "Clara: Clara acknowledged: Continue after restart.",
+            "Primary deployment region is us-central1",
+            "Deployment region was corrected to us-east4",
+        ] {
+            engine
+                .write_record(NewMemory {
+                    memory_class: MemoryClass::Semantic,
+                    content: txt.into(),
+                    subject_key: None,
+                    actor: Actor::User,
+                    source_provenance: "test".into(),
+                    untrusted_source: false,
+                    observed_at: now,
+                    valid_from: None,
+                    valid_until: None,
+                    confidence: 0.9,
+                    verification_status: VerificationStatus::Verified,
+                    access_class: AccessClass::PrivateUser,
+                    project_id: None,
+                    event_id: None,
+                    idempotency_key: None,
+                })
+                .unwrap();
+        }
+        let hits = engine
+            .search_semantic(
+                "Where should we deploy?",
+                5,
+                AccessClass::PrivateUser,
+                false,
+                Some(now),
+            )
+            .unwrap();
+        for h in &hits {
+            eprintln!("hit score={:.4} content={}", h.score, h.record.content);
+        }
+        assert!(hits.iter().any(|h| h.record.content.contains("us-east4")));
     }
 }

@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Duration, Utc};
-use clara_core::temporal::Actor;
+use clara_core::temporal::{Actor, RecordId};
 use clara_memory::{
-    AccessClass, MemoryClass, MemoryEngine, MemorySignal, NewMemory, VerificationStatus,
+    AccessClass, EdgeKind, MemoryClass, MemoryEngine, MemorySearchHit, MemorySignal, NewMemory,
+    VerificationStatus,
 };
 use clara_supervisor::{EventStatus, LifecycleState, Supervisor, SupervisorEvent, WorkPermit};
 use serde::{Deserialize, Serialize};
@@ -134,7 +135,12 @@ impl CognitiveLoop {
         }
 
         // 3. RETRIEVE: semantic + graph context from MemoryEngine.
-        let query = build_retrieval_query(claimed.as_ref().map(|(e, _)| e.kind.as_str()), &signals);
+        let query = build_retrieval_query(
+            claimed
+                .as_ref()
+                .map(|(e, _)| (e.kind.as_str(), e.payload_json.as_str())),
+            &signals,
+        );
         let hits =
             self.memory
                 .search_semantic(&query, 4, AccessClass::Internal, false, Some(now))?;
@@ -163,7 +169,16 @@ impl CognitiveLoop {
         let reason_out = self.reasoner.reason(prompt, cancel_rx).await?;
 
         // 5. DECIDE & 6. PERSIST & 7. SCHEDULE
-        let useful = self.apply_decision(&reason_out.decision, now).await?;
+        let event_id = claimed.as_ref().map(|(e, _)| e.id);
+        let project_id = claimed.as_ref().and_then(|(e, _)| {
+            serde_json::from_str::<serde_json::Value>(&e.payload_json)
+                .ok()
+                .and_then(|v| v.get("project_id").cloned())
+                .and_then(|p| serde_json::from_value::<RecordId>(p).ok())
+        });
+        let useful = self
+            .apply_decision(&reason_out.decision, now, event_id, project_id, &hits)
+            .await?;
 
         {
             let mut b = self.budget.lock().await;
@@ -195,6 +210,9 @@ impl CognitiveLoop {
         &self,
         decision: &CognitiveDecision,
         now: DateTime<Utc>,
+        event_id: Option<RecordId>,
+        project_id: Option<RecordId>,
+        hits: &[MemorySearchHit],
     ) -> Result<bool> {
         match decision {
             CognitiveDecision::StayIdle { .. } => Ok(false),
@@ -202,7 +220,10 @@ impl CognitiveLoop {
                 content,
                 subject_key,
             } => {
-                self.memory.write_record(NewMemory {
+                if let Some(ref key) = subject_key {
+                    self.memory.supersede_by_subject_key(key, now)?;
+                }
+                let record = self.memory.write_record(NewMemory {
                     memory_class: MemoryClass::ReflectiveProject,
                     content: content.clone(),
                     subject_key: subject_key.clone(),
@@ -210,15 +231,19 @@ impl CognitiveLoop {
                     source_provenance: "cognitive_cycle".to_string(),
                     untrusted_source: false,
                     observed_at: now,
-                    valid_from: None,
+                    valid_from: Some(now),
                     valid_until: None,
                     confidence: 0.85,
                     verification_status: VerificationStatus::Verified,
                     access_class: AccessClass::Internal,
-                    project_id: None,
-                    event_id: None,
+                    project_id,
+                    event_id,
                     idempotency_key: None,
                 })?;
+                for hit in hits {
+                    self.memory
+                        .add_edge(record.id, hit.record.id, EdgeKind::DerivedFrom)?;
+                }
                 Ok(true)
             }
             CognitiveDecision::ScheduleFollowup {
@@ -244,10 +269,14 @@ impl CognitiveLoop {
     }
 }
 
-fn build_retrieval_query(event_kind: Option<&str>, signals: &[MemorySignal]) -> String {
+fn build_retrieval_query(event: Option<(&str, &str)>, signals: &[MemorySignal]) -> String {
     let mut parts = Vec::new();
-    if let Some(k) = event_kind {
-        parts.push(k.to_string());
+    if let Some((kind, payload_json)) = event {
+        parts.push(kind.to_string());
+        let payload = payload_json.trim();
+        if !payload.is_empty() && payload != "{}" {
+            parts.push(payload.to_string());
+        }
     }
     for s in signals {
         parts.push(s.summary.clone());
@@ -488,5 +517,92 @@ mod tests {
         // At most 4 cycles/hr * 24h = 96 cycles executed, never runaway!
         assert_eq!(executed, 96);
         assert_eq!(reasoner.calls.load(Ordering::Relaxed), 96);
+    }
+
+    #[tokio::test]
+    async fn record_insight_supersedes_subject_key_and_links_provenance() {
+        let now = Utc::now();
+        let pid = RecordId::new();
+        let reasoner = Arc::new(MockReasoner {
+            calls: AtomicUsize::new(0),
+            decision: CognitiveDecision::RecordInsight {
+                content: "Resolved conflict_x: claim B is authoritative.".into(),
+                subject_key: Some("conflict_x".into()),
+            },
+        });
+        let (sup, mem, loop_ctl) = setup(reasoner.clone(), CognitiveBudget::default(), now);
+
+        for c in ["conflict_x claim A", "conflict_x claim B"] {
+            mem.write_record(NewMemory {
+                memory_class: MemoryClass::Working,
+                content: c.into(),
+                subject_key: Some("conflict_x".into()),
+                actor: Actor::Clara,
+                source_provenance: "test".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.5,
+                verification_status: VerificationStatus::Unverified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+        }
+        assert!(!mem.collect_active_signals(4).unwrap().is_empty());
+
+        let payload = serde_json::json!({
+            "project_id": pid,
+            "note": "conflict_x claim"
+        })
+        .to_string();
+        let trigger_id = sup
+            .store()
+            .schedule_trigger(None, "resolve_conflict", now, &payload)
+            .unwrap();
+
+        let outcome = loop_ctl.step(now).await.unwrap();
+        assert!(matches!(outcome, CycleOutcome::Executed { .. }));
+
+        // Superseding by subject_key resolves the ContradictionDetected signal.
+        assert!(mem.collect_active_signals(4).unwrap().is_empty());
+
+        let hits = mem
+            .search_semantic(
+                "Resolved conflict_x",
+                4,
+                AccessClass::Internal,
+                false,
+                Some(now),
+            )
+            .unwrap();
+        let insight = hits
+            .iter()
+            .find(|h| h.record.content.contains("Resolved conflict_x"))
+            .expect("insight record should be retrievable");
+        assert_eq!(insight.record.valid_from, Some(now));
+        assert_eq!(insight.record.project_id, Some(pid));
+        assert!(insight.record.event_id.is_some());
+        assert_ne!(insight.record.event_id, Some(trigger_id)); // event_id is the SupervisorEvent id
+        assert!(
+            !insight.graph_neighbors.is_empty(),
+            "DerivedFrom edges should link insight to retrieved hits"
+        );
+    }
+
+    #[test]
+    fn build_retrieval_query_includes_event_payload() {
+        let q = build_retrieval_query(
+            Some(("curiosity_followup", r#"{"note":"rust scheduler"}"#)),
+            &[],
+        );
+        assert!(q.contains("curiosity_followup"));
+        assert!(q.contains("rust scheduler"));
+
+        let empty_payload = build_retrieval_query(Some(("morning_wakeup", "{}")), &[]);
+        assert_eq!(empty_payload, "morning_wakeup");
     }
 }
