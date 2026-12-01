@@ -3,6 +3,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -15,6 +16,10 @@ use crate::protocol::{
     IpcRequest, IpcResponse, RuntimeEventEnvelope, RuntimeOp, RuntimePayload, PROTOCOL_VERSION,
 };
 use crate::runtime::ClaraRuntime;
+
+const MAX_IPC_LINE_BYTES: usize = 1024 * 1024; // 1 MiB
+const IPC_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Unix-domain socket server exposing [`ClaraRuntime`] over JSON-line IPC.
 pub struct RuntimeServer {
@@ -56,30 +61,167 @@ impl RuntimeServer {
 
     /// Run the accept loop until the shutdown signal or listener error.
     pub async fn serve(self) {
+        let mut shutdown_rx = self.runtime.shutdown_rx();
+        let mut connections: Vec<JoinHandle<()>> = Vec::new();
+
         loop {
-            match self.listener.accept().await {
-                Ok((stream, _addr)) => {
-                    let rt = Arc::clone(&self.runtime);
-                    tokio::spawn(async move {
-                        if let Err(err) = handle_connection(stream, rt).await {
-                            debug!(error = %err, "IPC connection closed with error");
+            connections.retain(|handle| !handle.is_finished());
+
+            if *shutdown_rx.borrow_and_update() {
+                debug!("RuntimeServer received shutdown signal");
+                break;
+            }
+
+            tokio::select! {
+                res = self.listener.accept() => {
+                    match res {
+                        Ok((stream, _addr)) => {
+                            let rt = Arc::clone(&self.runtime);
+                            let handle = tokio::spawn(async move {
+                                if let Err(err) = handle_connection(stream, rt).await {
+                                    debug!(error = %err, "IPC connection closed with error");
+                                }
+                            });
+                            connections.push(handle);
                         }
-                    });
+                        Err(err) => {
+                            warn!(error = %err, "RuntimeServer accept error");
+                            break;
+                        }
+                    }
                 }
-                Err(err) => {
-                    warn!(error = %err, "RuntimeServer accept error");
-                    break;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        debug!("RuntimeServer received shutdown signal");
+                        break;
+                    }
+                }
+            }
+        }
+
+        drain_connections(connections).await;
+    }
+}
+
+impl Drop for RuntimeServer {
+    fn drop(&mut self) {
+        if self.sock_path.exists() {
+            if let Err(err) = std::fs::remove_file(&self.sock_path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    debug!(
+                        path = %self.sock_path.display(),
+                        error = %err,
+                        "failed to remove runtime socket on drop"
+                    );
                 }
             }
         }
     }
 }
 
+async fn drain_connections(mut connections: Vec<JoinHandle<()>>) {
+    connections.retain(|handle| !handle.is_finished());
+    if connections.is_empty() {
+        return;
+    }
+
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+    let mut remaining = Vec::new();
+
+    for mut handle in connections {
+        if handle.is_finished() {
+            let _ = (&mut handle).await;
+            continue;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            remaining.push(handle);
+            continue;
+        }
+        if tokio::time::timeout(deadline - now, &mut handle)
+            .await
+            .is_err()
+        {
+            remaining.push(handle);
+        }
+    }
+
+    for handle in remaining {
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    read_timeout: Duration,
+) -> Result<Option<String>> {
+    tokio::time::timeout(read_timeout, read_bounded_line_inner(reader, max_bytes))
+        .await
+        .map_err(|_| {
+            RuntimeError::Timeout(format!(
+                "IPC line read timed out after {} ms",
+                read_timeout.as_millis()
+            ))
+        })?
+}
+
+async fn read_bounded_line_inner<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let line_end = if newline_pos > 0 && available[newline_pos - 1] == b'\r' {
+                newline_pos - 1
+            } else {
+                newline_pos
+            };
+            if buf.len() + line_end > max_bytes {
+                return Err(RuntimeError::Protocol(format!(
+                    "IPC line exceeds maximum length of {max_bytes} bytes"
+                )));
+            }
+            buf.extend_from_slice(&available[..line_end]);
+            reader.consume(newline_pos + 1);
+            if buf.ends_with(b"\r") {
+                buf.pop();
+            }
+            break;
+        }
+
+        if buf.len() + available.len() > max_bytes {
+            return Err(RuntimeError::Protocol(format!(
+                "IPC line exceeds maximum length of {max_bytes} bytes"
+            )));
+        }
+        let len = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+
+    let line = String::from_utf8(buf)
+        .map_err(|e| RuntimeError::Protocol(format!("invalid UTF-8 in IPC line: {e}")))?;
+    Ok(Some(line))
+}
+
 async fn handle_connection(stream: UnixStream, runtime: Arc<ClaraRuntime>) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
-    let mut lines = BufReader::new(read_half).lines();
+    let mut reader = BufReader::new(read_half);
 
-    while let Some(line) = lines.next_line().await? {
+    while let Some(line) =
+        read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES, IPC_READ_TIMEOUT).await?
+    {
         if line.trim().is_empty() {
             continue;
         }
@@ -289,4 +431,98 @@ async fn write_json_line<W: AsyncWriteExt + Unpin, T: serde::Serialize>(
 /// Helper to read a single [`RuntimeEventEnvelope`] from a JSON line (used by clients/tests).
 pub fn decode_event_line(line: &str) -> Result<RuntimeEventEnvelope> {
     serde_json::from_str(line).map_err(|e| RuntimeError::Protocol(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clara_core::{ClaraConfig, ClaraPaths};
+    use tempfile::TempDir;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn read_bounded_line_enforces_cap_and_handles_crlf() {
+        let data = b"hello\r\nworld\n";
+        let mut reader = BufReader::new(&data[..]);
+
+        assert_eq!(
+            read_bounded_line(&mut reader, 16, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            Some("hello".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 16, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            Some("world".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 16, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            None
+        );
+
+        let oversized = b"0123456789abcdef\n";
+        let mut oversized_reader = BufReader::new(&oversized[..]);
+        let err = read_bounded_line(&mut oversized_reader, 8, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_times_out_on_stalled_stream() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(b"partial-no-newline").await.unwrap();
+        let mut buf_reader = BufReader::new(reader);
+
+        let err = read_bounded_line(&mut buf_reader, 1024, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::Timeout(_)));
+    }
+
+    #[tokio::test]
+    async fn server_drop_cleans_up_sock_path_and_serve_exits_on_shutdown() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path();
+        let paths = ClaraPaths {
+            config_dir: base.join("config"),
+            data_dir: base.join("data"),
+            state_dir: base.join("state"),
+            cache_dir: base.join("cache"),
+            config_file: base.join("config/clara.toml"),
+        };
+        let runtime = ClaraRuntime::start_with_backend(paths.clone(), ClaraConfig::default(), None)
+            .expect("runtime should start");
+
+        // Drop without serving still removes sock_path.
+        let server =
+            RuntimeServer::bind(&paths.state_dir, Arc::clone(&runtime)).expect("server binds");
+        let sock_path = server.sock_path().to_path_buf();
+        assert!(sock_path.exists());
+        drop(server);
+        assert!(!sock_path.exists());
+
+        // Serve, hold an idle connection open, then trigger runtime shutdown.
+        let server =
+            RuntimeServer::bind(&paths.state_dir, Arc::clone(&runtime)).expect("server binds");
+        let sock_path = server.sock_path().to_path_buf();
+        let server_handle = server.spawn();
+
+        let _stalled_client = UnixStream::connect(&sock_path)
+            .await
+            .expect("client connects");
+
+        runtime.shutdown().await.expect("shutdown succeeds");
+
+        tokio::time::timeout(Duration::from_secs(5), server_handle)
+            .await
+            .expect("server should exit on shutdown")
+            .expect("server task should not panic");
+
+        assert!(!sock_path.exists(), "sock_path must be cleaned up on drop");
+    }
 }

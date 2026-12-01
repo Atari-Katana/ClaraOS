@@ -294,44 +294,30 @@ impl VoicePipeline {
 
             full_reply.push_str(&delta);
             for clause in chunker.push_delta(&delta) {
-                if *cancel_rx.borrow() {
-                    self.record_barge_in(spoken, spoken + 1, &full_reply);
-                    return Err(VoiceError::Cancelled);
-                }
-                let audio = match self.tts.synthesize_clause(&clause, cancel_rx.clone()).await {
-                    Ok(audio) => audio,
-                    Err(VoiceError::Cancelled) => {
-                        self.record_barge_in(spoken, spoken + 1, &full_reply);
-                        return Err(VoiceError::Cancelled);
-                    }
-                    Err(err) => return Err(err),
-                };
-                if first_clause_ms.is_none() {
-                    first_clause_ms = Some(stream_start.elapsed().as_secs_f64() * 1000.0);
-                }
-                total_samples += audio.pcm_s16.len();
-                spoken += 1;
+                self.synthesize_and_play_stream_clause(
+                    &clause,
+                    &cancel_rx,
+                    stream_start,
+                    &mut first_clause_ms,
+                    &mut total_samples,
+                    &mut spoken,
+                    &full_reply,
+                )
+                .await?;
             }
         }
 
         if let Some(tail) = chunker.flush() {
-            if *cancel_rx.borrow() {
-                self.record_barge_in(spoken, spoken + 1, &full_reply);
-                return Err(VoiceError::Cancelled);
-            }
-            let audio = match self.tts.synthesize_clause(&tail, cancel_rx.clone()).await {
-                Ok(audio) => audio,
-                Err(VoiceError::Cancelled) => {
-                    self.record_barge_in(spoken, spoken + 1, &full_reply);
-                    return Err(VoiceError::Cancelled);
-                }
-                Err(err) => return Err(err),
-            };
-            if first_clause_ms.is_none() {
-                first_clause_ms = Some(stream_start.elapsed().as_secs_f64() * 1000.0);
-            }
-            total_samples += audio.pcm_s16.len();
-            spoken += 1;
+            self.synthesize_and_play_stream_clause(
+                &tail,
+                &cancel_rx,
+                stream_start,
+                &mut first_clause_ms,
+                &mut total_samples,
+                &mut spoken,
+                &full_reply,
+            )
+            .await?;
         }
 
         Ok(VoiceTurnMetrics {
@@ -343,6 +329,45 @@ impl VoicePipeline {
             tts_clauses_spoken: spoken,
             total_samples,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn synthesize_and_play_stream_clause(
+        &self,
+        clause: &str,
+        cancel_rx: &watch::Receiver<bool>,
+        stream_start: Instant,
+        first_clause_ms: &mut Option<f64>,
+        total_samples: &mut usize,
+        spoken: &mut usize,
+        full_reply: &str,
+    ) -> Result<()> {
+        if *cancel_rx.borrow() {
+            self.record_barge_in(*spoken, *spoken + 1, full_reply);
+            return Err(VoiceError::Cancelled);
+        }
+        let audio = match self.tts.synthesize_clause(clause, cancel_rx.clone()).await {
+            Ok(audio) => audio,
+            Err(VoiceError::Cancelled) => {
+                self.record_barge_in(*spoken, *spoken + 1, full_reply);
+                return Err(VoiceError::Cancelled);
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some(ref pb) = self.playback {
+            if let Err(err) = pb.play_pcm(&audio, cancel_rx.clone()).await {
+                if matches!(err, VoiceError::Cancelled) {
+                    self.record_barge_in(*spoken, *spoken + 1, full_reply);
+                }
+                return Err(err);
+            }
+        }
+        if first_clause_ms.is_none() {
+            *first_clause_ms = Some(stream_start.elapsed().as_secs_f64() * 1000.0);
+        }
+        *total_samples += audio.pcm_s16.len();
+        *spoken += 1;
+        Ok(())
     }
 }
 
@@ -529,5 +554,76 @@ mod tests {
             )
             .unwrap();
         assert!(hits.is_empty(), "blank transcript must not persist a turn");
+    }
+
+    struct RecordingPlayback {
+        played_samples: Arc<std::sync::atomic::AtomicUsize>,
+        played_clauses: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl AudioPlayback for RecordingPlayback {
+        fn play_pcm<'a>(
+            &'a self,
+            audio: &'a SynthesizedAudio,
+            cancel_rx: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                if *cancel_rx.borrow() {
+                    return Err(VoiceError::Cancelled);
+                }
+                self.played_clauses
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.played_samples
+                    .fetch_add(audio.pcm_s16.len(), std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_tokens_to_tts_plays_pcm_via_playback() {
+        let sup_store = Arc::new(SupervisorStore::open_in_memory().unwrap());
+        let (sup, _) = Supervisor::start(sup_store, ResourceQuota::default()).unwrap();
+        let mem = Arc::new(
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap(),
+        );
+        let conv = Arc::new(ConversationCoordinator::new(
+            Arc::new(sup),
+            mem,
+            Arc::new(MockChat),
+        ));
+        let played_samples = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let played_clauses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let playback = Arc::new(RecordingPlayback {
+            played_samples: played_samples.clone(),
+            played_clauses: played_clauses.clone(),
+        });
+
+        let pipe = VoicePipeline::new(
+            Arc::new(FixtureStt),
+            Arc::new(FixtureTts {
+                cancel_after_first: None,
+            }),
+            conv,
+        )
+        .with_playback(playback);
+
+        let (delta_tx, delta_rx) = mpsc::channel(8);
+        delta_tx.send("First clause. ".to_string()).await.unwrap();
+        delta_tx.send("Second clause.".to_string()).await.unwrap();
+        drop(delta_tx);
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let metrics = pipe.stream_tokens_to_tts(delta_rx, cancel_rx).await.unwrap();
+
+        assert_eq!(metrics.tts_clauses_spoken, 2);
+        assert_eq!(
+            played_clauses.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert_eq!(
+            played_samples.load(std::sync::atomic::Ordering::SeqCst),
+            metrics.total_samples
+        );
     }
 }

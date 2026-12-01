@@ -36,6 +36,7 @@ use crate::types::{
 };
 
 const MAX_CAPTURED_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_PIPE_READ_BYTES: usize = 4 * 1024 * 1024;
 
 /// Parsed summary from `cargo test` / `libtest` output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1106,23 +1107,13 @@ impl DiagnosticsRunner {
         };
 
         let timeout = Duration::from_secs(def.timeout_secs.max(1));
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
 
-        let stdout_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut out) = stdout_pipe.take() {
-                let _ = out.read_to_end(&mut buf).await;
-            }
-            buf
-        });
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut err) = stderr_pipe.take() {
-                let _ = err.read_to_end(&mut buf).await;
-            }
-            buf
-        });
+        let stdout_task =
+            tokio::spawn(async move { read_capped_pipe(stdout_pipe, MAX_PIPE_READ_BYTES).await });
+        let stderr_task =
+            tokio::spawn(async move { read_capped_pipe(stderr_pipe, MAX_PIPE_READ_BYTES).await });
 
         let outcome = {
             enum WaitOutcome {
@@ -1191,21 +1182,25 @@ impl DiagnosticsRunner {
                 stderr_task.abort();
                 cancelled_result(def, "child process terminated due to cancellation")
             }
-            Ok(Err(err)) => CheckResult {
-                check_id: def.id.clone(),
-                attempt: 1,
-                outcome: CheckOutcome::Error,
-                evidence_kind: EvidenceKind::Deterministic,
-                observed: format!("failed waiting on cargo process: {err}"),
-                expected,
-                duration_ms: elapsed_ms(timer),
-                reason_code: Some("process_wait_error".to_string()),
-                command_args: args.iter().map(|s| (*s).to_string()).collect(),
-                exit_code: None,
-                redacted_output: String::new(),
-                artifact_hashes: BTreeMap::new(),
-                next_action: None,
-            },
+            Ok(Err(err)) => {
+                stdout_task.abort();
+                stderr_task.abort();
+                CheckResult {
+                    check_id: def.id.clone(),
+                    attempt: 1,
+                    outcome: CheckOutcome::Error,
+                    evidence_kind: EvidenceKind::Deterministic,
+                    observed: format!("failed waiting on cargo process: {err}"),
+                    expected,
+                    duration_ms: elapsed_ms(timer),
+                    reason_code: Some("process_wait_error".to_string()),
+                    command_args: args.iter().map(|s| (*s).to_string()).collect(),
+                    exit_code: None,
+                    redacted_output: String::new(),
+                    artifact_hashes: BTreeMap::new(),
+                    next_action: None,
+                }
+            }
             Ok(Ok(status)) => {
                 let out_bytes = stdout_task.await.unwrap_or_default();
                 let err_bytes = stderr_task.await.unwrap_or_default();
@@ -1690,5 +1685,41 @@ async fn probe_bounded_generation(host_port: &str) -> std::result::Result<String
         Ok(status)
     } else {
         Err(status)
+    }
+}
+
+async fn read_capped_pipe<R: AsyncReadExt + Unpin>(pipe: Option<R>, max_bytes: usize) -> Vec<u8> {
+    let Some(mut reader) = pipe else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < max_bytes {
+                    let remaining = max_bytes - buf.len();
+                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+                // Drain remaining output beyond max_bytes so the child process does not block.
+            }
+        }
+    }
+    buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_capped_pipe_truncates_at_max_bytes() {
+        let data = vec![b'a'; 1024];
+        let mut cursor = std::io::Cursor::new(data);
+        let captured = read_capped_pipe(Some(&mut cursor), 256).await;
+        assert_eq!(captured.len(), 256);
+        assert!(captured.iter().all(|&b| b == b'a'));
+        assert_eq!(cursor.position(), 1024);
     }
 }

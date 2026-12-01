@@ -179,41 +179,59 @@ impl SandboxRunner {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
-        let timeout = tokio::time::sleep(self.policy.max_wall_time);
-        tokio::pin!(timeout);
-        let wait_fut = async {
-            let (stdout_res, stderr_res, status_res) = tokio::join!(
-                read_bounded_stream(stdout_pipe, limit),
-                read_bounded_stream(stderr_pipe, limit),
-                child.wait(),
-            );
-            Ok::<_, std::io::Error>((stdout_res?, stderr_res?, status_res?))
-        };
-        tokio::pin!(wait_fut);
-        let mut cancel_closed = false;
+        let outcome = {
+            let timeout = tokio::time::sleep(self.policy.max_wall_time);
+            tokio::pin!(timeout);
+            let wait_fut = async {
+                let (stdout_res, stderr_res, status_res) = tokio::join!(
+                    read_bounded_stream(stdout_pipe, limit),
+                    read_bounded_stream(stderr_pipe, limit),
+                    child.wait(),
+                );
+                Ok::<_, std::io::Error>((stdout_res?, stderr_res?, status_res?))
+            };
+            tokio::pin!(wait_fut);
+            let mut cancel_closed = false;
 
-        let (stdout_bytes, stderr_bytes, status) = loop {
-            tokio::select! {
-                res = cancel_rx.changed(), if !cancel_closed => {
-                    match res {
-                        Ok(()) => {
-                            if *cancel_rx.borrow() {
-                                return Err(SandboxError::Cancelled);
+            loop {
+                tokio::select! {
+                    res = cancel_rx.changed(), if !cancel_closed => {
+                        match res {
+                            Ok(()) => {
+                                if *cancel_rx.borrow() {
+                                    break SelectOutcome::Cancelled;
+                                }
+                            }
+                            Err(_) => {
+                                cancel_closed = true;
                             }
                         }
-                        Err(_) => {
-                            cancel_closed = true;
-                        }
+                    }
+                    () = &mut timeout => {
+                        break SelectOutcome::TimedOut;
+                    }
+                    res = &mut wait_fut => {
+                        break SelectOutcome::Done(res);
                     }
                 }
-                () = &mut timeout => {
-                    return Err(SandboxError::Timeout(
-                        u64::try_from(self.policy.max_wall_time.as_millis()).unwrap_or(u64::MAX),
-                    ));
-                }
-                res = &mut wait_fut => {
-                    break res.map_err(|e| SandboxError::Execution(format!("wait failed: {e}")))?;
-                }
+            }
+        };
+
+        let (stdout_bytes, stderr_bytes, status) = match outcome {
+            SelectOutcome::Done(res) => {
+                res.map_err(|e| SandboxError::Execution(format!("wait failed: {e}")))?
+            }
+            SelectOutcome::Cancelled => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(SandboxError::Cancelled);
+            }
+            SelectOutcome::TimedOut => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(SandboxError::Timeout(
+                    u64::try_from(self.policy.max_wall_time.as_millis()).unwrap_or(u64::MAX),
+                ));
             }
         };
 
@@ -228,6 +246,12 @@ impl SandboxRunner {
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
     }
+}
+
+enum SelectOutcome {
+    Done(std::io::Result<(Vec<u8>, Vec<u8>, std::process::ExitStatus)>),
+    Cancelled,
+    TimedOut,
 }
 
 async fn read_bounded_stream<R: AsyncRead + Unpin>(
@@ -411,5 +435,92 @@ mod tests {
         let out = handle.await.unwrap().unwrap();
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout, "completed");
+    }
+
+    #[tokio::test]
+    async fn cancellation_kills_and_reaps_child_immediately() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let pid_file = tmp.path().join("child.pid");
+
+        let fake_bwrap = tmp.path().join("fake_bwrap.sh");
+        std::fs::write(
+            &fake_bwrap,
+            format!("#!/bin/sh\necho $$ > \"{}\"\nexec sleep 10\n", pid_file.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_bwrap).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bwrap, perms).unwrap();
+
+        let policy = SandboxPolicy::strict(ws);
+        let mut runner = SandboxRunner::new(policy);
+        runner.bwrap_bin = fake_bwrap.to_string_lossy().into_owned();
+
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(async move { runner.run("cat", &["ignored"], rx).await });
+
+        // Wait for the child to write its PID.
+        let mut pid = None;
+        for _ in 0..50 {
+            if let Ok(contents) = std::fs::read_to_string(&pid_file) {
+                if let Ok(parsed) = contents.trim().parse::<u32>() {
+                    pid = Some(parsed);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let pid = pid.expect("fake_bwrap should have written its pid");
+
+        tx.send(true).unwrap();
+        let res = handle.await.unwrap();
+        assert!(matches!(res, Err(SandboxError::Cancelled)));
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "child pid {pid} should be killed and reaped immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_and_reaps_child_immediately() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let pid_file = tmp.path().join("child.pid");
+
+        let fake_bwrap = tmp.path().join("fake_bwrap.sh");
+        std::fs::write(
+            &fake_bwrap,
+            format!("#!/bin/sh\necho $$ > \"{}\"\nexec sleep 10\n", pid_file.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_bwrap).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bwrap, perms).unwrap();
+
+        let mut policy = SandboxPolicy::strict(ws);
+        policy.max_wall_time = std::time::Duration::from_millis(100);
+        let mut runner = SandboxRunner::new(policy);
+        runner.bwrap_bin = fake_bwrap.to_string_lossy().into_owned();
+
+        let (_tx, rx) = watch::channel(false);
+        let res = runner.run("cat", &["ignored"], rx).await;
+        assert!(matches!(res, Err(SandboxError::Timeout(_))));
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("fake_bwrap should have written its pid")
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "child pid {pid} should be killed and reaped immediately"
+        );
     }
 }

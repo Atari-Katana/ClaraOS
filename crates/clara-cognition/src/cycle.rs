@@ -299,7 +299,12 @@ impl CognitiveLoop {
                             metadata: serde_json::json!({ "phase": "reason" }),
                         }
                     };
-                    let _ = self.report_goal_feedback(goal, status, 0, now);
+                    if let Err(feedback_err) = self.report_goal_feedback(goal, status, 0, now) {
+                        tracing::warn!(
+                            error = %feedback_err,
+                            "Failed to report goal feedback on reasoner error"
+                        );
+                    }
                 }
                 return Err(err);
             }

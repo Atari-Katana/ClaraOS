@@ -12,6 +12,9 @@ use tokio::sync::watch;
 use crate::error::{Result, VoiceError};
 use crate::pipeline::SynthesizedAudio;
 
+/// Maximum raw PCM capture buffer size (32 MiB).
+const MAX_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Local microphone audio capture abstraction.
 pub trait AudioCapture: Send + Sync {
     fn record_until_cancel<'a>(
@@ -100,14 +103,10 @@ impl AudioCapture for SubprocessAudioBackend {
 
             let mut raw = Vec::new();
             let mut buf = [0_u8; 4096];
-            let mut cancel_closed = false;
             loop {
                 tokio::select! {
-                    res = cancel_rx.changed(), if !cancel_closed => {
-                        if res.is_err() {
-                            cancel_closed = true;
-                        }
-                        if *cancel_rx.borrow() {
+                    res = cancel_rx.changed() => {
+                        if res.is_err() || *cancel_rx.borrow() {
                             let _ = child.kill().await;
                             let _ = child.wait().await;
                             break;
@@ -116,7 +115,16 @@ impl AudioCapture for SubprocessAudioBackend {
                     read_res = stdout.read(&mut buf) => {
                         match read_res {
                             Ok(0) => break,
-                            Ok(n) => raw.extend_from_slice(&buf[..n]),
+                            Ok(n) => {
+                                let remaining = MAX_CAPTURE_BYTES.saturating_sub(raw.len());
+                                let take = n.min(remaining);
+                                raw.extend_from_slice(&buf[..take]);
+                                if raw.len() >= MAX_CAPTURE_BYTES {
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                    break;
+                                }
+                            }
                             Err(e) => {
                                 let _ = child.kill().await;
                                 return Err(VoiceError::Engine(format!("audio capture read failed: {e}")));

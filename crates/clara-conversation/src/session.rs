@@ -582,7 +582,6 @@ impl ConversationCoordinator {
     )> {
         let session = self.resolve_or_create_session(store, now).await?;
         let user_turn = store.submit_user_turn(session.id, request_id, user_text, now)?;
-        let assistant_turn = store.begin_assistant_turn(session.id, request_id, None, now)?;
         let current_turns =
             store.list_recent_turns(session.id, self.prompt_budget.max_recent_turns)?;
         let current_history_tokens: usize = current_turns
@@ -609,6 +608,7 @@ impl ConversationCoordinator {
             None
         };
         let summaries = store.list_active_summaries(session.id)?;
+        let assistant_turn = store.begin_assistant_turn(session.id, request_id, None, now)?;
         Ok((
             session,
             assistant_turn,
@@ -643,12 +643,25 @@ impl ConversationCoordinator {
             None
         };
 
-        if let Some((store, ref session, _, ref current_turns, _, ref mut summaries)) = durable {
-            maybe_record_rolling_summary(store, session.id, current_turns, summaries, now)?;
+        if let Some((
+            store,
+            ref session,
+            ref assistant_turn,
+            ref current_turns,
+            _,
+            ref mut summaries,
+        )) = durable
+        {
+            if let Err(err) =
+                maybe_record_rolling_summary(store, session.id, current_turns, summaries, now)
+            {
+                finalize_failed_turn(store, assistant_turn.id, TurnStatus::Failed);
+                return Err(err);
+            }
         }
 
         // 3. Task-aware + memory + continuity budgeted prompt assembly
-        let messages = self.build_turn_messages(
+        let messages = match self.build_turn_messages(
             request_id,
             user_text,
             now,
@@ -663,7 +676,15 @@ impl ConversationCoordinator {
                         summaries: summaries.as_slice(),
                     },
                 ),
-        )?;
+        ) {
+            Ok(messages) => messages,
+            Err(err) => {
+                if let Some((store, _, ref assistant_turn, _, _, _)) = durable {
+                    finalize_failed_turn(store, assistant_turn.id, TurnStatus::Failed);
+                }
+                return Err(err);
+            }
+        };
 
         // 4. Generate reply
         let reply = match self.responder.reply_detailed(messages, cancel_rx).await {
@@ -674,17 +695,7 @@ impl ConversationCoordinator {
                         ConversationError::Cancelled => TurnStatus::Cancelled,
                         _ => TurnStatus::Failed,
                     };
-                    let _ = store.finish_assistant_turn(
-                        assistant_turn.id,
-                        fail_status,
-                        "",
-                        0,
-                        0,
-                        0,
-                        None,
-                        0.0,
-                        Utc::now(),
-                    );
+                    finalize_failed_turn(store, assistant_turn.id, fail_status);
                 }
                 return Err(err);
             }
@@ -843,6 +854,20 @@ struct DurablePromptContext<'a> {
 
 const ROLLING_SUMMARY_TRIGGER_TURNS: usize = 24;
 const ROLLING_SUMMARY_RECENT_WINDOW: usize = 12;
+
+fn finalize_failed_turn(store: &SessionStore, assistant_turn_id: RecordId, status: TurnStatus) {
+    let _ = store.finish_assistant_turn(
+        assistant_turn_id,
+        status,
+        "",
+        0,
+        0,
+        0,
+        None,
+        0.0,
+        Utc::now(),
+    );
+}
 
 fn maybe_record_rolling_summary(
     store: &SessionStore,

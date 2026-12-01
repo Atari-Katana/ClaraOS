@@ -364,6 +364,7 @@ pub struct ClaraRuntime {
     cancellations: Arc<CancellationRegistry>,
     shutdown_tx: watch::Sender<bool>,
     worker_handle: AsyncMutex<Option<JoinHandle<()>>>,
+    chat_handles: StdMutex<Vec<JoinHandle<()>>>,
     events: StdMutex<EventLog>,
     event_tx: broadcast::Sender<RuntimeEventEnvelope>,
     degraded_subsystems: Vec<String>,
@@ -541,6 +542,7 @@ impl ClaraRuntime {
             cancellations: Arc::new(CancellationRegistry::new()),
             shutdown_tx,
             worker_handle: AsyncMutex::new(worker_handle),
+            chat_handles: StdMutex::new(Vec::new()),
             events: StdMutex::new(EventLog::new()),
             event_tx,
             degraded_subsystems,
@@ -878,16 +880,16 @@ impl ClaraRuntime {
             }
         };
 
-        // Always persist the user turn before dispatching inference.
-        let user_turn = self
-            .sessions
-            .submit_user_turn(session.id, &request_id, content, now)?;
-
         let Some(ref scheduler) = self.scheduler else {
             return Err(RuntimeError::Unavailable(
                 "inference scheduler is not available".to_string(),
             ));
         };
+
+        // Always persist the user turn before dispatching inference.
+        let user_turn = self
+            .sessions
+            .submit_user_turn(session.id, &request_id, content, now)?;
 
         let cfg = self.config();
         let model_name = cfg
@@ -942,7 +944,7 @@ impl ClaraRuntime {
         let user_turn_id = user_turn.id;
         let assistant_turn_id = assistant_turn.id;
 
-        tokio::spawn(async move {
+        let chat_handle = tokio::spawn(async move {
             let (delta_tx, mut delta_rx) = mpsc::channel::<String>(64);
             let req = GenerateRequest {
                 model: model_name,
@@ -1087,7 +1089,7 @@ impl ClaraRuntime {
                     });
                 }
                 Err(InferenceError::Cancelled) => {
-                    let _ = runtime.sessions.finish_assistant_turn(
+                    if let Err(err) = runtime.sessions.finish_assistant_turn(
                         assistant_turn_id,
                         TurnStatus::Cancelled,
                         &partial,
@@ -1097,14 +1099,16 @@ impl ClaraRuntime {
                         None,
                         0.0,
                         Utc::now(),
-                    );
+                    ) {
+                        warn!(error = %err, "failed to finalize cancelled assistant turn");
+                    }
                     runtime.emit_event(RuntimeEvent::ChatCancelled {
                         request_id: req_id_clone,
                         partial_content: partial,
                     });
                 }
                 Err(err) => {
-                    let _ = runtime.sessions.finish_assistant_turn(
+                    if let Err(finish_err) = runtime.sessions.finish_assistant_turn(
                         assistant_turn_id,
                         TurnStatus::Failed,
                         &partial,
@@ -1114,7 +1118,9 @@ impl ClaraRuntime {
                         None,
                         0.0,
                         Utc::now(),
-                    );
+                    ) {
+                        warn!(error = %finish_err, "failed to finalize failed assistant turn");
+                    }
                     runtime.emit_event(RuntimeEvent::ChatFailed {
                         request_id: req_id_clone,
                         error: err.to_string(),
@@ -1123,6 +1129,15 @@ impl ClaraRuntime {
                 }
             }
         });
+
+        {
+            let mut handles = self
+                .chat_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            handles.retain(|h| !h.is_finished());
+            handles.push(chat_handle);
+        }
 
         Ok(ChatDispatch {
             session_id: session.id,
@@ -1160,11 +1175,27 @@ impl ClaraRuntime {
         }
 
         for project in active_projects {
-            let _cancel_rx = self.cancellations.register_project(project.id);
+            let cancel_rx = self.cancellations.register_project(project.id);
+            if *cancel_rx.borrow() {
+                self.cancellations.remove_project(project.id);
+                debug!(
+                    project_id = %project.id,
+                    "project cancelled before step; skipping"
+                );
+                continue;
+            }
             let step_res =
                 self.projects
                     .step_project_governed(project.id, &self.governor, Utc::now());
+            let cancelled = *cancel_rx.borrow();
             self.cancellations.remove_project(project.id);
+            if cancelled {
+                debug!(
+                    project_id = %project.id,
+                    "project cancelled during step; skipping"
+                );
+                continue;
+            }
 
             match step_res {
                 Ok(updated) => {
@@ -1258,11 +1289,37 @@ impl ClaraRuntime {
             let mut guard = self.worker_handle.lock().await;
             guard.take()
         };
-        if let Some(h) = handle {
-            match tokio::time::timeout(Duration::from_secs(5), h).await {
+        if let Some(mut h) = handle {
+            match tokio::time::timeout(Duration::from_secs(5), &mut h).await {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => warn!(error = %err, "scheduler worker join error"),
-                Err(_) => warn!("scheduler worker did not exit within 5s"),
+                Err(_) => {
+                    warn!("scheduler worker did not exit within 5s; aborting");
+                    h.abort();
+                }
+            }
+        }
+
+        let chat_handles = {
+            let mut guard = self
+                .chat_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(|h| !h.is_finished());
+            std::mem::take(&mut *guard)
+        };
+        for mut h in chat_handles {
+            match tokio::time::timeout(Duration::from_secs(5), &mut h).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if !err.is_cancelled() {
+                        warn!(error = %err, "chat task join error");
+                    }
+                }
+                Err(_) => {
+                    warn!("chat task did not exit within 5s; aborting");
+                    h.abort();
+                }
             }
         }
 

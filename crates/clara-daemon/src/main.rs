@@ -12,7 +12,7 @@ use clara_governor::GovernorStore;
 use clara_inference::LlamaCppConfig;
 use clara_sandbox::SandboxPolicy;
 use tokio::sync::watch;
-use tracing::error;
+use tracing::{error, warn};
 
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
@@ -267,11 +267,19 @@ fn overlay_latest_applied_snapshot(snap: &mut TunableSnapshot, db_path: &Path) {
     if !db_path.exists() {
         return;
     }
-    let Ok(store) = AutotunerStore::open(db_path) else {
-        return;
+    let store = match AutotunerStore::open(db_path) {
+        Ok(store) => store,
+        Err(err) => {
+            warn!(path = %db_path.display(), error = %err, "failed to open autotuner store for snapshot overlay");
+            return;
+        }
     };
-    let Ok(trials) = store.list_trials(10_000) else {
-        return;
+    let trials = match store.list_trials(10_000) {
+        Ok(trials) => trials,
+        Err(err) => {
+            warn!(path = %db_path.display(), error = %err, "failed to list autotuner trials for snapshot overlay");
+            return;
+        }
     };
     if let Some(latest) = trials
         .into_iter()

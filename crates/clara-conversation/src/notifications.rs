@@ -33,7 +33,7 @@ pub struct NotificationDispatcher {
 impl NotificationDispatcher {
     /// Open or create a durable `NotificationDispatcher` at `db_path`.
     pub fn open(db_path: &Path, quiet_hours: QuietHours, min_interval_secs: i64) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
+        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| ClaraError::Io {
                 path: parent.display().to_string(),
                 source,
@@ -138,6 +138,10 @@ impl NotificationDispatcher {
             return Ok(None);
         };
 
+        let id = uuid::Uuid::parse_str(&id_s)
+            .map(RecordId)
+            .map_err(|e| ClaraError::Validation(format!("invalid notification id '{id_s}': {e}")))?;
+
         tx.execute(
             "UPDATE notifications SET delivered_at = ?1 WHERE id = ?2",
             params![now.to_rfc3339(), id_s],
@@ -145,7 +149,7 @@ impl NotificationDispatcher {
         tx.commit()?;
 
         Ok(Some(SpontaneousNotice {
-            id: RecordId(uuid::Uuid::parse_str(&id_s).unwrap_or_default()),
+            id,
             idempotency_key: idem,
             title,
             body,

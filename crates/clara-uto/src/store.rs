@@ -107,6 +107,7 @@ impl TemporalStore {
                 project_id TEXT REFERENCES uto_projects(id) ON DELETE SET NULL
             );
             CREATE INDEX IF NOT EXISTS idx_uto_tasks_status ON uto_tasks(status);
+            CREATE INDEX IF NOT EXISTS idx_uto_tasks_project_id ON uto_tasks(project_id);
 
             CREATE TABLE IF NOT EXISTS uto_calendar_events (
                 id TEXT PRIMARY KEY,

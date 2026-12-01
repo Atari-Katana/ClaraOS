@@ -679,6 +679,15 @@ impl RuntimeHandle {
     }
 }
 
+const MAX_RUNTIME_EVENT_QUEUE_LEN: usize = 1024;
+
+fn push_runtime_event(queue: &mut VecDeque<RuntimeEventEnvelope>, env: RuntimeEventEnvelope) {
+    while queue.len() >= MAX_RUNTIME_EVENT_QUEUE_LEN {
+        queue.pop_front();
+    }
+    queue.push_back(env);
+}
+
 fn spawn_runtime_event_reader(
     runtime: RuntimeHandle,
     queue: Arc<StdMutex<VecDeque<RuntimeEventEnvelope>>>,
@@ -693,10 +702,11 @@ fn spawn_runtime_event_reader(
                 for env in rt.events_since(last_seq) {
                     if env.seq > last_seq {
                         last_seq = env.seq;
-                        queue
+                        let mut guard = queue
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push_back(env);
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        push_runtime_event(&mut guard, env);
+                        drop(guard);
                         notify.notify_one();
                     }
                 }
@@ -712,10 +722,11 @@ fn spawn_runtime_event_reader(
                             Ok(env) => {
                                 if env.seq > last_seq {
                                     last_seq = env.seq;
-                                    queue
+                                    let mut guard = queue
                                         .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .push_back(env);
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    push_runtime_event(&mut guard, env);
+                                    drop(guard);
                                     notify.notify_one();
                                 }
                             }
@@ -727,9 +738,10 @@ fn spawn_runtime_event_reader(
                                 for env in missed {
                                     if env.seq > last_seq {
                                         last_seq = env.seq;
-                                        guard.push_back(env);
+                                        push_runtime_event(&mut guard, env);
                                     }
                                 }
+                                drop(guard);
                                 notify.notify_one();
                             }
                             Err(broadcast::error::RecvError::Closed) => break,
@@ -790,10 +802,11 @@ async fn run_remote_event_reader(
                     Ok(Some(env)) => {
                         if env.seq > last_seq {
                             last_seq = env.seq;
-                            queue
+                            let mut guard = queue
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push_back(env);
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            push_runtime_event(&mut guard, env);
+                            drop(guard);
                             notify.notify_one();
                         }
                     }
@@ -826,6 +839,7 @@ fn spawn_event_forwarder(
     evt_tx: mpsc::Sender<BackendEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
     durable_to_request_id: Arc<StdMutex<HashMap<String, u64>>>,
+    request_id_to_durable: Arc<StdMutex<HashMap<u64, String>>>,
 ) -> tokio::task::JoinHandle<()> {
     let queue: Arc<StdMutex<VecDeque<RuntimeEventEnvelope>>> =
         Arc::new(StdMutex::new(VecDeque::new()));
@@ -853,6 +867,7 @@ fn spawn_event_forwarder(
                     &mut token_counts,
                     &mut streamed_lens,
                     &durable_to_request_id,
+                    &request_id_to_durable,
                     &paths,
                     &core_config,
                 ) {
@@ -880,17 +895,29 @@ fn spawn_event_forwarder(
 
 fn resolve_request_id(
     durable_to_request_id: &StdMutex<HashMap<String, u64>>,
+    request_id_to_durable: &StdMutex<HashMap<u64, String>>,
     durable_id: &str,
     remove: bool,
 ) -> Option<u64> {
-    let mut guard = durable_to_request_id
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let req_id = {
+        let mut guard = durable_to_request_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if remove {
+            guard.remove(durable_id)
+        } else {
+            guard.get(durable_id).copied()
+        }
+    };
     if remove {
-        guard.remove(durable_id)
-    } else {
-        guard.get(durable_id).copied()
+        if let Some(id) = req_id {
+            request_id_to_durable
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+        }
     }
+    req_id
 }
 
 fn translate_runtime_event(
@@ -898,6 +925,7 @@ fn translate_runtime_event(
     token_counts: &mut HashMap<u64, usize>,
     streamed_lens: &mut HashMap<u64, usize>,
     durable_to_request_id: &StdMutex<HashMap<String, u64>>,
+    request_id_to_durable: &StdMutex<HashMap<u64, String>>,
     _paths: &ClaraPaths,
     core_config: &ClaraConfig,
 ) -> Vec<BackendEvent> {
@@ -906,7 +934,12 @@ fn translate_runtime_event(
             vec![status_to_health_event(&status, core_config, None)]
         }
         RuntimeEvent::ChatDelta { request_id, delta } => {
-            let Some(req_id) = resolve_request_id(durable_to_request_id, &request_id, false) else {
+            let Some(req_id) = resolve_request_id(
+                durable_to_request_id,
+                request_id_to_durable,
+                &request_id,
+                false,
+            ) else {
                 return Vec::new();
             };
             let count = token_counts.entry(req_id).or_insert(0);
@@ -928,7 +961,12 @@ fn translate_runtime_event(
             completion_tokens,
             ..
         } => {
-            let Some(req_id) = resolve_request_id(durable_to_request_id, &request_id, true) else {
+            let Some(req_id) = resolve_request_id(
+                durable_to_request_id,
+                request_id_to_durable,
+                &request_id,
+                true,
+            ) else {
                 return Vec::new();
             };
             let count = token_counts.remove(&req_id).unwrap_or(0);
@@ -957,7 +995,12 @@ fn translate_runtime_event(
             request_id,
             partial_content,
         } => {
-            let Some(req_id) = resolve_request_id(durable_to_request_id, &request_id, true) else {
+            let Some(req_id) = resolve_request_id(
+                durable_to_request_id,
+                request_id_to_durable,
+                &request_id,
+                true,
+            ) else {
                 return Vec::new();
             };
             streamed_lens.remove(&req_id);
@@ -974,7 +1017,12 @@ fn translate_runtime_event(
             error,
             partial_content,
         } => {
-            let Some(req_id) = resolve_request_id(durable_to_request_id, &request_id, true) else {
+            let Some(req_id) = resolve_request_id(
+                durable_to_request_id,
+                request_id_to_durable,
+                &request_id,
+                true,
+            ) else {
                 return Vec::new();
             };
             streamed_lens.remove(&req_id);
@@ -1226,7 +1274,7 @@ async fn run_backend_loop_with_backend(
 
     let governor = GovernorStore::open(&paths.data_dir.join("governor.sqlite3"))
         .ok()
-        .map(|s| AutonomyGovernor::new(Arc::new(s)));
+        .map(|s| Arc::new(AutonomyGovernor::new(Arc::new(s))));
     let memory = MemoryEngine::open(
         &paths.data_dir.join("memory.sqlite3"),
         Arc::new(LexicalHashEmbedder::default()),
@@ -1266,7 +1314,8 @@ async fn run_backend_loop_with_backend(
     let request_nonce = Uuid::now_v7().to_string();
     let durable_to_request_id: Arc<StdMutex<HashMap<String, u64>>> =
         Arc::new(StdMutex::new(HashMap::new()));
-    let mut request_id_to_durable: HashMap<u64, String> = HashMap::new();
+    let request_id_to_durable: Arc<StdMutex<HashMap<u64, String>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
 
     let (fwd_shutdown_tx, fwd_shutdown_rx) = watch::channel(false);
     let event_forwarder = spawn_event_forwarder(
@@ -1276,16 +1325,24 @@ async fn run_backend_loop_with_backend(
         evt_tx.clone(),
         fwd_shutdown_rx,
         Arc::clone(&durable_to_request_id),
+        Arc::clone(&request_id_to_durable),
     );
 
-    let mut last_activity_summary = "Autonomy standing by while ClaraOS is open.".to_string();
+    let last_activity_summary = Arc::new(StdMutex::new(
+        "Autonomy standing by while ClaraOS is open.".to_string(),
+    ));
+    let mut step_projects_task: Option<tokio::task::JoinHandle<()>> = None;
 
     // Initial startup sync: restore latest session, emit health, resources, and autonomy snapshot.
     emit_session_restored(&runtime, &evt_tx).await;
     emit_health(&runtime, &core_config, &evt_tx).await;
     let mut resource_probe = Some(spawn_resource_probe(evt_tx.clone()));
+    let initial_summary = last_activity_summary
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let snapshot =
-        build_autonomy_snapshot(&runtime, &paths, governor.as_ref(), &last_activity_summary).await;
+        build_autonomy_snapshot(&runtime, &paths, governor.as_deref(), &initial_summary).await;
     let _ = evt_tx.send(snapshot).await;
 
     let mut autonomy_tick = tokio::time::interval(Duration::from_secs(10));
@@ -1326,22 +1383,36 @@ async fn run_backend_loop_with_backend(
                         }
                     }
                 }
-                if core_config.autonomy.enabled {
-                    if let Ok(RuntimePayload::ProjectStepped {
-                        advanced_project_id: Some(_),
-                        summary,
-                    }) = runtime.call(RuntimeOp::StepProjects).await
-                    {
-                        last_activity_summary = summary;
-                        let snap = build_autonomy_snapshot(
-                            &runtime,
-                            &paths,
-                            governor.as_ref(),
-                            &last_activity_summary,
-                        )
-                        .await;
-                        let _ = evt_tx.send(snap).await;
-                    }
+                if core_config.autonomy.enabled
+                    && step_projects_task
+                        .as_ref()
+                        .is_none_or(tokio::task::JoinHandle::is_finished)
+                {
+                    let runtime = runtime.clone();
+                    let paths = paths.clone();
+                    let governor = governor.clone();
+                    let evt_tx = evt_tx.clone();
+                    let last_activity_summary = Arc::clone(&last_activity_summary);
+                    step_projects_task = Some(tokio::spawn(async move {
+                        if let Ok(RuntimePayload::ProjectStepped {
+                            advanced_project_id: Some(_),
+                            summary,
+                        }) = runtime.call(RuntimeOp::StepProjects).await
+                        {
+                            *last_activity_summary
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                summary.clone();
+                            let snap = build_autonomy_snapshot(
+                                &runtime,
+                                &paths,
+                                governor.as_deref(),
+                                &summary,
+                            )
+                            .await;
+                            let _ = evt_tx.send(snap).await;
+                        }
+                    }));
                 }
                 continue;
             }
@@ -1375,11 +1446,15 @@ async fn run_backend_loop_with_backend(
                     tracing::warn!(error = %err, "failed to forward configuration to runtime");
                 }
                 emit_health(&runtime, &core_config, &evt_tx).await;
+                let summary = last_activity_summary
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let snap = build_autonomy_snapshot(
                     &runtime,
                     &paths,
-                    governor.as_ref(),
-                    &last_activity_summary,
+                    governor.as_deref(),
+                    &summary,
                 )
                 .await;
                 let _ = evt_tx.send(snap).await;
@@ -1414,10 +1489,10 @@ async fn run_backend_loop_with_backend(
             }
             BackendCommand::SetAutonomyState(state) => {
                 if let Some(ref gov) = governor {
-                    if let Err(err) = gov.set_control_state(state, Utc::now()) {
-                        last_activity_summary = format!("Failed to update autonomy state: {err}");
+                    let msg = if let Err(err) = gov.set_control_state(state, Utc::now()) {
+                        format!("Failed to update autonomy state: {err}")
                     } else {
-                        last_activity_summary = match state {
+                        match state {
                             AutonomyControlState::Enabled => {
                                 "Autonomy enabled (runs while ClaraOS is open).".to_string()
                             }
@@ -1425,16 +1500,18 @@ async fn run_backend_loop_with_backend(
                             AutonomyControlState::Stopped => {
                                 "Autonomy stopped by user.".to_string()
                             }
-                        };
-                    }
+                        }
+                    };
+                    *last_activity_summary
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = msg;
                 }
-                let snap = build_autonomy_snapshot(
-                    &runtime,
-                    &paths,
-                    governor.as_ref(),
-                    &last_activity_summary,
-                )
-                .await;
+                let summary = last_activity_summary
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let snap =
+                    build_autonomy_snapshot(&runtime, &paths, governor.as_deref(), &summary).await;
                 let _ = evt_tx.send(snap).await;
             }
             BackendCommand::DecideApproval {
@@ -1442,27 +1519,28 @@ async fn run_backend_loop_with_backend(
                 approve,
             } => {
                 if let Some(ref gov) = governor {
-                    match gov.decide_approval(&approval_id, approve, "David", Utc::now()) {
+                    let msg = match gov.decide_approval(&approval_id, approve, "David", Utc::now())
+                    {
                         Ok(rec) => {
                             let verb = if approve { "Approved" } else { "Declined" };
-                            last_activity_summary = format!("{verb} request: {}", rec.purpose);
+                            format!("{verb} request: {}", rec.purpose)
                         }
-                        Err(err) => {
-                            last_activity_summary = format!("Approval decision failed: {err}");
-                        }
-                    }
+                        Err(err) => format!("Approval decision failed: {err}"),
+                    };
+                    *last_activity_summary
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = msg;
                 }
-                let snap = build_autonomy_snapshot(
-                    &runtime,
-                    &paths,
-                    governor.as_ref(),
-                    &last_activity_summary,
-                )
-                .await;
+                let summary = last_activity_summary
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let snap =
+                    build_autonomy_snapshot(&runtime, &paths, governor.as_deref(), &summary).await;
                 let _ = evt_tx.send(snap).await;
             }
             BackendCommand::StopProject(project_id) => {
-                match Uuid::parse_str(&project_id) {
+                let msg = match Uuid::parse_str(&project_id) {
                     Ok(uuid) => {
                         let pid = RecordId(uuid);
                         match runtime
@@ -1472,67 +1550,51 @@ async fn run_backend_loop_with_backend(
                             })
                             .await
                         {
-                            Ok(_) => {
-                                last_activity_summary = format!("Stopped project {project_id}");
-                            }
+                            Ok(_) => format!("Stopped project {project_id}"),
                             Err(err) => {
-                                last_activity_summary =
-                                    format!("Warning: failed to stop project {project_id}: {err}");
+                                format!("Warning: failed to stop project {project_id}: {err}")
                             }
                         }
                     }
-                    Err(err) => {
-                        last_activity_summary = format!("Invalid project ID '{project_id}': {err}");
-                    }
-                }
-                let snap = build_autonomy_snapshot(
-                    &runtime,
-                    &paths,
-                    governor.as_ref(),
-                    &last_activity_summary,
-                )
-                .await;
+                    Err(err) => format!("Invalid project ID '{project_id}': {err}"),
+                };
+                *last_activity_summary
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = msg.clone();
+                let snap =
+                    build_autonomy_snapshot(&runtime, &paths, governor.as_deref(), &msg).await;
                 let _ = evt_tx.send(snap).await;
             }
             BackendCommand::ResumeProject(project_id) => {
-                match Uuid::parse_str(&project_id) {
+                let msg = match Uuid::parse_str(&project_id) {
                     Ok(uuid) => {
                         let pid = RecordId(uuid);
                         match runtime
                             .call(RuntimeOp::ResumeProject { project_id: pid })
                             .await
                         {
-                            Ok(_) => {
-                                last_activity_summary = format!("Resumed project {project_id}");
-                            }
+                            Ok(_) => format!("Resumed project {project_id}"),
                             Err(err) => {
-                                last_activity_summary = format!(
-                                    "Warning: failed to resume project {project_id}: {err}"
-                                );
+                                format!("Warning: failed to resume project {project_id}: {err}")
                             }
                         }
                     }
-                    Err(err) => {
-                        last_activity_summary = format!("Invalid project ID '{project_id}': {err}");
-                    }
-                }
-                let snap = build_autonomy_snapshot(
-                    &runtime,
-                    &paths,
-                    governor.as_ref(),
-                    &last_activity_summary,
-                )
-                .await;
+                    Err(err) => format!("Invalid project ID '{project_id}': {err}"),
+                };
+                *last_activity_summary
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = msg.clone();
+                let snap =
+                    build_autonomy_snapshot(&runtime, &paths, governor.as_deref(), &msg).await;
                 let _ = evt_tx.send(snap).await;
             }
             BackendCommand::RefreshAutonomy => {
-                let snap = build_autonomy_snapshot(
-                    &runtime,
-                    &paths,
-                    governor.as_ref(),
-                    &last_activity_summary,
-                )
-                .await;
+                let summary = last_activity_summary
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let snap =
+                    build_autonomy_snapshot(&runtime, &paths, governor.as_deref(), &summary).await;
                 let _ = evt_tx.send(snap).await;
             }
             BackendCommand::ToggleEmergencyStop => {
@@ -1565,6 +1627,8 @@ async fn run_backend_loop_with_backend(
             }
             BackendCommand::CancelChat { request_id } => {
                 let durable_id = request_id_to_durable
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&request_id)
                     .cloned()
                     .unwrap_or_else(|| format!("{request_nonce}:{request_id}"));
@@ -1585,7 +1649,10 @@ async fn run_backend_loop_with_backend(
             } => {
                 let durable_id =
                     durable_request_id.unwrap_or_else(|| format!("{request_nonce}:{request_id}"));
-                request_id_to_durable.insert(request_id, durable_id.clone());
+                request_id_to_durable
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(request_id, durable_id.clone());
                 durable_to_request_id
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1601,7 +1668,10 @@ async fn run_backend_loop_with_backend(
                     })
                     .await
                 {
-                    request_id_to_durable.remove(&request_id);
+                    request_id_to_durable
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&request_id);
                     durable_to_request_id
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1947,6 +2017,9 @@ async fn run_backend_loop_with_backend(
     if let Some(task) = library_scan_task.take() {
         task.abort();
     }
+    if let Some(task) = step_projects_task.take() {
+        task.abort();
+    }
     runtime.shutdown_if_in_process().await;
 }
 
@@ -2089,6 +2162,18 @@ fn spawn_diagnostic_run(
             Ok(mut record) => {
                 if let Ok(mut map) = run_id_map.lock() {
                     map.insert(ui_run_id.clone(), record.run_id.clone());
+                    // Keep recent run mappings bounded to match UI/store history (50).
+                    while map.len() > 50 {
+                        let Some(oldest_key) = map
+                            .keys()
+                            .filter(|k| *k != &ui_run_id)
+                            .min()
+                            .cloned()
+                        else {
+                            break;
+                        };
+                        map.remove(&oldest_key);
+                    }
                 }
                 record.run_id = ui_run_id;
                 let _ = evt_tx
@@ -2096,6 +2181,9 @@ fn spawn_diagnostic_run(
                     .await;
             }
             Err(err) => {
+                if let Ok(mut map) = run_id_map.lock() {
+                    map.remove(&ui_run_id);
+                }
                 let _ = evt_tx
                     .send(BackendEvent::DiagnosticsFailed {
                         run_id: Some(ui_run_id),

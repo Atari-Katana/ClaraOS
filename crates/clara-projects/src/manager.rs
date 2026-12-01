@@ -191,7 +191,9 @@ impl ProjectManager {
                 project_id TEXT NOT NULL REFERENCES managed_projects(id) ON DELETE CASCADE,
                 path TEXT NOT NULL,
                 created_at TEXT NOT NULL
-            );",
+            );
+            CREATE INDEX IF NOT EXISTS idx_project_task_nodes_project_id ON project_task_nodes(project_id);
+            CREATE INDEX IF NOT EXISTS idx_project_artifacts_project_id ON project_artifacts(project_id);",
         )?;
 
         Self::migrate_managed_projects_columns(&conn)?;
@@ -281,7 +283,8 @@ impl ProjectManager {
                 artifact_path TEXT,
                 started_at TEXT NOT NULL,
                 ended_at TEXT
-            );",
+            );
+            CREATE INDEX IF NOT EXISTS idx_project_action_ledger_project_task ON project_action_ledger(project_id, task_id);",
         )?;
 
         let mut node_cols = HashSet::new();

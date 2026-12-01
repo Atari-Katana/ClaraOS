@@ -52,7 +52,7 @@ command -v cargo >/dev/null 2>&1 || {
     echo "✗ 'cargo' not found in PATH." >&2
     exit 1
 }
-rustup toolchain list | grep -q '^nightly' || {
+grep -q '^nightly' <<<"$(rustup toolchain list)" || {
     echo "✗ Rust nightly toolchain is required for clara-gpui (install with: rustup toolchain install nightly)." >&2
     exit 1
 }

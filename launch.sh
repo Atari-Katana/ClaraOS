@@ -367,13 +367,12 @@ cleanup() {
     if [[ -n "$DAEMON_PID" ]] && kill -0 "$DAEMON_PID" 2>/dev/null; then
         printf "\n%sStopping clara-os daemon (PID %s)...%s\n" "${C_DIM}" "$DAEMON_PID" "${C_RESET}"
         stop_pid "$DAEMON_PID"
-        rm -f "${PID_DIR}/clara-os.pid"
     fi
     if [[ -n "$LLAMA_SERVER_PID" ]] && kill -0 "$LLAMA_SERVER_PID" 2>/dev/null; then
         printf "%sStopping llama-server (PID %s)...%s\n" "${C_DIM}" "$LLAMA_SERVER_PID" "${C_RESET}"
         stop_pid "$LLAMA_SERVER_PID"
-        rm -f "${PID_DIR}/llama-server.pid"
     fi
+    rm -f "${PID_DIR}/clara-os.pid" "${PID_DIR}/llama-server.pid"
 }
 trap cleanup EXIT INT TERM
 
@@ -388,8 +387,13 @@ if [[ -z "${LLAMA_SERVER_URL:-}" ]]; then
         export LLAMA_SERVER_URL="http://${LLAMA_SERVER_BIND_ADDR}"
     elif [[ -n "${MAIN_MODEL_PATH:-}" && -f "${MAIN_MODEL_PATH:-}" ]]; then
         info "Starting llama-server inference engine (logs -> ${LLAMA_SERVER_LOG})..."
-        LLAMA_HOST="${LLAMA_SERVER_BIND_ADDR%:*}"
-        LLAMA_PORT="${LLAMA_SERVER_BIND_ADDR##*:}"
+        if [[ "$LLAMA_SERVER_BIND_ADDR" == *:* ]]; then
+            LLAMA_HOST="${LLAMA_SERVER_BIND_ADDR%:*}"
+            LLAMA_PORT="${LLAMA_SERVER_BIND_ADDR##*:}"
+        else
+            LLAMA_HOST="$LLAMA_SERVER_BIND_ADDR"
+            LLAMA_PORT="8080"
+        fi
         LLAMA_ARGS=(
             -m "$MAIN_MODEL_PATH"
             --host "$LLAMA_HOST"

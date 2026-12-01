@@ -24,7 +24,7 @@ use crate::types::{
     ChatTokenCount, EngineHealth, EngineTelemetry, GenerateRequest, GenerateResponse,
     InferenceBackend, MemoryTelemetry, TokenCountMethod, TokenDelta, TokenUsage,
 };
-use crate::vram::{ModelCategory, VramBudgetTracker, VramEvictionHandler};
+use crate::vram::{EvictionAction, ModelCategory, VramBudgetTracker, VramEvictionHandler};
 
 /// Configuration for launching or connecting to `llama-server`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,6 +321,7 @@ struct TokenizeResponse {
 /// Primary `llama.cpp` (`llama-server`) inference backend.
 pub struct LlamaCppBackend {
     config: Mutex<LlamaCppConfig>,
+    max_ctx: usize,
     child: Mutex<Option<Child>>,
     http: reqwest::Client,
     base_url: Mutex<String>,
@@ -331,13 +332,30 @@ pub struct LlamaCppBackend {
     estimated_vram_mib: u64,
 }
 
+struct NoEvictionHandler;
+
+impl VramEvictionHandler for NoEvictionHandler {
+    fn execute_eviction<'a>(
+        &'a self,
+        _action: &'a EvictionAction,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async {
+            Err(InferenceError::Process(
+                "VRAM eviction required but no eviction handler is configured".to_string(),
+            ))
+        })
+    }
+}
+
 impl LlamaCppBackend {
     /// Create a backend handle without starting `llama-server` yet.
     #[must_use]
     pub fn new(config: LlamaCppConfig) -> Self {
         let base_url = format!("http://{}", config.bind_addr);
+        let max_ctx = config.max_ctx;
         Self {
             config: Mutex::new(config),
+            max_ctx,
             child: Mutex::new(None),
             http: build_http_client(),
             base_url: Mutex::new(base_url),
@@ -379,6 +397,7 @@ impl LlamaCppBackend {
         };
         Self {
             config: Mutex::new(cfg),
+            max_ctx,
             child: Mutex::new(None),
             http: build_http_client(),
             base_url: Mutex::new(url),
@@ -453,22 +472,29 @@ impl LlamaCppBackend {
         if self.external {
             return Ok(0.0);
         }
-        if let (Some(ref tracker), Some(ref handler)) = (&self.vram_tracker, &self.eviction_handler) {
+        if let Some(ref tracker) = self.vram_tracker {
             if self.estimated_vram_mib > 0 {
+                let fallback = NoEvictionHandler;
+                let handler: &dyn VramEvictionHandler = match self.eviction_handler {
+                    Some(ref h) => h.as_ref(),
+                    None => &fallback,
+                };
                 let _ = tracker
                     .ensure_capacity_and_reserve(
                         &self.vram_allocation_id,
                         ModelCategory::Llm,
                         self.estimated_vram_mib,
                         false,
-                        handler.as_ref(),
+                        handler,
                     )
                     .await?;
             }
         }
         let cfg = self.config.lock().await.clone();
-        std::fs::create_dir_all(&cfg.data_dir)
-            .map_err(|e| InferenceError::Process(format!("create data_dir failed: {e}")))?;
+        if let Err(e) = std::fs::create_dir_all(&cfg.data_dir) {
+            self.release_vram_reservation();
+            return Err(InferenceError::Process(format!("create data_dir failed: {e}")));
+        }
 
         let (host, port) = split_host_port(&cfg.bind_addr);
         let mut cmd = Command::new(&cfg.binary_path);
@@ -548,9 +574,15 @@ impl LlamaCppBackend {
         }
 
         let started = Instant::now();
-        let child = cmd
-            .spawn()
-            .map_err(|e| InferenceError::Process(format!("failed to spawn llama-server: {e}")))?;
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                self.release_vram_reservation();
+                return Err(InferenceError::Process(format!(
+                    "failed to spawn llama-server: {e}"
+                )));
+            }
+        };
 
         *self.child.lock().await = Some(child);
         *self.base_url.lock().await = format!("http://{}", cfg.bind_addr);
@@ -580,6 +612,7 @@ impl LlamaCppBackend {
                 if let Some(ref mut ch) = *guard {
                     if let Ok(Some(status)) = ch.try_wait() {
                         *guard = None;
+                        self.release_vram_reservation();
                         return Err(InferenceError::Process(format!(
                             "llama-server exited prematurely with {status}"
                         )));
@@ -587,6 +620,12 @@ impl LlamaCppBackend {
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn release_vram_reservation(&self) {
+        if let Some(ref tracker) = self.vram_tracker {
+            let _ = tracker.release(&self.vram_allocation_id);
         }
     }
 
@@ -598,9 +637,7 @@ impl LlamaCppBackend {
             let _ = child.wait().await;
             info!("llama-server unloaded and process reaped");
         }
-        if let Some(ref tracker) = self.vram_tracker {
-            let _ = tracker.release(&self.vram_allocation_id);
-        }
+        self.release_vram_reservation();
         Ok(())
     }
 
@@ -1213,11 +1250,7 @@ impl InferenceBackend for LlamaCppBackend {
     }
 
     fn context_window(&self) -> crate::types::ContextWindowInfo {
-        let max_context_tokens = self
-            .config
-            .try_lock()
-            .map(|cfg| cfg.max_ctx)
-            .unwrap_or(4096);
+        let max_context_tokens = self.max_ctx;
         crate::types::ContextWindowInfo {
             max_context_tokens,
             reserved_output_tokens: 512.min(max_context_tokens / 4),
@@ -1356,5 +1389,37 @@ mod tests {
         assert_eq!(telem.kv_free_pages, 1);
         assert_eq!(telem.radix_cached_pages, 0);
         assert!((telem.kv_utilization_ratio - 0.5).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn start_releases_vram_reservation_on_spawn_failure() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "clara-llamacpp-spawn-fail-{}",
+            std::process::id()
+        ));
+        let mut cfg = LlamaCppConfig::isolated(&temp_dir, None, 8192).unwrap();
+        cfg.binary_path = temp_dir.join("nonexistent-llama-server");
+
+        let tracker = std::sync::Arc::new(VramBudgetTracker::new(8192, 512));
+        let backend =
+            LlamaCppBackend::new(cfg).with_vram_tracker(tracker.clone(), "llm-test", 2048);
+
+        let err = backend.start().await.unwrap_err();
+        assert!(
+            matches!(err, InferenceError::Process(_)),
+            "expected spawn failure, got: {err:?}"
+        );
+        assert!(!tracker.is_registered("llm-test").unwrap());
+        assert_eq!(tracker.used_mib().unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn context_window_does_not_fallback_when_config_is_locked() {
+        let backend = LlamaCppBackend::connect_existing("http://127.0.0.1:18089", 16384);
+        let _guard = backend.config.lock().await;
+        let info = backend.context_window();
+        assert_eq!(info.max_context_tokens, 16384);
     }
 }

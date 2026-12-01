@@ -1,6 +1,7 @@
 //! Append-only, SHA-256 hash-chained `SQLite` store for the Emergence Observatory.
 
 use std::collections::HashMap;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -17,6 +18,65 @@ use crate::types::{
 };
 
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const PAGE_SIZE: usize = 1000;
+
+struct ChainVerifier {
+    expected_seq: i64,
+    expected_prev: String,
+    count: usize,
+}
+
+impl ChainVerifier {
+    fn new() -> Self {
+        Self {
+            expected_seq: 1,
+            expected_prev: GENESIS_HASH.to_string(),
+            count: 0,
+        }
+    }
+
+    fn verify_batch(&mut self, records: &[ObservationRecord]) -> Result<()> {
+        for rec in records {
+            if rec.seq != self.expected_seq {
+                return Err(ObservatoryError::TamperDetected {
+                    seq: rec.seq,
+                    reason: format!(
+                        "sequence gap: expected {}, got {}",
+                        self.expected_seq, rec.seq
+                    ),
+                });
+            }
+            if rec.prev_hash != self.expected_prev {
+                return Err(ObservatoryError::TamperDetected {
+                    seq: rec.seq,
+                    reason: "prev_hash mismatch".to_string(),
+                });
+            }
+            let actor_json = serde_json::to_string(&rec.actor)?;
+            let recomputed = compute_hash(
+                &rec.prev_hash,
+                rec.seq,
+                &rec.id.to_string(),
+                &rec.recorded_at.to_rfc3339(),
+                rec.origin.as_str(),
+                rec.category.as_str(),
+                &actor_json,
+                &rec.summary,
+                rec.tokens_cost,
+            );
+            if rec.entry_hash != recomputed {
+                return Err(ObservatoryError::TamperDetected {
+                    seq: rec.seq,
+                    reason: "entry_hash mismatch (record modified)".to_string(),
+                });
+            }
+            self.expected_prev.clone_from(&rec.entry_hash);
+            self.expected_seq += 1;
+            self.count += 1;
+        }
+        Ok(())
+    }
+}
 
 /// Independent append-only Observatory store.
 pub struct ObservatoryStore {
@@ -143,47 +203,9 @@ impl ObservatoryStore {
 
     /// Verify the SHA-256 hash chain across all persisted records from `seq = 1`.
     pub fn verify_chain(&self) -> Result<usize> {
-        let records = self.list_all_unbounded()?;
-        Self::verify_chain_records(&records)
-    }
-
-    fn verify_chain_records(records: &[ObservationRecord]) -> Result<usize> {
-        let mut expected_prev = GENESIS_HASH.to_string();
-
-        for (expected_seq, rec) in (1i64..).zip(records.iter()) {
-            if rec.seq != expected_seq {
-                return Err(ObservatoryError::TamperDetected {
-                    seq: rec.seq,
-                    reason: format!("sequence gap: expected {expected_seq}, got {}", rec.seq),
-                });
-            }
-            if rec.prev_hash != expected_prev {
-                return Err(ObservatoryError::TamperDetected {
-                    seq: rec.seq,
-                    reason: "prev_hash mismatch".to_string(),
-                });
-            }
-            let actor_json = serde_json::to_string(&rec.actor)?;
-            let recomputed = compute_hash(
-                &rec.prev_hash,
-                rec.seq,
-                &rec.id.to_string(),
-                &rec.recorded_at.to_rfc3339(),
-                rec.origin.as_str(),
-                rec.category.as_str(),
-                &actor_json,
-                &rec.summary,
-                rec.tokens_cost,
-            );
-            if rec.entry_hash != recomputed {
-                return Err(ObservatoryError::TamperDetected {
-                    seq: rec.seq,
-                    reason: "entry_hash mismatch (record modified)".to_string(),
-                });
-            }
-            expected_prev.clone_from(&rec.entry_hash);
-        }
-        Ok(records.len())
+        let mut verifier = ChainVerifier::new();
+        self.for_each_page(PAGE_SIZE, |page| verifier.verify_batch(&page))?;
+        Ok(verifier.count)
     }
 
     /// Detect repeated identical summaries within `[now - window, now]`.
@@ -218,38 +240,38 @@ impl ObservatoryStore {
 
     /// Reconstruct a longitudinal summary from all persisted records and verify chain integrity.
     pub fn longitudinal_summary(&self) -> Result<LongitudinalSummary> {
-        let records = self.list_all_unbounded()?;
-        let chain_verified = Self::verify_chain_records(&records).is_ok();
-        let mut sum = LongitudinalSummary {
-            total_records: records.len(),
-            chain_verified,
-            ..LongitudinalSummary::default()
-        };
-        for r in records {
-            match r.origin {
-                BehaviorOrigin::AutonomousChoice => sum.autonomous_choices += 1,
-                BehaviorOrigin::EmergentPattern => sum.emergent_patterns += 1,
-                BehaviorOrigin::UserIntervention => sum.user_interventions += 1,
-                _ => {}
+        let mut verifier = ChainVerifier::new();
+        let mut chain_verified = true;
+        let mut sum = LongitudinalSummary::default();
+
+        self.for_each_page(PAGE_SIZE, |page| {
+            if chain_verified && verifier.verify_batch(&page).is_err() {
+                chain_verified = false;
             }
-            match r.category {
-                ObservationCategory::IdlePeriod => sum.idle_periods += 1,
-                ObservationCategory::Failure => sum.failures += 1,
-                _ => {}
+            sum.total_records += page.len();
+            for r in page {
+                match r.origin {
+                    BehaviorOrigin::AutonomousChoice => sum.autonomous_choices += 1,
+                    BehaviorOrigin::EmergentPattern => sum.emergent_patterns += 1,
+                    BehaviorOrigin::UserIntervention => sum.user_interventions += 1,
+                    _ => {}
+                }
+                match r.category {
+                    ObservationCategory::IdlePeriod => sum.idle_periods += 1,
+                    ObservationCategory::Failure => sum.failures += 1,
+                    _ => {}
+                }
+                sum.total_tokens_cost += r.tokens_cost;
             }
-            sum.total_tokens_cost += r.tokens_cost;
-        }
+            Ok(())
+        })?;
+
+        sum.chain_verified = chain_verified;
         Ok(sum)
     }
 
     /// Export chronological records as JSON Lines (`.jsonl`) atomically via a sibling temp file.
     pub fn export_jsonl(&self, dest_path: &Path) -> Result<usize> {
-        let records = self.list_all()?;
-        let mut out = String::new();
-        for r in &records {
-            out.push_str(&serde_json::to_string(r)?);
-            out.push('\n');
-        }
         let parent = dest_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -259,10 +281,42 @@ impl ObservatoryStore {
             .and_then(|n| n.to_str())
             .unwrap_or("export.jsonl");
         let tmp_path = parent.join(format!(".{file_name}.tmp.{}", Uuid::now_v7()));
-        std::fs::write(&tmp_path, out).map_err(|source| ClaraError::Io {
-            path: tmp_path.display().to_string(),
-            source,
-        })?;
+
+        let write_result = (|| -> Result<usize> {
+            let file = std::fs::File::create(&tmp_path).map_err(|source| ClaraError::Io {
+                path: tmp_path.display().to_string(),
+                source,
+            })?;
+            let mut writer = BufWriter::new(file);
+            let mut count = 0usize;
+
+            self.for_each_page(PAGE_SIZE, |page| {
+                for r in &page {
+                    serde_json::to_writer(&mut writer, r)?;
+                    writer.write_all(b"\n").map_err(|source| ClaraError::Io {
+                        path: tmp_path.display().to_string(),
+                        source,
+                    })?;
+                }
+                count += page.len();
+                Ok(())
+            })?;
+
+            writer.flush().map_err(|source| ClaraError::Io {
+                path: tmp_path.display().to_string(),
+                source,
+            })?;
+            Ok(count)
+        })();
+
+        let count = match write_result {
+            Ok(count) => count,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
+
         if let Err(source) = std::fs::rename(&tmp_path, dest_path) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(ObservatoryError::from(ClaraError::Io {
@@ -270,36 +324,47 @@ impl ObservatoryStore {
                 source,
             }));
         }
-        Ok(records.len())
+        Ok(count)
     }
 
     /// List records in chronological `seq ASC` order (bounded to `10_000` entries).
     pub fn list_all(&self) -> Result<Vec<ObservationRecord>> {
-        self.query_records(Some(10_000))
+        self.query_records_page(10_000, 0)
     }
 
-    fn list_all_unbounded(&self) -> Result<Vec<ObservationRecord>> {
-        self.query_records(None)
+    fn for_each_page<F>(&self, page_size: usize, mut f: F) -> Result<()>
+    where
+        F: FnMut(Vec<ObservationRecord>) -> Result<()>,
+    {
+        let mut offset = 0usize;
+        loop {
+            let page = self.query_records_page(page_size, offset)?;
+            if page.is_empty() {
+                break;
+            }
+            let len = page.len();
+            f(page)?;
+            if len < page_size {
+                break;
+            }
+            offset += len;
+        }
+        Ok(())
     }
 
-    fn query_records(&self, limit: Option<usize>) -> Result<Vec<ObservationRecord>> {
+    fn query_records_page(&self, limit: usize, offset: usize) -> Result<Vec<ObservationRecord>> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sql = match limit {
-            Some(n) => format!(
-                "SELECT seq, id, recorded_at, origin, category, actor_json, summary,
-                        tokens_cost, prev_hash, entry_hash
-                 FROM observatory_log ORDER BY seq ASC LIMIT {n}"
-            ),
-            None => "SELECT seq, id, recorded_at, origin, category, actor_json, summary,
-                            tokens_cost, prev_hash, entry_hash
-                     FROM observatory_log ORDER BY seq ASC"
-                .to_string(),
-        };
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |r| {
+        let mut stmt = conn.prepare(
+            "SELECT seq, id, recorded_at, origin, category, actor_json, summary,
+                    tokens_cost, prev_hash, entry_hash
+             FROM observatory_log ORDER BY seq ASC LIMIT ?1 OFFSET ?2",
+        )?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![limit_i64, offset_i64], |r| {
             let seq: i64 = r.get(0)?;
             let id_s: String = r.get(1)?;
             let ts_s: String = r.get(2)?;
@@ -463,5 +528,40 @@ mod tests {
             store.verify_chain(),
             Err(ObservatoryError::TamperDetected { seq: 2, .. })
         ));
+    }
+
+    #[test]
+    fn verify_chain_and_export_jsonl_work_across_multiple_pages() {
+        let store = ObservatoryStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        let total = PAGE_SIZE * 2 + 5;
+
+        for i in 0..total {
+            store
+                .record(NewObservation {
+                    recorded_at: now + Duration::seconds(i64::try_from(i).unwrap()),
+                    origin: BehaviorOrigin::AutonomousChoice,
+                    category: ObservationCategory::Decision,
+                    actor: Actor::Clara,
+                    summary: format!("observation-{i}"),
+                    tokens_cost: 1,
+                })
+                .unwrap();
+        }
+
+        assert_eq!(store.verify_chain().unwrap(), total);
+
+        let sum = store.longitudinal_summary().unwrap();
+        assert_eq!(sum.total_records, total);
+        assert_eq!(sum.autonomous_choices, total);
+        assert_eq!(sum.total_tokens_cost, u64::try_from(total).unwrap());
+        assert!(sum.chain_verified);
+
+        let tmp = TempDir::new().unwrap();
+        let export = tmp.path().join("multi-page.jsonl");
+        assert_eq!(store.export_jsonl(&export).unwrap(), total);
+
+        let contents = std::fs::read_to_string(&export).unwrap();
+        assert_eq!(contents.lines().count(), total);
     }
 }

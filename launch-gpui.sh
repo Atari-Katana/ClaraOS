@@ -98,9 +98,9 @@ if [[ -z "${LLAMA_SERVER_URL:-}" ]]; then
             TARGET_MODEL="${TARGET_MODEL:-unsloth/Qwen3.5-9B-GGUF}"
             DRAFT_MODEL="$(awk -F'=' '/^[[:space:]]*draft_model[[:space:]]*=/{v=$2; sub(/#.*/,"",v); sub(/^[[:space:]]*"/,"",v); sub(/"[[:space:]]*$/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
             DRAFT_MODEL="${DRAFT_MODEL:-unsloth/Qwen3.5-2B-GGUF}"
-            SPEC_ENABLED="$(awk -F'=' '/^[[:space:]]*spec_enabled[[:space:]]*=/{v=$2; sub(/#.*/,"",v); gsub(/[[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
-            SPEC_DEPTH="$(awk -F'=' '/^[[:space:]]*spec_depth[[:space:]]*=/{v=$2; sub(/#.*/,"",v); gsub(/[[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
-            MAX_CTX="$(awk -F'=' '/^[[:space:]]*max_context_tokens[[:space:]]*=/{v=$2; sub(/#.*/,"",v); gsub(/[[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
+            SPEC_ENABLED="$(awk -F'=' '/^[[:space:]]*spec_enabled[[:space:]]*=/{v=$2; sub(/#.*/,"",v); gsub(/["\047[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
+            SPEC_DEPTH="$(awk -F'=' '/^[[:space:]]*spec_depth[[:space:]]*=/{v=$2; sub(/#.*/,"",v); gsub(/["\047[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
+            MAX_CTX="$(awk -F'=' '/^[[:space:]]*max_context_tokens[[:space:]]*=/{v=$2; sub(/#.*/,"",v); gsub(/["\047[:space:]]/,"",v); print v; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
             MAX_CTX="${MAX_CTX:-4096}"
             if [[ "$LLAMA_BIND_ADDR" == *:* ]]; then
                 LLAMA_HOST="${LLAMA_BIND_ADDR%:*}"

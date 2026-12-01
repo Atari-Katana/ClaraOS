@@ -317,6 +317,14 @@ impl BureauRuntime {
         Ok(lines.join("\n"))
     }
 
+    fn prune_handoff_guard(&self, task_id: RecordId) {
+        let mut guards = self
+            .handoff_guards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guards.remove(&task_id);
+    }
+
     fn transition_on_error<T>(
         &self,
         id: RecordId,
@@ -327,6 +335,7 @@ impl BureauRuntime {
             BureauError::Cancelled => {
                 self.store
                     .transition(id, AgentLifecycle::Cancelled, cancel_reason, Utc::now())?;
+                self.prune_handoff_guard(id);
                 Err(BureauError::Cancelled)
             }
             other => {
@@ -336,6 +345,7 @@ impl BureauRuntime {
                     &other.to_string(),
                     Utc::now(),
                 )?;
+                self.prune_handoff_guard(id);
                 Err(other)
             }
         }
@@ -380,6 +390,7 @@ impl BureauRuntime {
                     "deadline exceeded",
                     now,
                 )?;
+                self.prune_handoff_guard(task.spec.id);
                 continue;
             }
             break (now, task);
@@ -400,12 +411,24 @@ impl BureauRuntime {
                 {
                     Ok(res) => res,
                     Err(err) => {
-                        let _ = self.store.delete_checkpoint(id);
+                        if let Err(del_err) = self.store.delete_checkpoint(id) {
+                            tracing::warn!(
+                                task_id = %id,
+                                error = %del_err,
+                                "failed to delete checkpoint after execution error"
+                            );
+                        }
                         return self.transition_on_error(id, err, "cancelled during execution");
                     }
                 };
                 if *cancel_rx.borrow() {
-                    let _ = self.store.delete_checkpoint(id);
+                    if let Err(del_err) = self.store.delete_checkpoint(id) {
+                        tracing::warn!(
+                            task_id = %id,
+                            error = %del_err,
+                            "failed to delete checkpoint after cancellation"
+                        );
+                    }
                     return self.transition_on_error(
                         id,
                         BureauError::Cancelled,
@@ -416,7 +439,13 @@ impl BureauRuntime {
                     tool_context,
                     draft: d.clone(),
                 }) {
-                    let _ = self.store.save_checkpoint(id, 2, &payload, Utc::now());
+                    if let Err(err) = self.store.save_checkpoint(id, 2, &payload, Utc::now()) {
+                        tracing::warn!(
+                            task_id = %id,
+                            error = %err,
+                            "failed to save verifying checkpoint"
+                        );
+                    }
                 }
                 d
             }
@@ -447,12 +476,24 @@ impl BureauRuntime {
                 {
                     Ok(res) => res,
                     Err(err) => {
-                        let _ = self.store.delete_checkpoint(id);
+                        if let Err(del_err) = self.store.delete_checkpoint(id) {
+                            tracing::warn!(
+                                task_id = %id,
+                                error = %del_err,
+                                "failed to delete checkpoint after execution error"
+                            );
+                        }
                         return self.transition_on_error(id, err, "cancelled during execution");
                     }
                 };
                 if *cancel_rx.borrow() {
-                    let _ = self.store.delete_checkpoint(id);
+                    if let Err(del_err) = self.store.delete_checkpoint(id) {
+                        tracing::warn!(
+                            task_id = %id,
+                            error = %del_err,
+                            "failed to delete checkpoint after cancellation"
+                        );
+                    }
                     return self.transition_on_error(
                         id,
                         BureauError::Cancelled,
@@ -463,7 +504,13 @@ impl BureauRuntime {
                     tool_context: tool_ctx,
                     draft: d.clone(),
                 }) {
-                    let _ = self.store.save_checkpoint(id, 2, &payload, Utc::now());
+                    if let Err(err) = self.store.save_checkpoint(id, 2, &payload, Utc::now()) {
+                        tracing::warn!(
+                            task_id = %id,
+                            error = %err,
+                            "failed to save verifying checkpoint"
+                        );
+                    }
                 }
                 d
             }
@@ -508,7 +555,20 @@ impl BureauRuntime {
                 .any(|finding| PolicyEngine::contains_escalation_or_injection(finding));
 
         if !ok || untrusted_auth || has_injection {
-            let _ = self.store.delete_checkpoint(id);
+            if let Err(err) = self.store.delete_checkpoint(id) {
+                tracing::warn!(
+                    task_id = %id,
+                    error = %err,
+                    "failed to delete checkpoint after verification rejection"
+                );
+                if task.attempts <= task.spec.max_retries {
+                    return self.transition_on_error(
+                        id,
+                        err,
+                        "cancelled after checkpoint deletion failure",
+                    );
+                }
+            }
             if task.attempts <= task.spec.max_retries {
                 self.store.transition(
                     id,
@@ -525,6 +585,7 @@ impl BureauRuntime {
                 "verification failed after retries",
                 Utc::now(),
             )?;
+            self.prune_handoff_guard(id);
             return Ok(Some(draft));
         }
 
@@ -536,7 +597,14 @@ impl BureauRuntime {
             Utc::now(),
         )?;
         self.store.save_result(id, &draft, Utc::now())?;
-        let _ = self.store.delete_checkpoint(id);
+        if let Err(err) = self.store.delete_checkpoint(id) {
+            tracing::warn!(
+                task_id = %id,
+                error = %err,
+                "failed to delete checkpoint after task completion"
+            );
+        }
+        self.prune_handoff_guard(id);
         if let Err(err) = self.promote_verified_findings(id, &task, &draft) {
             return self.transition_on_error(id, err, "cancelled during promotion");
         }
@@ -965,5 +1033,115 @@ mod tests {
         assert!(DreadnoughtBureauExecutor::is_pass_verdict(
             "  pass: verified "
         ));
+    }
+
+    #[tokio::test]
+    async fn handoff_guards_pruned_on_completion_and_failure() {
+        let store = Arc::new(BureauStore::open_in_memory().unwrap());
+        let mem = Arc::new(
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap(),
+        );
+        let now = Utc::now();
+
+        // 1. Completion prunes parent_task_id from handoff_guards.
+        let ok_runtime = BureauRuntime::new(
+            store.clone(),
+            mem.clone(),
+            Arc::new(VerifyErrAndBlankFindingExecutor { fail_verify: false }),
+        );
+        let completed_parent_id = ok_runtime
+            .delegate(&BureauTaskSpec {
+                id: RecordId::new(),
+                role: BureauRole::Researcher,
+                goal: "Parent that completes".into(),
+                allowed_tools: Vec::new(),
+                max_tokens: 128,
+                deadline: now + ChronoDuration::minutes(5),
+                parent_task_id: None,
+                max_retries: 0,
+            })
+            .unwrap();
+        ok_runtime
+            .delegate(&BureauTaskSpec {
+                id: RecordId::new(),
+                role: BureauRole::Engineer,
+                goal: "Child of completing parent".into(),
+                allowed_tools: Vec::new(),
+                max_tokens: 128,
+                deadline: now + ChronoDuration::minutes(5),
+                parent_task_id: Some(completed_parent_id),
+                max_retries: 0,
+            })
+            .unwrap();
+        assert!(ok_runtime
+            .handoff_guards
+            .lock()
+            .unwrap()
+            .contains_key(&completed_parent_id));
+
+        let (_tx, rx) = watch::channel(false);
+        let res = ok_runtime.process_next(rx.clone()).await.unwrap().unwrap();
+        assert!(res.verified);
+        assert_eq!(
+            store.get_lifecycle(completed_parent_id).unwrap(),
+            Some(AgentLifecycle::Completed)
+        );
+        assert!(!ok_runtime
+            .handoff_guards
+            .lock()
+            .unwrap()
+            .contains_key(&completed_parent_id));
+        // Drain the child task so the next runtime does not pick it up.
+        let _ = ok_runtime.process_next(rx.clone()).await.unwrap().unwrap();
+
+        // 2. Permanent failure prunes parent_task_id from handoff_guards.
+        let fail_runtime = BureauRuntime::new(
+            store.clone(),
+            mem,
+            Arc::new(VerifyErrAndBlankFindingExecutor { fail_verify: true }),
+        );
+        let failed_parent_id = fail_runtime
+            .delegate(&BureauTaskSpec {
+                id: RecordId::new(),
+                role: BureauRole::Researcher,
+                goal: "Parent that fails".into(),
+                allowed_tools: Vec::new(),
+                max_tokens: 128,
+                deadline: now + ChronoDuration::minutes(5),
+                parent_task_id: None,
+                max_retries: 0,
+            })
+            .unwrap();
+        fail_runtime
+            .delegate(&BureauTaskSpec {
+                id: RecordId::new(),
+                role: BureauRole::Engineer,
+                goal: "Child of failing parent".into(),
+                allowed_tools: Vec::new(),
+                max_tokens: 128,
+                deadline: now + ChronoDuration::minutes(5),
+                parent_task_id: Some(failed_parent_id),
+                max_retries: 0,
+            })
+            .unwrap();
+        assert!(fail_runtime
+            .handoff_guards
+            .lock()
+            .unwrap()
+            .contains_key(&failed_parent_id));
+
+        assert!(matches!(
+            fail_runtime.process_next(rx).await,
+            Err(BureauError::PolicyViolation(_))
+        ));
+        assert_eq!(
+            store.get_lifecycle(failed_parent_id).unwrap(),
+            Some(AgentLifecycle::Failed)
+        );
+        assert!(!fail_runtime
+            .handoff_guards
+            .lock()
+            .unwrap()
+            .contains_key(&failed_parent_id));
     }
 }

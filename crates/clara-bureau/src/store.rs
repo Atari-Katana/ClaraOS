@@ -93,6 +93,13 @@ impl BureauStore {
         Self::ensure_column(&conn, "bureau_tasks", "project_id", "TEXT")?;
         Self::ensure_column(&conn, "bureau_tasks", "error", "TEXT")?;
 
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_bureau_tasks_lifecycle ON bureau_tasks(lifecycle);
+             CREATE INDEX IF NOT EXISTS idx_bureau_tasks_created_at ON bureau_tasks(created_at);
+             CREATE INDEX IF NOT EXISTS idx_bureau_tasks_project_id ON bureau_tasks(project_id);
+             CREATE INDEX IF NOT EXISTS idx_bureau_audit_task_id ON bureau_audit(task_id);",
+        )?;
+
         Ok(Self {
             conn: Mutex::new(conn),
         })

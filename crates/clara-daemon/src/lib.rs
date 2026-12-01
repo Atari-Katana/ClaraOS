@@ -50,7 +50,6 @@ pub async fn run_loop(
     mut shutdown_rx: watch::Receiver<bool>,
     once: bool,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let _ = clara_core::resolve_and_verify_license(paths, config)?;
     let runtime = match ClaraRuntime::start(paths.clone(), config.clone()).await {
         Ok(rt) => rt,
         Err(RuntimeError::AlreadyOwned(msg)) => {
@@ -112,18 +111,13 @@ pub async fn run_loop(
     .await;
 
     if once {
-        server_handle.abort();
-        runtime.shutdown().await?;
-        remove_socket_file(&sock_path);
-        record_observation(
-            runtime.observatory(),
-            BehaviorOrigin::Scripted,
-            ObservationCategory::IdlePeriod,
-            Actor::System,
+        shutdown_daemon(
+            &runtime,
+            server_handle,
+            &sock_path,
             "daemon shut down cleanly (--once)".to_string(),
-            0,
         )
-        .await;
+        .await?;
         info!("--once flag set; runtime shut down cleanly");
         return Ok(());
     }
@@ -278,19 +272,36 @@ pub async fn run_loop(
         }
     };
 
+    shutdown_daemon(
+        &runtime,
+        server_handle,
+        &sock_path,
+        format!("daemon shut down cleanly: {shutdown_reason}"),
+    )
+    .await?;
+
+    Ok(())
+}
+
+async fn shutdown_daemon(
+    runtime: &ClaraRuntime,
+    server_handle: tokio::task::JoinHandle<()>,
+    sock_path: &std::path::Path,
+    observation_summary: String,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
     server_handle.abort();
-    runtime.shutdown().await?;
-    remove_socket_file(&sock_path);
+    let _ = server_handle.await;
     record_observation(
         runtime.observatory(),
         BehaviorOrigin::Scripted,
         ObservationCategory::IdlePeriod,
         Actor::System,
-        format!("daemon shut down cleanly: {shutdown_reason}"),
+        observation_summary,
         0,
     )
     .await;
-
+    runtime.shutdown().await?;
+    remove_socket_file(sock_path);
     Ok(())
 }
 

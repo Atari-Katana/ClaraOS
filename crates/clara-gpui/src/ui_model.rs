@@ -4,57 +4,15 @@
 use std::sync::Arc;
 
 use chrono::{Datelike, Duration, NaiveTime, TimeZone, Utc, Weekday};
-use clara_core::config::PersonaConfig;
 use clara_core::temporal::{
     Actor, CalendarEvent, Ownership, Project, RecordId, RecordMeta, RoutineDefinition, Task,
 };
-use clara_core::{ClaraConfig, ClaraPaths, PersonaIdentity};
+use clara_core::ClaraPaths;
 use clara_memory::{AccessClass, LexicalHashEmbedder, MemoryEngine};
 use clara_observatory::{LongitudinalSummary, ObservatoryStore};
+#[cfg(test)]
 use clara_supervisor::{LifecycleState, SupervisorStore};
 use clara_uto::{RecurrencePattern, TemporalStore};
-
-/// Navigation tabs in the Clara OS desktop interface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UiTab {
-    Chat,
-    Todo,
-    Calendar,
-    DailyRoutine,
-    Projects,
-    Memory,
-    Observatory,
-    Permissions,
-}
-
-impl UiTab {
-    /// All tabs in keyboard/visual order.
-    pub const ALL: [Self; 8] = [
-        Self::Chat,
-        Self::Todo,
-        Self::Calendar,
-        Self::DailyRoutine,
-        Self::Projects,
-        Self::Memory,
-        Self::Observatory,
-        Self::Permissions,
-    ];
-
-    /// Display label.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Chat => "Chat",
-            Self::Todo => "TODO",
-            Self::Calendar => "Calendar",
-            Self::DailyRoutine => "Daily Routine",
-            Self::Projects => "Projects",
-            Self::Memory => "Memory",
-            Self::Observatory => "Observatory",
-            Self::Permissions => "Permissions",
-        }
-    }
-}
 
 /// Sub-pages inside the Permissions tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +22,7 @@ pub enum PermissionsSubTab {
 }
 
 /// Live host RAM and GPU VRAM telemetry (in MiB).
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ResourceTelemetry {
     pub ram_used_mib: Option<u64>,
@@ -74,6 +33,7 @@ pub struct ResourceTelemetry {
     pub vram_total_mib: Option<u64>,
 }
 
+#[cfg(test)]
 impl ResourceTelemetry {
     /// Sample current host RAM from `/proc/meminfo` and GPU VRAM from `nvidia-smi`.
     #[must_use]
@@ -91,6 +51,7 @@ impl ResourceTelemetry {
     }
 }
 
+#[cfg(test)]
 fn read_proc_meminfo_mib() -> (Option<u64>, Option<u64>, Option<u64>) {
     let Ok(contents) = std::fs::read_to_string("/proc/meminfo") else {
         return (None, None, None);
@@ -120,6 +81,7 @@ fn read_proc_meminfo_mib() -> (Option<u64>, Option<u64>, Option<u64>) {
     }
 }
 
+#[cfg(test)]
 fn query_nvidia_vram_mib() -> (Option<u64>, Option<u64>, Option<u64>) {
     let Ok(out) = std::process::Command::new("timeout")
         .args([
@@ -146,30 +108,18 @@ fn query_nvidia_vram_mib() -> (Option<u64>, Option<u64>, Option<u64>) {
     (used, free, total)
 }
 
-/// Maximum number of entries retained in `ClaraUiModel::chat_log`.
-pub const MAX_CHAT_LOG_ENTRIES: usize = 500;
-
 /// Live synchronized UI model.
 pub struct ClaraUiModel {
-    pub config: ClaraConfig,
+    #[cfg(test)]
     pub supervisor_store: SupervisorStore,
     pub temporal_store: TemporalStore,
     pub memory_engine: MemoryEngine,
     pub observatory_store: ObservatoryStore,
 
-    pub active_tab: UiTab,
-    pub permissions_subtab: PermissionsSubTab,
+    #[cfg(test)]
     pub lifecycle_state: LifecycleState,
+    #[cfg(test)]
     pub emergency_stopped: bool,
-
-    pub persona_identity: PersonaIdentity,
-    pub persona_name_input: String,
-    pub persona_bio_input: String,
-    pub chat_prompt_input: String,
-    pub cognitive_prompt_input: String,
-
-    pub chat_input: String,
-    pub chat_log: Vec<(String, String)>,
 
     pub new_task_title: String,
     pub tasks_snapshot: Vec<String>,
@@ -189,6 +139,7 @@ pub struct ClaraUiModel {
     pub memory_results: Vec<String>,
 
     pub observatory_summary: LongitudinalSummary,
+    #[cfg(test)]
     pub resources: ResourceTelemetry,
     pub status_banner: String,
 }
@@ -197,7 +148,7 @@ impl ClaraUiModel {
     /// Hydrate UI model from `paths` (`$CLARA_DATA_HOME`).
     pub fn open(paths: &ClaraPaths) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         paths.ensure_dirs()?;
-        let config = ClaraConfig::load_or_default(paths.clone())?;
+        #[cfg(test)]
         let supervisor_store = SupervisorStore::open(&paths.data_dir.join("supervisor.sqlite3"))?;
         let temporal_store = TemporalStore::open(&paths.data_dir.join("uto.sqlite3"))?;
         let memory_engine = MemoryEngine::open(
@@ -207,32 +158,16 @@ impl ClaraUiModel {
         let observatory_store =
             ObservatoryStore::open(&paths.data_dir.join("observatory.sqlite3"))?;
 
-        let persona_identity = PersonaIdentity::default();
-        let persona_name_input = config.persona_name.clone();
-        let persona_bio_input = config.persona.bio.clone();
-        let chat_prompt_input = config.persona.chat_system_prompt.clone();
-        let cognitive_prompt_input = config.persona.cognitive_system_prompt.clone();
-
         let mut model = Self {
-            config,
+            #[cfg(test)]
             supervisor_store,
             temporal_store,
             memory_engine,
             observatory_store,
-            active_tab: UiTab::Chat,
-            permissions_subtab: PermissionsSubTab::Resources,
+            #[cfg(test)]
             lifecycle_state: LifecycleState::Idle,
+            #[cfg(test)]
             emergency_stopped: false,
-            persona_identity,
-            persona_name_input,
-            persona_bio_input,
-            chat_prompt_input,
-            cognitive_prompt_input,
-            chat_input: String::new(),
-            chat_log: vec![(
-                "Clara Pennington".to_string(),
-                "Clara OS desktop ready. All schedules and stores synchronized.".to_string(),
-            )],
             new_task_title: String::new(),
             tasks_snapshot: Vec::new(),
             new_event_title: String::new(),
@@ -246,6 +181,7 @@ impl ClaraUiModel {
             memory_query: String::new(),
             memory_results: Vec::new(),
             observatory_summary: LongitudinalSummary::default(),
+            #[cfg(test)]
             resources: ResourceTelemetry::default(),
             status_banner: "Synchronized".to_string(),
         };
@@ -253,22 +189,16 @@ impl ClaraUiModel {
         Ok(model)
     }
 
-    /// Append a chat entry and trim the oldest entries beyond `MAX_CHAT_LOG_ENTRIES`.
-    pub fn push_chat_entry(&mut self, speaker: impl Into<String>, body: impl Into<String>) {
-        self.chat_log.push((speaker.into(), body.into()));
-        if self.chat_log.len() > MAX_CHAT_LOG_ENTRIES {
-            let excess = self.chat_log.len() - MAX_CHAT_LOG_ENTRIES;
-            self.chat_log.drain(..excess);
-        }
-    }
-
     /// Synchronize UI state from durable `SQLite` stores without polling `nvidia-smi`.
     pub fn refresh_stores_only(&mut self) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        self.lifecycle_state = self
-            .supervisor_store
-            .get_lifecycle_state()?
-            .unwrap_or(LifecycleState::Idle);
-        self.emergency_stopped = self.supervisor_store.is_emergency_stopped()?;
+        #[cfg(test)]
+        {
+            self.lifecycle_state = self
+                .supervisor_store
+                .get_lifecycle_state()?
+                .unwrap_or(LifecycleState::Idle);
+            self.emergency_stopped = self.supervisor_store.is_emergency_stopped()?;
+        }
 
         let now = Utc::now();
         self.week_start = current_week_start(now);
@@ -289,6 +219,7 @@ impl ClaraUiModel {
     }
 
     /// Synchronize UI state from durable `SQLite` stores and sample host/GPU telemetry.
+    #[cfg(test)]
     pub fn refresh(&mut self) -> std::result::Result<(), Box<dyn std::error::Error>> {
         self.refresh_stores_only()?;
         self.resources = ResourceTelemetry::sample();
@@ -436,6 +367,7 @@ impl ClaraUiModel {
     }
 
     /// Toggle persistent emergency stop in `SupervisorStore`.
+    #[cfg(test)]
     pub fn toggle_emergency_stop(&mut self) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let next = !self.emergency_stopped;
         let now = Utc::now();
@@ -489,41 +421,6 @@ impl ClaraUiModel {
             })
             .collect();
         Ok(())
-    }
-
-    /// Persist Clara's editable persona name, biography, and system prompts to `clara.toml`.
-    pub fn save_persona(&mut self) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let name = self.persona_name_input.trim().to_string();
-        if name.is_empty() {
-            return Err("Persona name cannot be empty".into());
-        }
-        let chat_prompt = self.chat_prompt_input.trim().to_string();
-        if chat_prompt.is_empty() {
-            return Err("Chat system prompt cannot be empty".into());
-        }
-        let cognitive_prompt = self.cognitive_prompt_input.trim().to_string();
-        if cognitive_prompt.is_empty() {
-            return Err("Autonomous system prompt cannot be empty".into());
-        }
-        self.config.persona_name = name;
-        self.config.persona.bio = self.persona_bio_input.trim().to_string();
-        self.config.persona.chat_system_prompt = chat_prompt;
-        self.config.persona.cognitive_system_prompt = cognitive_prompt;
-        self.config.validate()?;
-        if let Some(ref paths) = self.config.paths {
-            self.config.save_to(&paths.config_file)?;
-        }
-        self.status_banner = "Saved Clara persona & system prompts".to_string();
-        Ok(())
-    }
-
-    /// Reset Clara's biography and system prompts to their built-in defaults in the editor.
-    pub fn reset_persona_defaults(&mut self) {
-        let defaults = PersonaConfig::default();
-        self.persona_bio_input = defaults.bio;
-        self.chat_prompt_input = defaults.chat_system_prompt;
-        self.cognitive_prompt_input = defaults.cognitive_system_prompt;
-        self.status_banner = "Loaded default persona prompts (click Save to persist)".to_string();
     }
 }
 

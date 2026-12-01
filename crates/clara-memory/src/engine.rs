@@ -2,7 +2,7 @@
 //! relationship graph + local `EmbeddingProvider` (Amendment 002).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -29,6 +29,17 @@ pub struct MemoryEngine {
     graph: Mutex<MemoryGraph>,
     embedder: Arc<dyn EmbeddingProvider>,
     last_diagnostics: Mutex<Option<RetrievalDiagnostics>>,
+    vector_index_path: Option<PathBuf>,
+}
+
+impl Drop for MemoryEngine {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.vector_index_path {
+            if let Ok(vectors) = self.vectors.lock() {
+                let _ = vectors.save(path);
+            }
+        }
+    }
 }
 
 impl MemoryEngine {
@@ -43,16 +54,21 @@ impl MemoryEngine {
             }
         }
         let conn = Connection::open(db_path)?;
-        Self::init(conn, embedder)
+        let vector_index_path = Some(db_path.with_file_name("vectors.usearch"));
+        Self::init(conn, embedder, vector_index_path)
     }
 
     /// Open an in-memory `MemoryEngine` (for isolated tests).
     pub fn open_in_memory(embedder: Arc<dyn EmbeddingProvider>) -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::init(conn, embedder)
+        Self::init(conn, embedder, None)
     }
 
-    fn init(conn: Connection, embedder: Arc<dyn EmbeddingProvider>) -> Result<Self> {
+    fn init(
+        conn: Connection,
+        embedder: Arc<dyn EmbeddingProvider>,
+        vector_index_path: Option<PathBuf>,
+    ) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -86,6 +102,8 @@ impl MemoryEngine {
             CREATE INDEX IF NOT EXISTS idx_memory_class ON memory_records(memory_class);
             CREATE INDEX IF NOT EXISTS idx_memory_subject ON memory_records(subject_key);
             CREATE INDEX IF NOT EXISTS idx_memory_project ON memory_records(project_id);
+            CREATE INDEX IF NOT EXISTS idx_memory_observed_at ON memory_records(observed_at);
+            CREATE INDEX IF NOT EXISTS idx_memory_status_observed ON memory_records(verification_status, observed_at);
 
             CREATE TABLE IF NOT EXISTS vector_mappings (
                 vector_key INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -111,7 +129,8 @@ impl MemoryEngine {
                 after_content TEXT,
                 reason TEXT,
                 recorded_at TEXT NOT NULL
-            );",
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_memory_id ON memory_audit(memory_id);",
         )?;
 
         let has_schema_version = {
@@ -135,26 +154,59 @@ impl MemoryEngine {
             graph: Mutex::new(MemoryGraph::new()),
             embedder,
             last_diagnostics: Mutex::new(None),
+            vector_index_path,
         };
+        if let Some(ref vec_path) = engine.vector_index_path {
+            if engine.try_load_persisted_vectors(vec_path)? {
+                engine.hydrate_graph()?;
+                return Ok(engine);
+            }
+        }
         engine.hydrate_graph_and_vectors()?;
+        engine.save_vectors()?;
         Ok(engine)
     }
 
-    fn hydrate_graph_and_vectors(&self) -> Result<()> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let records = list_all_records_in_conn(&conn)?;
-        let vectors = self
-            .vectors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut graph = self
-            .graph
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn try_load_persisted_vectors(&self, vec_path: &Path) -> Result<bool> {
+        if !vec_path.exists() {
+            return Ok(false);
+        }
+        let expected_count: usize = {
+            let conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            conn.query_row("SELECT COUNT(*) FROM vector_mappings", [], |r| r.get(0))?
+        };
+        let mut candidate = VectorIndex::new(self.embedder.dimensions(), expected_count.max(1024))?;
+        if candidate.load(vec_path).is_ok() && candidate.len() == expected_count {
+            *self
+                .vectors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = candidate;
+            return Ok(true);
+        }
+        debug!(
+            path = %vec_path.display(),
+            expected_count,
+            "persisted vector index failed to load or count-mismatched; rebuilding from SQLite"
+        );
+        Ok(false)
+    }
 
+    fn save_vectors(&self) -> Result<()> {
+        if let Some(ref path) = self.vector_index_path {
+            let vectors = self
+                .vectors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            vectors.save(path)?;
+        }
+        Ok(())
+    }
+
+    fn hydrate_graph_in_conn(conn: &Connection, graph: &mut MemoryGraph) -> Result<()> {
+        let records = list_all_records_in_conn(conn)?;
         for rec in &records {
             graph.ensure_node(rec.id);
         }
@@ -172,7 +224,36 @@ impl MemoryEngine {
                 graph.add_edge(RecordId(fu), RecordId(tu), kind);
             }
         }
-        drop(edge_stmt);
+        Ok(())
+    }
+
+    fn hydrate_graph(&self) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut graph = self
+            .graph
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::hydrate_graph_in_conn(&conn, &mut graph)
+    }
+
+    fn hydrate_graph_and_vectors(&self) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let vectors = self
+            .vectors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut graph = self
+            .graph
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        Self::hydrate_graph_in_conn(&conn, &mut graph)?;
 
         let mut vec_stmt = conn.prepare(
             "SELECT vm.vector_key, mr.content
@@ -894,26 +975,57 @@ impl MemoryEngine {
         include_superseded: bool,
         at_time: Option<DateTime<Utc>>,
     ) -> Result<Vec<MemorySearchHit>> {
+        if raw_matches.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut records_by_vkey: HashMap<u64, MemoryRecord> =
+            HashMap::with_capacity(raw_matches.len());
+        {
+            let conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for chunk in raw_matches.chunks(500) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT mr.id, mr.memory_class, mr.content, mr.subject_key, mr.actor_json,
+                            mr.source_provenance, mr.untrusted_source, mr.observed_at,
+                            mr.valid_from, mr.valid_until, mr.confidence, mr.verification_status,
+                            mr.access_class, mr.revision, mr.superseded_by, mr.embedding_version,
+                            mr.project_id, mr.event_id, mr.idempotency_key, mr.schema_version,
+                            vm.vector_key
+                     FROM vector_mappings vm
+                     JOIN memory_records mr ON mr.id = vm.memory_id
+                     WHERE vm.vector_key IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                #[allow(clippy::cast_possible_wrap)]
+                let params_vec: Vec<i64> = chunk.iter().map(|&(vk, _)| vk as i64).collect();
+                let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
+                    let vkey_i64: i64 = r.get(20)?;
+                    let rec = row_to_record(r)?;
+                    #[allow(clippy::cast_sign_loss)]
+                    Ok((vkey_i64 as u64, rec))
+                })?;
+                for row in rows {
+                    let (vkey, rec) = row?;
+                    records_by_vkey.insert(vkey, rec);
+                }
+            }
+        }
+
+        let effective_time = at_time.unwrap_or_else(Utc::now);
+        let graph = self
+            .graph
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut hits = Vec::new();
         for &(vkey, score) in raw_matches {
-            let mem_id: Option<String> = {
-                let conn = self
-                    .conn
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                #[allow(clippy::cast_possible_wrap)]
-                conn.query_row(
-                    "SELECT memory_id FROM vector_mappings WHERE vector_key = ?1",
-                    params![vkey as i64],
-                    |r| r.get(0),
-                )
-                .optional()?
-            };
-            let Some(id_str) = mem_id else { continue };
-            let Ok(uuid) = Uuid::parse_str(&id_str) else {
-                continue;
-            };
-            let Some(rec) = self.get_record(RecordId(uuid))? else {
+            let Some(rec) = records_by_vkey.get(&vkey).cloned() else {
                 continue;
             };
             if rec.access_class > max_access {
@@ -927,20 +1039,14 @@ impl MemoryEngine {
             {
                 continue;
             }
-            if at_time.is_some() || !include_superseded {
-                let effective_time = at_time.unwrap_or_else(Utc::now);
-                if rec.valid_from.is_some_and(|vf| effective_time < vf)
-                    || rec.valid_until.is_some_and(|vu| effective_time > vu)
-                {
-                    continue;
-                }
+            if (at_time.is_some() || !include_superseded)
+                && (rec.valid_from.is_some_and(|vf| effective_time < vf)
+                    || rec.valid_until.is_some_and(|vu| effective_time > vu))
+            {
+                continue;
             }
 
-            let neighbors = self
-                .graph
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .neighbors_within_hops(rec.id, 1);
+            let neighbors = graph.neighbors_within_hops(rec.id, 1);
             hits.push(MemorySearchHit {
                 record: rec,
                 score,
@@ -992,6 +1098,9 @@ impl MemoryEngine {
         }
         tx.commit()?;
         *vectors = new_index;
+        drop(vectors);
+        drop(conn);
+        self.save_vectors()?;
         Ok(count)
     }
 
@@ -2787,5 +2896,110 @@ mod tests {
             procedural[0].subject_key.as_deref(),
             Some("procedural:run_cargo_check")
         );
+    }
+
+    #[test]
+    fn sqlite_indexes_are_created() {
+        let engine = MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
+        let conn = engine.conn.lock().unwrap();
+        for idx in [
+            "idx_memory_observed_at",
+            "idx_memory_status_observed",
+            "idx_audit_memory_id",
+        ] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![idx],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "expected SQLite index {idx} to exist");
+        }
+    }
+
+    #[test]
+    fn persisted_vector_index_save_load_and_fallback() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("memory.db");
+        let vec_path = dir.path().join("vectors.usearch");
+        let embedder: Arc<dyn EmbeddingProvider> = Arc::new(LexicalHashEmbedder::default());
+
+        {
+            let engine = MemoryEngine::open(&db_path, Arc::clone(&embedder)).unwrap();
+            engine
+                .write_record(NewMemory {
+                    memory_class: MemoryClass::Semantic,
+                    content: "Rust workspace uses cargo clippy with strict warnings".to_string(),
+                    subject_key: Some("rust:clippy".to_string()),
+                    actor: Actor::User,
+                    source_provenance: "test".to_string(),
+                    untrusted_source: false,
+                    observed_at: Utc::now(),
+                    valid_from: None,
+                    valid_until: None,
+                    confidence: 0.9,
+                    verification_status: VerificationStatus::Verified,
+                    access_class: AccessClass::Internal,
+                    project_id: None,
+                    event_id: None,
+                    idempotency_key: None,
+                })
+                .unwrap();
+            engine
+                .write_record(NewMemory {
+                    memory_class: MemoryClass::Semantic,
+                    content: "USearch persists local HNSW vectors to vectors.usearch".to_string(),
+                    subject_key: Some("memory:usearch".to_string()),
+                    actor: Actor::User,
+                    source_provenance: "test".to_string(),
+                    untrusted_source: false,
+                    observed_at: Utc::now(),
+                    valid_from: None,
+                    valid_until: None,
+                    confidence: 0.9,
+                    verification_status: VerificationStatus::Verified,
+                    access_class: AccessClass::Internal,
+                    project_id: None,
+                    event_id: None,
+                    idempotency_key: None,
+                })
+                .unwrap();
+        }
+        assert!(vec_path.exists(), "vectors.usearch should be saved on drop");
+
+        // Reopen and verify search works from persisted vector index.
+        {
+            let engine = MemoryEngine::open(&db_path, Arc::clone(&embedder)).unwrap();
+            assert_eq!(engine.vector_count(), 2);
+            let hits = engine
+                .search_semantic("USearch vectors.usearch", 5, AccessClass::Internal, false, None)
+                .unwrap();
+            assert!(!hits.is_empty());
+            assert!(hits[0].record.content.contains("USearch"));
+        }
+
+        // Overwrite vectors.usearch with a count-mismatched index (1 vector instead of 2)
+        // and verify open() falls back to hydrate_graph_and_vectors.
+        {
+            let stale = VectorIndex::new(embedder.dimensions(), 16).unwrap();
+            let emb = embedder.embed("stale").unwrap();
+            stale.upsert(999, &emb).unwrap();
+            stale.save(&vec_path).unwrap();
+        }
+        let engine = MemoryEngine::open(&db_path, Arc::clone(&embedder)).unwrap();
+        assert_eq!(engine.vector_count(), 2);
+        let hits = engine
+            .search_semantic("cargo clippy", 5, AccessClass::Internal, false, None)
+            .unwrap();
+        assert!(!hits.is_empty());
+        assert!(hits.iter().any(|h| h.record.content.contains("clippy")));
+
+        // Delete vectors.usearch and verify open() falls back to hydrate_graph_and_vectors.
+        drop(engine);
+        std::fs::remove_file(&vec_path).unwrap();
+        let engine = MemoryEngine::open(&db_path, embedder).unwrap();
+        assert_eq!(engine.vector_count(), 2);
+        assert!(vec_path.exists());
     }
 }

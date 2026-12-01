@@ -539,13 +539,19 @@ fn rollback_if_unmodified(
     if !preserved_path.exists() {
         return Ok(RepairPlanStatus::Failed);
     }
-    // If the target was mutated by our own failed repair, we still check if an external
-    // writer replaced it with something unexpected? Wait: during apply, our own repair
-    // may have written to target_path before post-check failed. If target_path matches
-    // expected_original_hash, no change happened; if it changed during our own repair,
-    // we can restore preserved_path. Note: if a separate conflict check is needed,
-    // callers like RestoreVerifiedVersion check expected_post_hash.
-    let _ = expected_original_hash;
+    if target_path.exists() {
+        let current_hash = sha256_file(target_path).map_err(|source| DiagnosticsError::Io {
+            path: target_path.display().to_string(),
+            source,
+        })?;
+        if current_hash != expected_original_hash {
+            return Err(DiagnosticsError::ConflictDetected {
+                path: target_path.display().to_string(),
+                expected_hash: expected_original_hash.to_string(),
+                actual_hash: current_hash,
+            });
+        }
+    }
     fs::copy(preserved_path, target_path).map_err(|source| DiagnosticsError::Io {
         path: target_path.display().to_string(),
         source,
@@ -943,4 +949,47 @@ pub(crate) fn compute_target_hash(path: &Path) -> Result<String> {
         hasher.update(len.to_le_bytes());
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn rollback_if_unmodified_rejects_external_modification() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("target.txt");
+        let preserved = tmp.path().join("preserved.txt");
+
+        fs::write(&preserved, b"original content").unwrap();
+        let original_hash = sha256_file(&preserved).unwrap();
+        fs::write(&target, b"externally modified content").unwrap();
+
+        let err = rollback_if_unmodified(&target, &preserved, &original_hash).unwrap_err();
+        assert!(matches!(err, DiagnosticsError::ConflictDetected { .. }));
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "externally modified content"
+        );
+    }
+
+    #[test]
+    fn rollback_if_unmodified_restores_when_hash_matches_or_target_missing() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("target.txt");
+        let preserved = tmp.path().join("preserved.txt");
+
+        fs::write(&preserved, b"original content").unwrap();
+        let original_hash = sha256_file(&preserved).unwrap();
+        fs::write(&target, b"original content").unwrap();
+
+        let status = rollback_if_unmodified(&target, &preserved, &original_hash).unwrap();
+        assert_eq!(status, RepairPlanStatus::RolledBack);
+
+        fs::remove_file(&target).unwrap();
+        let status_missing = rollback_if_unmodified(&target, &preserved, &original_hash).unwrap();
+        assert_eq!(status_missing, RepairPlanStatus::RolledBack);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original content");
+    }
 }

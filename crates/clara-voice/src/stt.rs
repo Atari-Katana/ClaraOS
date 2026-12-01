@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clara_core::VoiceConfig;
 use tokio::process::Command;
@@ -17,6 +17,15 @@ use crate::pipeline::{SttEngine, TranscriptResult};
 use crate::wav::encode_pcm16_wav;
 
 static WAV_SEQ: AtomicU64 = AtomicU64::new(0);
+const STT_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 /// Local `whisper-cli` STT engine writing a temporary WAV and reading stdout.
 #[derive(Debug, Clone)]
@@ -68,6 +77,7 @@ impl SttEngine for WhisperCliSttEngine {
                 .join(format!("clara-stt-{}-{seq}.wav", std::process::id()));
             std::fs::write(&wav_path, &wav_bytes)
                 .map_err(|e| VoiceError::Engine(format!("write temp WAV failed: {e}")))?;
+            let _wav_guard = TempFileGuard(wav_path.clone());
 
             let mut cmd = Command::new(&self.binary_path);
             cmd.arg("-m")
@@ -87,11 +97,15 @@ impl SttEngine for WhisperCliSttEngine {
 
             let output = tokio::select! {
                 _ = cancel_rx.changed(), if !*cancel_rx.borrow() => {
-                    let _ = std::fs::remove_file(&wav_path);
                     return Err(VoiceError::Cancelled);
                 }
+                () = tokio::time::sleep(STT_TIMEOUT) => {
+                    return Err(VoiceError::Engine(format!(
+                        "whisper-cli timed out after {}s",
+                        STT_TIMEOUT.as_secs()
+                    )));
+                }
                 res = child.wait_with_output() => {
-                    let _ = std::fs::remove_file(&wav_path);
                     res.map_err(|e| VoiceError::Engine(format!("whisper-cli failed: {e}")))?
                 }
             };
@@ -122,5 +136,29 @@ impl SttEngine for WhisperCliSttEngine {
                 real_time_factor,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn spawn_failure_removes_temp_wav_file() {
+        let seq_before = WAV_SEQ.load(Ordering::Relaxed);
+        let expected_wav = std::env::temp_dir()
+            .join(format!("clara-stt-{}-{seq_before}.wav", std::process::id()));
+
+        let engine = WhisperCliSttEngine::new(
+            PathBuf::from("/nonexistent-clara-whisper-bin"),
+            PathBuf::from("/nonexistent-clara-whisper-model"),
+        );
+        let (_tx, rx) = watch::channel(false);
+        let err = engine.transcribe(&[0_i16; 160], rx).await.unwrap_err();
+        assert!(matches!(err, VoiceError::Engine(_)));
+        assert!(
+            !expected_wav.exists(),
+            "temporary WAV file should be removed on spawn failure"
+        );
     }
 }
