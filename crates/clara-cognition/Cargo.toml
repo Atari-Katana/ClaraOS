@@ -14,6 +14,7 @@ chrono = { workspace = true }
 clara-core = { workspace = true }
 clara-inference = { workspace = true }
 clara-memory = { workspace = true }
+clara-projects = { workspace = true }
 clara-supervisor = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -73,7 +73,13 @@ impl CuriosityEngine {
                 updated_at TEXT NOT NULL,
                 last_explored_at TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_curiosity_status ON curiosity_interests(status);",
+            CREATE INDEX IF NOT EXISTS idx_curiosity_status ON curiosity_interests(status);
+            CREATE TABLE IF NOT EXISTS curiosity_baselines (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                novelty_offset REAL NOT NULL DEFAULT 0.0,
+                relevance_offset REAL NOT NULL DEFAULT 0.0,
+                updated_at TEXT NOT NULL
+            );",
         )?;
 
         Ok(Self {
@@ -235,6 +241,151 @@ impl CuriosityEngine {
             }
         }
         Ok(formed)
+    }
+
+    /// Form any new interests from memory gaps, promote eligible `Candidate` interests
+    /// up to `max_active_interests`, and emit [`clara_core::DriveSignal`] values for all
+    /// `Active` interests whose `revisit_cooldown_secs` has elapsed.
+    pub fn emit_drive_signals(&self, now: DateTime<Utc>) -> Result<Vec<clara_core::DriveSignal>> {
+        let _ = self.form_interests_from_memory_gaps(now)?;
+        self.promote_eligible_candidates(now)?;
+
+        let active = self.list_by_status(InterestStatus::Active)?;
+        let (novelty_offset, relevance_offset) = self.baseline_offsets()?;
+        let cooldown = Duration::seconds(self.policy.revisit_cooldown_secs);
+
+        let mut signals = Vec::new();
+        for rec in active {
+            if let Some(last) = rec.last_explored_at {
+                if now - last < cooldown {
+                    continue;
+                }
+            }
+            let urgency_score = compute_urgency_score(&rec);
+            let context_weight = compute_context_weight(&rec.domain_tags);
+            signals.push(clara_core::DriveSignal {
+                drive_id: rec.id,
+                title: rec.title,
+                rationale: rec.rationale,
+                domain_tags: rec.domain_tags,
+                novelty_score: (rec.novelty_score + novelty_offset).clamp(0.0, 1.0),
+                relevance_score: (rec.relevance_score + relevance_offset).clamp(0.0, 1.0),
+                urgency_score,
+                context_weight,
+                emitted_at: now,
+            });
+        }
+
+        signals.sort_by(|a, b| {
+            b.urgency_score
+                .total_cmp(&a.urgency_score)
+                .then_with(|| b.relevance_score.total_cmp(&a.relevance_score))
+                .then_with(|| b.novelty_score.total_cmp(&a.novelty_score))
+        });
+
+        Ok(signals)
+    }
+
+    /// Return the current persisted `(novelty_offset, relevance_offset)` baseline adjustments.
+    pub fn baseline_offsets(&self) -> Result<(f64, f64)> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let row = conn
+            .query_row(
+                "SELECT novelty_offset, relevance_offset FROM curiosity_baselines WHERE id = 1",
+                [],
+                |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)),
+            )
+            .optional()?;
+        Ok(row.unwrap_or((0.0, 0.0)))
+    }
+
+    /// Apply consolidation feedback to adjust and persist curiosity novelty and relevance
+    /// baseline offsets, clamping each offset to `[-0.25, 0.25]`.
+    pub fn apply_consolidation_feedback(
+        &self,
+        feedback: &clara_core::ConsolidationFeedback,
+    ) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let (cur_novelty, cur_relevance) = tx
+            .query_row(
+                "SELECT novelty_offset, relevance_offset FROM curiosity_baselines WHERE id = 1",
+                [],
+                |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0.0, 0.0));
+
+        let novelty_delta = if feedback.novelty_baseline_delta.is_finite() {
+            feedback.novelty_baseline_delta
+        } else {
+            0.0
+        };
+        let relevance_delta = if feedback.relevance_baseline_delta.is_finite() {
+            feedback.relevance_baseline_delta
+        } else {
+            0.0
+        };
+
+        let next_novelty = (cur_novelty + novelty_delta).clamp(-0.25, 0.25);
+        let next_relevance = (cur_relevance + relevance_delta).clamp(-0.25, 0.25);
+
+        tx.execute(
+            "INSERT INTO curiosity_baselines (id, novelty_offset, relevance_offset, updated_at)
+             VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+                 novelty_offset = excluded.novelty_offset,
+                 relevance_offset = excluded.relevance_offset,
+                 updated_at = excluded.updated_at",
+            params![next_novelty, next_relevance, feedback.observed_at.to_rfc3339()],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn promote_eligible_candidates(&self, now: DateTime<Utc>) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active_count = count_by_status_in_conn(&tx, InterestStatus::Active)?;
+        let slots = self.policy.max_active_interests.saturating_sub(active_count);
+        if slots > 0 {
+            let candidate_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM curiosity_interests
+                     WHERE status = ?1
+                     ORDER BY relevance_score DESC, novelty_score DESC, created_at ASC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(
+                    params![
+                        InterestStatus::Candidate.as_str(),
+                        i64::try_from(slots).unwrap_or(i64::MAX)
+                    ],
+                    |r| r.get(0),
+                )?;
+                rows.collect::<std::result::Result<Vec<String>, _>>()?
+            };
+            let now_s = now.to_rfc3339();
+            for id in candidate_ids {
+                tx.execute(
+                    "UPDATE curiosity_interests SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![InterestStatus::Active.as_str(), now_s, id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Select the highest-utility `Active` interest whose cooldown has elapsed.
@@ -461,6 +612,30 @@ impl CuriosityEngine {
     }
 }
 
+fn compute_urgency_score(rec: &InterestRecord) -> f64 {
+    let freshness_boost = 0.25 / (1.0 + f64::from(rec.investigation_steps));
+    let stall_penalty = 0.10 * f64::from(rec.consecutive_stalls);
+    let raw = 0.65 * rec.relevance_score + freshness_boost - stall_penalty;
+    if raw.is_finite() {
+        raw.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn compute_context_weight(domain_tags: &[String]) -> f64 {
+    let has_gap_tag = domain_tags
+        .iter()
+        .any(|t| t == "knowledge_gap" || t == "verification");
+    if has_gap_tag {
+        0.85
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let tag_bonus = 0.10 * (domain_tags.len().min(3) as f64);
+        (0.50 + tag_bonus).clamp(0.0, 1.0)
+    }
+}
+
 fn is_unsafe_topic(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
@@ -632,5 +807,182 @@ mod tests {
         assert_eq!(metrics.abandoned_interests, 1);
         assert_eq!(metrics.total_verified_findings, 1);
         assert!(metrics.findings_per_1k_tokens > 0.0);
+    }
+
+    #[test]
+    fn emit_drive_signals_forms_gap_interests_respects_cooldown_and_promotes_candidates() {
+        let mem = Arc::new(
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap(),
+        );
+        let now = Utc::now();
+
+        for c in ["WAL reduces fsync cost", "WAL increases write amplification"] {
+            mem.write_record(NewMemory {
+                memory_class: MemoryClass::Working,
+                content: c.into(),
+                subject_key: Some("wal_tradeoff".into()),
+                actor: Actor::Clara,
+                source_provenance: "obs".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.75,
+                verification_status: VerificationStatus::Unverified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+        }
+
+        let engine = CuriosityEngine::open_in_memory(
+            mem,
+            CuriosityPolicy {
+                max_active_interests: 1,
+                revisit_cooldown_secs: 60,
+                max_stalls_before_abandon: 1,
+                ..CuriosityPolicy::default()
+            },
+        )
+        .unwrap();
+
+        // First call forms the contradiction interest (becomes Active, filling max_active_interests=1).
+        let signals = engine.emit_drive_signals(now).unwrap();
+        assert_eq!(signals.len(), 1);
+        let gap_sig = &signals[0];
+        assert!(gap_sig.title.starts_with("Resolve:"));
+        assert!((0.0..=1.0).contains(&gap_sig.novelty_score));
+        assert!((0.0..=1.0).contains(&gap_sig.relevance_score));
+        assert!((0.0..=1.0).contains(&gap_sig.urgency_score));
+        assert!((0.0..=1.0).contains(&gap_sig.context_weight));
+        assert_eq!(gap_sig.emitted_at, now);
+
+        // Propose a second interest; since max_active_interests=1, it is stored as Candidate.
+        let cand = engine
+            .propose_candidate(
+                "Zero-copy ring buffers in Rust",
+                "Investigate lock-free SPSC ring buffer designs.",
+                vec!["systems".into()],
+                0.8,
+                now,
+            )
+            .unwrap();
+        assert_eq!(cand.status, InterestStatus::Candidate);
+
+        // Record a verified finding on gap_sig so its last_explored_at is set to `now`.
+        let _ = engine
+            .record_investigation_step(gap_sig.drive_id, Some("Verified WAL trade-offs."), 50, now)
+            .unwrap();
+
+        // Within cooldown (now + 10s), gap_sig is suppressed; candidate is still waiting because gap_sig is Active.
+        let during_cooldown = engine
+            .emit_drive_signals(now + Duration::seconds(10))
+            .unwrap();
+        assert!(during_cooldown.is_empty());
+
+        // After cooldown (now + 61s), gap_sig is emitted again with reduced urgency (steps=1).
+        let after_cooldown = engine
+            .emit_drive_signals(now + Duration::seconds(61))
+            .unwrap();
+        assert_eq!(after_cooldown.len(), 1);
+        assert_eq!(after_cooldown[0].drive_id, gap_sig.drive_id);
+        assert!(after_cooldown[0].urgency_score < gap_sig.urgency_score);
+
+        // Stall gap_sig to abandon it (max_stalls_before_abandon = 1), freeing the Active slot.
+        let abandoned = engine
+            .record_investigation_step(gap_sig.drive_id, None, 10, now + Duration::seconds(61))
+            .unwrap();
+        assert_eq!(abandoned.status, InterestStatus::Abandoned);
+
+        // Next emit_drive_signals promotes `cand` from Candidate -> Active and emits it.
+        let promoted_signals = engine
+            .emit_drive_signals(now + Duration::seconds(62))
+            .unwrap();
+        assert_eq!(promoted_signals.len(), 1);
+        assert_eq!(promoted_signals[0].drive_id, cand.id);
+    }
+
+    #[test]
+    fn apply_consolidation_feedback_persists_offsets_and_affects_emitted_signals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Arc::new(
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap(),
+        );
+        let db_path = dir.path().join("curiosity.db");
+        let engine = CuriosityEngine::open(&db_path, mem.clone(), CuriosityPolicy::default()).unwrap();
+        let now = Utc::now();
+
+        assert_eq!(engine.baseline_offsets().unwrap(), (0.0, 0.0));
+
+        let interest = engine
+            .propose_candidate(
+                "Deterministic replay logs",
+                "Evaluate compact binary event logs for deterministic replay.",
+                vec!["systems".into()],
+                0.60,
+                now,
+            )
+            .unwrap();
+
+        let baseline_signals = engine.emit_drive_signals(now).unwrap();
+        assert_eq!(baseline_signals.len(), 1);
+        let base_novelty = baseline_signals[0].novelty_score;
+        let base_relevance = baseline_signals[0].relevance_score;
+        assert!((base_relevance - 0.60).abs() < 1e-9);
+        assert!((base_novelty - interest.novelty_score).abs() < 1e-9);
+
+        // Apply consolidation feedback with negative novelty delta and positive relevance delta.
+        let feedback = clara_core::ConsolidationFeedback {
+            consolidated_count: 5,
+            deduplicated_count: 2,
+            promoted_patterns: vec!["wal".into()],
+            top_themes: vec!["systems".into()],
+            novelty_baseline_delta: -0.15,
+            relevance_baseline_delta: 0.12,
+            observed_at: now + Duration::seconds(5),
+        };
+        engine.apply_consolidation_feedback(&feedback).unwrap();
+
+        let (nov_off, rel_off) = engine.baseline_offsets().unwrap();
+        assert!((nov_off - (-0.15)).abs() < 1e-9);
+        assert!((rel_off - 0.12).abs() < 1e-9);
+
+        // Reopen from disk to verify persistence across restarts.
+        drop(engine);
+        let reopened = CuriosityEngine::open(&db_path, mem, CuriosityPolicy::default()).unwrap();
+        let (reopened_nov, reopened_rel) = reopened.baseline_offsets().unwrap();
+        assert!((reopened_nov - (-0.15)).abs() < 1e-9);
+        assert!((reopened_rel - 0.12).abs() < 1e-9);
+
+        let adjusted_signals = reopened
+            .emit_drive_signals(now + Duration::seconds(10))
+            .unwrap();
+        assert_eq!(adjusted_signals.len(), 1);
+        assert!(
+            (adjusted_signals[0].novelty_score - (base_novelty - 0.15).clamp(0.0, 1.0)).abs()
+                < 1e-9
+        );
+        assert!(
+            (adjusted_signals[0].relevance_score - (base_relevance + 0.12).clamp(0.0, 1.0)).abs()
+                < 1e-9
+        );
+
+        // Verify clamping to [-0.25, 0.25].
+        reopened
+            .apply_consolidation_feedback(&clara_core::ConsolidationFeedback {
+                consolidated_count: 1,
+                deduplicated_count: 0,
+                promoted_patterns: vec![],
+                top_themes: vec![],
+                novelty_baseline_delta: -0.50,
+                relevance_baseline_delta: 0.50,
+                observed_at: now + Duration::seconds(15),
+            })
+            .unwrap();
+        let (clamped_nov, clamped_rel) = reopened.baseline_offsets().unwrap();
+        assert!((clamped_nov - (-0.25)).abs() < 1e-9);
+        assert!((clamped_rel - 0.25).abs() < 1e-9);
     }
 }

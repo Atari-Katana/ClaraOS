@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use clara_bureau::{AgentResult, BureauExecutor, BureauRuntime, BureauStore, StoredBureauTask};
 use clara_conversation::{
     assemble_prompt_with_budget, SessionRecord, SessionStore, TurnRecord, TurnStatus,
@@ -26,7 +26,7 @@ use clara_memory::{
     MemoryEngine, NewMemory, VerificationStatus,
 };
 use clara_observatory::{BehaviorOrigin, NewObservation, ObservationCategory, ObservatoryStore};
-use clara_projects::{ManagedProject, ProjectManager, ProjectStatus};
+use clara_projects::{GoalGenerator, GoalPolicy, ManagedProject, ProjectManager, ProjectStatus};
 use clara_supervisor::{QuotaTracker, ResourceQuota, Supervisor, SupervisorStore};
 use clara_uto::TemporalStore;
 use clara_voice::{build_tts_engine, SubprocessAudioBackend, TtsStreamSink};
@@ -354,6 +354,7 @@ pub struct ClaraRuntime {
     curiosity: Arc<CuriosityEngine>,
     bureau: Arc<BureauRuntime>,
     projects: Arc<ProjectManager>,
+    goals: Arc<GoalGenerator>,
     sessions: Arc<SessionStore>,
     scheduler: Option<Arc<InferenceScheduler>>,
     vram_tracker: Arc<VramBudgetTracker>,
@@ -507,6 +508,10 @@ impl ClaraRuntime {
             Arc::clone(&temporal),
             Arc::clone(&bureau),
         )?);
+        let goals = Arc::new(GoalGenerator::open(
+            &paths.data_dir.join("goals.sqlite3"),
+            GoalPolicy::default(),
+        )?);
         let sessions = Arc::new(SessionStore::open(
             &paths.data_dir.join("sessions.sqlite3"),
         )?);
@@ -526,6 +531,7 @@ impl ClaraRuntime {
             curiosity,
             bureau,
             projects,
+            goals,
             sessions,
             scheduler,
             vram_tracker,
@@ -705,6 +711,35 @@ impl ClaraRuntime {
     #[must_use]
     pub const fn projects(&self) -> &Arc<ProjectManager> {
         &self.projects
+    }
+
+    /// Access the autonomous goal generator.
+    #[must_use]
+    pub const fn goals(&self) -> &Arc<GoalGenerator> {
+        &self.goals
+    }
+
+    /// Emit internal drive signals from [`CuriosityEngine`] and ingest them into
+    /// [`GoalGenerator`] so autonomous cognition pulls ranked goals.
+    pub fn sync_drives_to_goals(&self, now: DateTime<Utc>) -> Result<usize> {
+        let signals = self.curiosity.emit_drive_signals(now)?;
+        if signals.is_empty() {
+            return Ok(0);
+        }
+        let ingested = self.goals.ingest_drive_signals(&signals, now)?;
+        Ok(ingested.len())
+    }
+
+    /// Run memory consolidation & procedural pattern promotion, then route
+    /// [`clara_core::ConsolidationFeedback`] upward to [`CuriosityEngine`] and [`GoalGenerator`].
+    pub fn run_consolidation_cycle(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<clara_core::ConsolidationFeedback> {
+        let (_summary, feedback) = self.memory.consolidate_and_promote(16, 2, now)?;
+        self.curiosity.apply_consolidation_feedback(&feedback)?;
+        self.goals.apply_consolidation_feedback(&feedback)?;
+        Ok(feedback)
     }
 
     /// Access the durable conversation session store.

@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use clara_core::temporal::{Actor, RecordId, Revision};
 use serde::{Deserialize, Serialize};
 
-/// Five interconnected memory classes per Amendment 002 Section B.
+/// Six interconnected memory classes per Amendment 002 Section B + Procedural.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryClass {
@@ -13,6 +13,7 @@ pub enum MemoryClass {
     Semantic,
     Autobiographical,
     ReflectiveProject,
+    Procedural,
 }
 
 impl MemoryClass {
@@ -24,6 +25,7 @@ impl MemoryClass {
             Self::Semantic => "semantic",
             Self::Autobiographical => "autobiographical",
             Self::ReflectiveProject => "reflective_project",
+            Self::Procedural => "procedural",
         }
     }
 
@@ -35,6 +37,7 @@ impl MemoryClass {
             "semantic" => Some(Self::Semantic),
             "autobiographical" => Some(Self::Autobiographical),
             "reflective_project" => Some(Self::ReflectiveProject),
+            "procedural" => Some(Self::Procedural),
             _ => None,
         }
     }

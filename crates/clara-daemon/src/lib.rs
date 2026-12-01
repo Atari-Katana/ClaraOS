@@ -152,6 +152,7 @@ pub async fn run_loop(
             CognitiveBudget::default(),
             Utc::now(),
         )
+        .with_goal_generator(Arc::clone(runtime.goals()))
     });
 
     let mut runtime_shutdown_rx = runtime.shutdown_rx();
@@ -184,10 +185,53 @@ pub async fn run_loop(
                     tokio::task::spawn_blocking(move || gov.control_state()).await;
                 match control_state_res {
                     Ok(Ok(AutonomyControlState::Enabled)) => {
+                        let rt_sync = Arc::clone(&runtime);
+                        match tokio::task::spawn_blocking(move || {
+                            rt_sync.sync_drives_to_goals(Utc::now())
+                        })
+                        .await
+                        {
+                            Ok(Ok(count)) => {
+                                if count > 0 {
+                                    debug!(goals_synced = count, "synced curiosity drives into goal generator");
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                error!(error = %err, "failed to sync drives to goals");
+                            }
+                            Err(err) => {
+                                error!(error = %err, "drive-to-goal sync task failed");
+                            }
+                        }
                         if let Some(ref cog) = cognitive_loop {
                             run_cognitive_tick(cog, runtime.observatory()).await;
                         } else {
                             run_supervisor_tick(runtime.supervisor()).await;
+                        }
+                        if library_tick_counter % 20 == 0 {
+                            let rt_cons = Arc::clone(&runtime);
+                            match tokio::task::spawn_blocking(move || {
+                                rt_cons.run_consolidation_cycle(Utc::now())
+                            })
+                            .await
+                            {
+                                Ok(Ok(fb)) => {
+                                    if fb.consolidated_count > 0 || !fb.promoted_patterns.is_empty()
+                                    {
+                                        debug!(
+                                            consolidated = fb.consolidated_count,
+                                            promoted = fb.promoted_patterns.len(),
+                                            "completed memory consolidation & baseline feedback"
+                                        );
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    error!(error = %err, "consolidation cycle failed");
+                                }
+                                Err(err) => {
+                                    error!(error = %err, "consolidation cycle task failed");
+                                }
+                            }
                         }
                         evaluate_projects_tick(&runtime).await;
                     }

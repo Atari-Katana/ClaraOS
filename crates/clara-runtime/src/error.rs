@@ -29,6 +29,10 @@ pub enum RuntimeError {
     #[error("project error: {0}")]
     Projects(#[from] clara_projects::ProjectError),
 
+    /// Curiosity engine failure.
+    #[error("curiosity error: {0}")]
+    Curiosity(#[from] clara_curiosity::CuriosityError),
+
     /// Autonomy governor failure.
     #[error("governor error: {0}")]
     Governor(#[from] clara_governor::GovernorError),

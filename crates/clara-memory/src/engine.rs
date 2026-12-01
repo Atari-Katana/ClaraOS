@@ -1234,6 +1234,289 @@ impl MemoryEngine {
         }
         Ok(results)
     }
+
+    /// Persist an autonomous [`clara_core::ActionTelemetry`] event as a temporally
+    /// tagged `Episodic` memory record.
+    pub fn record_action_telemetry(
+        &self,
+        telemetry: &clara_core::ActionTelemetry,
+    ) -> Result<MemoryRecord> {
+        let drive_part = match (telemetry.drive_label.as_deref(), telemetry.drive_id) {
+            (Some(label), Some(id)) => format!("{label} ({id})"),
+            (Some(label), None) => label.to_string(),
+            (None, Some(id)) => id.to_string(),
+            (None, None) => "none".to_string(),
+        };
+        let goal_part = match (telemetry.goal_title.as_deref(), telemetry.goal_id) {
+            (Some(title), Some(id)) => format!("{title} ({id})"),
+            (Some(title), None) => title.to_string(),
+            (None, Some(id)) => id.to_string(),
+            (None, None) => "none".to_string(),
+        };
+        let content = format!(
+            "Autonomous action telemetry: drive={drive_part}; goal={goal_part}; action={}; outcome={}; reason={}; tokens_used={}",
+            telemetry.action_taken, telemetry.outcome, telemetry.reason, telemetry.tokens_used
+        );
+        self.write_record(NewMemory {
+            memory_class: MemoryClass::Episodic,
+            content,
+            subject_key: telemetry
+                .goal_id
+                .map(|g| format!("action_telemetry:{g}")),
+            actor: Actor::Clara,
+            source_provenance: "autonomous_action_telemetry".to_string(),
+            untrusted_source: false,
+            observed_at: telemetry.observed_at,
+            valid_from: Some(telemetry.observed_at),
+            valid_until: None,
+            confidence: 1.0,
+            verification_status: VerificationStatus::Verified,
+            access_class: AccessClass::Internal,
+            project_id: None,
+            event_id: None,
+            idempotency_key: None,
+        })
+    }
+
+    /// Query episodic action telemetry records semantically as of an optional timestamp.
+    pub fn query_action_telemetry(
+        &self,
+        query: &str,
+        limit: usize,
+        as_of: Option<DateTime<Utc>>,
+    ) -> Result<Vec<MemorySearchHit>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let candidate_limit = limit.saturating_mul(4).max(32);
+        let mut hits = self.search_semantic(
+            query,
+            candidate_limit,
+            AccessClass::Internal,
+            false,
+            as_of,
+        )?;
+        hits.retain(|hit| {
+            hit.record.memory_class == MemoryClass::Episodic
+                && hit.record.source_provenance == "autonomous_action_telemetry"
+        });
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    /// Promote a recurring operational pattern into a verified `Procedural` memory record,
+    /// superseding any prior version with the same `pattern_key` and linking `DerivedFrom` edges.
+    pub fn promote_operational_pattern(
+        &self,
+        pattern_key: &str,
+        description: &str,
+        derived_from_ids: &[RecordId],
+        now: DateTime<Utc>,
+    ) -> Result<MemoryRecord> {
+        let subject_key = format!("procedural:{pattern_key}");
+        self.supersede_by_subject_key(&subject_key, now)?;
+        let record = self.write_record(NewMemory {
+            memory_class: MemoryClass::Procedural,
+            content: description.to_string(),
+            subject_key: Some(subject_key),
+            actor: Actor::Clara,
+            source_provenance: "procedural_promotion".to_string(),
+            untrusted_source: false,
+            observed_at: now,
+            valid_from: Some(now),
+            valid_until: None,
+            confidence: 0.9,
+            verification_status: VerificationStatus::Verified,
+            access_class: AccessClass::Internal,
+            project_id: None,
+            event_id: None,
+            idempotency_key: None,
+        })?;
+        for &src_id in derived_from_ids {
+            self.add_edge(record.id, src_id, EdgeKind::DerivedFrom)?;
+        }
+        Ok(record)
+    }
+
+    /// Consolidate working memories, compact duplicates, and promote recurring
+    /// successful `autonomous_action_telemetry` patterns into `MemoryClass::Procedural`.
+    #[allow(clippy::too_many_lines)]
+    pub fn consolidate_and_promote(
+        &self,
+        max_items: usize,
+        min_pattern_occurrences: usize,
+        now: DateTime<Utc>,
+    ) -> Result<(Option<MemoryRecord>, clara_core::ConsolidationFeedback)> {
+        let summary = self.consolidate_working_memories(max_items, None)?;
+        let compaction = self.compact_and_deduplicate()?;
+
+        let episodic = self.list_recent_records(
+            Some(MemoryClass::Episodic),
+            AccessClass::Internal,
+            100,
+            Some(now),
+        )?;
+
+        let threshold = min_pattern_occurrences.max(1);
+        let (sorted_patterns, top_themes) = collect_telemetry_patterns(&episodic);
+
+        let mut promoted_patterns = Vec::new();
+        for (pattern_key, candidate) in sorted_patterns {
+            if candidate.ids.len() >= threshold {
+                let description =
+                    if candidate.goal_label.is_empty() || candidate.goal_label == "none" {
+                        format!(
+                            "Operational pattern '{}' succeeded {} times",
+                            candidate.action_label,
+                            candidate.ids.len()
+                        )
+                    } else {
+                        format!(
+                            "Operational pattern '{}' succeeded {} times (goal: {})",
+                            candidate.action_label,
+                            candidate.ids.len(),
+                            candidate.goal_label
+                        )
+                    };
+                self.promote_operational_pattern(
+                    &pattern_key,
+                    &description,
+                    &candidate.ids,
+                    now,
+                )?;
+                promoted_patterns.push(pattern_key);
+            }
+        }
+
+        let consolidated_count = summary
+            .as_ref()
+            .map_or(0, |s| parse_consolidated_item_count(&s.content).unwrap_or(1));
+        let deduplicated_count = compaction.deduplicated;
+
+        let consolidated_f = f64::from(u32::try_from(consolidated_count).unwrap_or(u32::MAX));
+        let dedup_f = f64::from(u32::try_from(deduplicated_count).unwrap_or(u32::MAX));
+        let promoted_f = f64::from(u32::try_from(promoted_patterns.len()).unwrap_or(u32::MAX));
+
+        let novelty_baseline_delta = (consolidated_f * 0.02 - dedup_f * 0.01).clamp(-0.15, 0.15);
+        let relevance_baseline_delta =
+            (promoted_f * 0.03 + consolidated_f * 0.01).clamp(-0.15, 0.15);
+
+        let feedback = clara_core::ConsolidationFeedback {
+            consolidated_count,
+            deduplicated_count,
+            promoted_patterns,
+            top_themes,
+            novelty_baseline_delta,
+            relevance_baseline_delta,
+            observed_at: now,
+        };
+
+        Ok((summary, feedback))
+    }
+}
+
+struct PatternCandidate {
+    action_label: String,
+    goal_label: String,
+    ids: Vec<RecordId>,
+}
+
+fn collect_telemetry_patterns(
+    episodic: &[MemoryRecord],
+) -> (Vec<(String, PatternCandidate)>, Vec<String>) {
+    let mut pattern_groups: HashMap<String, PatternCandidate> = HashMap::new();
+    let mut theme_counts: HashMap<String, usize> = HashMap::new();
+
+    for rec in episodic {
+        if rec.source_provenance != "autonomous_action_telemetry" {
+            continue;
+        }
+        let outcome = extract_telemetry_field(&rec.content, "outcome")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(outcome.as_str(), "complete" | "success") {
+            continue;
+        }
+        let action_raw = extract_telemetry_field(&rec.content, "action").unwrap_or("");
+        let goal_raw = extract_telemetry_field(&rec.content, "goal").unwrap_or("");
+
+        if !goal_raw.is_empty() && goal_raw != "none" {
+            *theme_counts.entry(goal_raw.to_string()).or_insert(0) += 1;
+        } else if !action_raw.is_empty() && action_raw != "none" {
+            *theme_counts.entry(action_raw.to_string()).or_insert(0) += 1;
+        }
+
+        let label = if !action_raw.is_empty() && action_raw != "none" {
+            action_raw
+        } else if !goal_raw.is_empty() && goal_raw != "none" {
+            goal_raw
+        } else {
+            continue;
+        };
+        let pattern_key = normalize_pattern_key(label);
+        if pattern_key.is_empty() {
+            continue;
+        }
+
+        let entry = pattern_groups
+            .entry(pattern_key)
+            .or_insert_with(|| PatternCandidate {
+                action_label: label.to_string(),
+                goal_label: goal_raw.to_string(),
+                ids: Vec::new(),
+            });
+        entry.ids.push(rec.id);
+    }
+
+    let mut sorted_patterns: Vec<(String, PatternCandidate)> = pattern_groups.into_iter().collect();
+    sorted_patterns.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut themes: Vec<(String, usize)> = theme_counts.into_iter().collect();
+    themes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let top_themes: Vec<String> = themes.into_iter().take(5).map(|(t, _)| t).collect();
+
+    (sorted_patterns, top_themes)
+}
+
+fn extract_telemetry_field<'a>(content: &'a str, key: &str) -> Option<&'a str> {
+    let body = content
+        .strip_prefix("Autonomous action telemetry:")
+        .unwrap_or(content);
+    for part in body.split(';') {
+        if let Some(rest) = part.trim().strip_prefix(key) {
+            if let Some(val) = rest.strip_prefix('=') {
+                return Some(val.trim());
+            }
+        }
+    }
+    None
+}
+
+fn normalize_pattern_key(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut prev_underscore = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+fn parse_consolidated_item_count(content: &str) -> Option<usize> {
+    content
+        .strip_prefix("Consolidated summary (")?
+        .split_whitespace()
+        .next()?
+        .parse::<usize>()
+        .ok()
 }
 
 fn write_or_get_idempotent_in_tx(
@@ -2256,5 +2539,253 @@ mod tests {
             eprintln!("hit score={:.4} content={}", h.score, h.record.content);
         }
         assert!(hits.iter().any(|h| h.record.content.contains("us-east4")));
+    }
+
+    #[test]
+    fn action_telemetry_persists_episodic_and_is_retrievable() {
+        let engine =
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
+        let observed_at = Utc::now();
+        let drive_id = RecordId::new();
+        let goal_id = RecordId::new();
+        let telemetry = clara_core::ActionTelemetry {
+            drive_id: Some(drive_id),
+            drive_label: Some("Investigate telemetry gaps".to_string()),
+            goal_id: Some(goal_id),
+            goal_title: Some("Audit episodic memory persistence".to_string()),
+            action_taken: "record_insight".to_string(),
+            outcome: "complete".to_string(),
+            reason: "Verified episodic write path".to_string(),
+            tokens_used: 128,
+            observed_at,
+        };
+
+        let rec = engine.record_action_telemetry(&telemetry).unwrap();
+        assert_eq!(rec.memory_class, MemoryClass::Episodic);
+        assert_eq!(
+            rec.subject_key.as_deref(),
+            Some(format!("action_telemetry:{goal_id}").as_str())
+        );
+        assert_eq!(rec.source_provenance, "autonomous_action_telemetry");
+        assert_eq!(rec.observed_at, observed_at);
+        assert_eq!(rec.valid_from, Some(observed_at));
+        assert!(rec.content.contains("Investigate telemetry gaps"));
+        assert!(rec.content.contains("Audit episodic memory persistence"));
+        assert!(rec.content.contains("record_insight"));
+        assert!(rec.content.contains("complete"));
+        assert!(rec.content.contains("Verified episodic write path"));
+
+        let recent = engine
+            .list_recent_records(
+                Some(MemoryClass::Episodic),
+                AccessClass::Internal,
+                10,
+                Some(observed_at),
+            )
+            .unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, rec.id);
+
+        let semantic_hits = engine
+            .search_semantic(
+                "Audit episodic memory persistence",
+                5,
+                AccessClass::Internal,
+                false,
+                Some(observed_at),
+            )
+            .unwrap();
+        assert!(semantic_hits.iter().any(|h| h.record.id == rec.id));
+
+        let telemetry_hits = engine
+            .query_action_telemetry("Investigate telemetry gaps", 5, Some(observed_at))
+            .unwrap();
+        assert_eq!(telemetry_hits.len(), 1);
+        assert_eq!(telemetry_hits[0].record.id, rec.id);
+
+        // Temporal boundary: querying before valid_from should exclude the record.
+        let before = observed_at - chrono::Duration::seconds(10);
+        let prior_hits = engine
+            .query_action_telemetry("Investigate telemetry gaps", 5, Some(before))
+            .unwrap();
+        assert!(prior_hits.is_empty());
+    }
+
+    #[test]
+    fn memory_class_procedural_roundtrip() {
+        assert_eq!(MemoryClass::Procedural.as_str(), "procedural");
+        assert_eq!(
+            MemoryClass::from_db_str("procedural"),
+            Some(MemoryClass::Procedural)
+        );
+    }
+
+    #[test]
+    fn promote_operational_pattern_writes_procedural_supersedes_and_links_edges() {
+        let engine =
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
+        let t1 = Utc::now();
+        let ep1 = engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Episodic,
+                content: "Checked workspace build".to_string(),
+                subject_key: None,
+                actor: Actor::Clara,
+                source_provenance: "test".to_string(),
+                untrusted_source: false,
+                observed_at: t1,
+                valid_from: Some(t1),
+                valid_until: None,
+                confidence: 1.0,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        let v1 = engine
+            .promote_operational_pattern(
+                "run_checks",
+                "Run cargo check before committing",
+                &[ep1.id],
+                t1,
+            )
+            .unwrap();
+        assert_eq!(v1.memory_class, MemoryClass::Procedural);
+        assert_eq!(v1.subject_key.as_deref(), Some("procedural:run_checks"));
+        assert_eq!(v1.source_provenance, "procedural_promotion");
+        assert_eq!(v1.verification_status, VerificationStatus::Verified);
+        assert_eq!(v1.access_class, AccessClass::Internal);
+        assert!((v1.confidence - 0.9).abs() < f64::EPSILON);
+
+        let t2 = t1 + chrono::Duration::seconds(5);
+        let v2 = engine
+            .promote_operational_pattern(
+                "run_checks",
+                "Run cargo check and clippy before committing",
+                &[ep1.id],
+                t2,
+            )
+            .unwrap();
+        assert_eq!(v2.memory_class, MemoryClass::Procedural);
+
+        let active = engine
+            .list_by_subject_key("procedural:run_checks", AccessClass::Internal, false)
+            .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, v2.id);
+
+        let all_versions = engine
+            .list_by_subject_key("procedural:run_checks", AccessClass::Internal, true)
+            .unwrap();
+        assert_eq!(all_versions.len(), 2);
+        assert!(all_versions
+            .iter()
+            .any(|r| r.id == v1.id && r.verification_status == VerificationStatus::Superseded));
+
+        // Verify DerivedFrom edge exists in SQLite.
+        let conn = engine.conn.lock().unwrap();
+        let edge_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM memory_edges WHERE from_id = ?1 AND to_id = ?2 AND kind = ?3",
+                params![v2.id.to_string(), ep1.id.to_string(), EdgeKind::DerivedFrom.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(edge_count, 1);
+    }
+
+    #[test]
+    fn consolidate_and_promote_promotes_recurring_action_telemetry() {
+        let engine =
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
+        let now = Utc::now();
+
+        let write_note = |class: MemoryClass, content: String| {
+            engine
+                .write_record(NewMemory {
+                    memory_class: class,
+                    content,
+                    subject_key: None,
+                    actor: Actor::Clara,
+                    source_provenance: "test".to_string(),
+                    untrusted_source: false,
+                    observed_at: now,
+                    valid_from: None,
+                    valid_until: None,
+                    confidence: 0.9,
+                    verification_status: VerificationStatus::Verified,
+                    access_class: AccessClass::Internal,
+                    project_id: None,
+                    event_id: None,
+                    idempotency_key: None,
+                })
+                .unwrap();
+        };
+
+        for i in 0..2 {
+            write_note(MemoryClass::Working, format!("Working note {i}"));
+            write_note(
+                MemoryClass::Semantic,
+                "Duplicate fact about workspace".to_string(),
+            );
+        }
+
+        for i in 0..2 {
+            engine
+                .record_action_telemetry(&clara_core::ActionTelemetry {
+                    drive_id: Some(RecordId::new()),
+                    drive_label: Some("Code quality".to_string()),
+                    goal_id: Some(RecordId::new()),
+                    goal_title: Some("Verify workspace compiles".to_string()),
+                    action_taken: "run_cargo_check".to_string(),
+                    outcome: "complete".to_string(),
+                    reason: format!("Pass #{i}"),
+                    tokens_used: 50 + i,
+                    observed_at: now - chrono::Duration::seconds(10 - i64::try_from(i).unwrap()),
+                })
+                .unwrap();
+        }
+
+        for (action, outcome) in [("deploy_prod", "failed"), ("one_off_action", "success")] {
+            engine
+                .record_action_telemetry(&clara_core::ActionTelemetry {
+                    drive_id: None,
+                    drive_label: None,
+                    goal_id: Some(RecordId::new()),
+                    goal_title: Some("Auxiliary task".to_string()),
+                    action_taken: action.to_string(),
+                    outcome: outcome.to_string(),
+                    reason: "Checked".to_string(),
+                    tokens_used: 20,
+                    observed_at: now,
+                })
+                .unwrap();
+        }
+
+        let (summary, feedback) = engine.consolidate_and_promote(10, 2, now).unwrap();
+        assert!(summary.is_some());
+        assert_eq!(feedback.consolidated_count, 2);
+        assert_eq!(feedback.deduplicated_count, 1);
+        assert_eq!(feedback.promoted_patterns, vec!["run_cargo_check"]);
+        assert!((-0.15..=0.15).contains(&feedback.novelty_baseline_delta));
+        assert!((-0.15..=0.15).contains(&feedback.relevance_baseline_delta));
+        assert_eq!(feedback.observed_at, now);
+
+        let procedural = engine
+            .list_recent_records(
+                Some(MemoryClass::Procedural),
+                AccessClass::Internal,
+                10,
+                Some(now),
+            )
+            .unwrap();
+        assert_eq!(procedural.len(), 1);
+        assert_eq!(
+            procedural[0].subject_key.as_deref(),
+            Some("procedural:run_cargo_check")
+        );
     }
 }

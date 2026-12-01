@@ -6,10 +6,12 @@ use std::time::Instant;
 
 use chrono::{DateTime, Duration, Utc};
 use clara_core::temporal::{Actor, RecordId};
+use clara_core::{ActionTelemetry, GoalFeedback, GoalStatus};
 use clara_memory::{
     AccessClass, EdgeKind, MemoryClass, MemoryEngine, MemorySearchHit, MemorySignal, NewMemory,
     VerificationStatus,
 };
+use clara_projects::{GoalGenerator, GoalRecord};
 use clara_supervisor::{EventStatus, LifecycleState, Supervisor, SupervisorEvent, WorkPermit};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex};
@@ -40,6 +42,7 @@ pub struct CognitiveLoop {
     memory: Arc<MemoryEngine>,
     reasoner: Arc<dyn CognitiveReasoner>,
     budget: Mutex<BudgetTracker>,
+    goal_generator: Option<Arc<GoalGenerator>>,
 }
 
 impl CognitiveLoop {
@@ -57,7 +60,16 @@ impl CognitiveLoop {
             memory,
             reasoner,
             budget: Mutex::new(BudgetTracker::new(budget, now)),
+            goal_generator: None,
         }
+    }
+
+    /// Attach a [`GoalGenerator`] so autonomous idle cycles pull ranked goals
+    /// and report [`GoalFeedback`].
+    #[must_use]
+    pub fn with_goal_generator(mut self, goal_generator: Arc<GoalGenerator>) -> Self {
+        self.goal_generator = Some(goal_generator);
+        self
     }
 
     /// Execute one bounded `Observe -> Evaluate -> Retrieve -> Reason -> Decide -> Persist -> Schedule`
@@ -101,12 +113,25 @@ impl CognitiveLoop {
         cancel_rx: watch::Receiver<bool>,
         claimed: &mut Option<(SupervisorEvent, WorkPermit)>,
     ) -> Result<CycleOutcome> {
-        let signals = self.memory.collect_active_signals(4)?;
-
-        if claimed.is_none() && signals.is_empty() {
-            debug!("idle restraint: no pending events or active memory signals");
-            return Ok(CycleOutcome::IdleRestraint);
-        }
+        let was_autonomous = claimed.is_none();
+        let mut active_goal: Option<GoalRecord> = None;
+        let signals = if claimed.is_some() {
+            self.memory.collect_active_signals(4)?
+        } else if let Some(ref generator) = self.goal_generator {
+            active_goal = generator.next_ranked_goal(now)?;
+            if active_goal.is_none() {
+                debug!("idle restraint: no pending events or ranked goals");
+                return Ok(CycleOutcome::IdleRestraint);
+            }
+            Vec::new()
+        } else {
+            let sigs = self.memory.collect_active_signals(4)?;
+            if sigs.is_empty() {
+                debug!("idle restraint: no pending events or active memory signals");
+                return Ok(CycleOutcome::IdleRestraint);
+            }
+            sigs
+        };
 
         // 2. EVALUATE: enforce cycle/token budgets and no-op backoff.
         {
@@ -123,6 +148,17 @@ impl CognitiveLoop {
                     self.supervisor
                         .transition_to(LifecycleState::Idle, Some("budget restrained"))
                         .await?;
+                }
+                if let Some(ref goal) = active_goal {
+                    self.report_goal_feedback(
+                        goal,
+                        GoalStatus::Blocked {
+                            reason: "budget or noop backoff restrained".to_string(),
+                            metadata: serde_json::json!({ "phase": "evaluate" }),
+                        },
+                        0,
+                        now,
+                    )?;
                 }
                 return Ok(CycleOutcome::BudgetRestrained);
             }
@@ -141,6 +177,7 @@ impl CognitiveLoop {
                 .as_ref()
                 .map(|(e, _)| (e.kind.as_str(), e.payload_json.as_str())),
             &signals,
+            active_goal.as_ref(),
         );
         let hits =
             self.memory
@@ -151,6 +188,7 @@ impl CognitiveLoop {
                 .as_ref()
                 .map(|(e, _)| (e.kind.as_str(), e.payload_json.as_str())),
             &signals,
+            active_goal.as_ref(),
             &hits,
         );
 
@@ -162,6 +200,17 @@ impl CognitiveLoop {
                     .store()
                     .set_event_status(ev.id, EventStatus::Pending)?;
                 drop(permit);
+            }
+            if let Some(ref goal) = active_goal {
+                self.report_goal_feedback(
+                    goal,
+                    GoalStatus::Blocked {
+                        reason: "inference queue quota saturated".to_string(),
+                        metadata: serde_json::json!({ "phase": "reason_quota" }),
+                    },
+                    0,
+                    now,
+                )?;
             }
             self.supervisor
                 .transition_to(
@@ -188,18 +237,46 @@ impl CognitiveLoop {
             }
             if matches!(
                 cur_state,
-                LifecycleState::Suspended | LifecycleState::ShuttingDown | LifecycleState::AwaitingResources
+                LifecycleState::Suspended
+                    | LifecycleState::ShuttingDown
+                    | LifecycleState::AwaitingResources
             ) {
+                if let Some(ref goal) = active_goal {
+                    self.report_goal_feedback(
+                        goal,
+                        GoalStatus::Blocked {
+                            reason: format!("supervisor state {cur_state:?}"),
+                            metadata: serde_json::json!({ "phase": "acquire_work" }),
+                        },
+                        0,
+                        now,
+                    )?;
+                }
                 return Ok(CycleOutcome::IdleRestraint);
             }
             let Some(permit) = self.supervisor.quotas().try_acquire_work() else {
+                if let Some(ref goal) = active_goal {
+                    self.report_goal_feedback(
+                        goal,
+                        GoalStatus::Blocked {
+                            reason: "work permit quota exhausted".to_string(),
+                            metadata: serde_json::json!({ "phase": "acquire_work" }),
+                        },
+                        0,
+                        now,
+                    )?;
+                }
                 return Ok(CycleOutcome::BudgetRestrained);
             };
             signal_permit = Some(permit);
             self.supervisor
                 .transition_to(
                     LifecycleState::Evaluating,
-                    Some("evaluating memory signals"),
+                    Some(if active_goal.is_some() {
+                        "evaluating ranked goal"
+                    } else {
+                        "evaluating memory signals"
+                    }),
                 )
                 .await?;
         }
@@ -207,7 +284,26 @@ impl CognitiveLoop {
             .transition_to(LifecycleState::Reasoning, Some("cognitive reasoning"))
             .await?;
 
-        let reason_out = self.reasoner.reason(prompt, cancel_rx).await?;
+        let reason_out = match self.reasoner.reason(prompt, cancel_rx).await {
+            Ok(out) => out,
+            Err(err) => {
+                if let Some(ref goal) = active_goal {
+                    let status = if matches!(err, CognitionError::Cancelled) {
+                        GoalStatus::Overridden {
+                            reason: err.to_string(),
+                            metadata: serde_json::json!({ "phase": "reason" }),
+                        }
+                    } else {
+                        GoalStatus::Blocked {
+                            reason: err.to_string(),
+                            metadata: serde_json::json!({ "phase": "reason" }),
+                        }
+                    };
+                    let _ = self.report_goal_feedback(goal, status, 0, now);
+                }
+                return Err(err);
+            }
+        };
 
         // 5. DECIDE & 6. PERSIST & 7. SCHEDULE
         let event_id = claimed.as_ref().map(|(e, _)| e.id);
@@ -220,6 +316,28 @@ impl CognitiveLoop {
         let useful = self
             .apply_decision(&reason_out.decision, now, event_id, project_id, &hits)
             .await?;
+
+        if let Some(ref goal) = active_goal {
+            let status = decision_to_goal_status(&reason_out.decision);
+            self.report_goal_feedback(goal, status, reason_out.tokens_used, now)?;
+        }
+
+        if was_autonomous || active_goal.is_some() {
+            let (action_taken, outcome_label, reason) =
+                decision_telemetry_fields(&reason_out.decision);
+            let telemetry = ActionTelemetry {
+                drive_id: active_goal.as_ref().and_then(|g| g.drive_id),
+                drive_label: active_goal.as_ref().map(|g| g.title.clone()),
+                goal_id: active_goal.as_ref().map(|g| g.id),
+                goal_title: active_goal.as_ref().map(|g| g.title.clone()),
+                action_taken: action_taken.to_string(),
+                outcome: outcome_label.to_string(),
+                reason,
+                tokens_used: reason_out.tokens_used,
+                observed_at: now,
+            };
+            self.memory.record_action_telemetry(&telemetry)?;
+        }
 
         {
             let mut b = self.budget.lock().await;
@@ -311,9 +429,86 @@ impl CognitiveLoop {
             }
         }
     }
+
+    fn report_goal_feedback(
+        &self,
+        goal: &GoalRecord,
+        status: GoalStatus,
+        tokens_used: usize,
+        observed_at: DateTime<Utc>,
+    ) -> Result<()> {
+        if let Some(ref generator) = self.goal_generator {
+            generator.apply_feedback(&GoalFeedback {
+                goal_id: goal.id,
+                drive_id: goal.drive_id,
+                status,
+                tokens_used,
+                observed_at,
+            })?;
+        }
+        Ok(())
+    }
 }
 
-fn build_retrieval_query(event: Option<(&str, &str)>, signals: &[MemorySignal]) -> String {
+fn decision_to_goal_status(decision: &CognitiveDecision) -> GoalStatus {
+    match decision {
+        CognitiveDecision::RecordInsight { subject_key, .. } => GoalStatus::Complete {
+            reason: "recorded cognitive insight".to_string(),
+            metadata: serde_json::json!({
+                "action": "record_insight",
+                "subject_key": subject_key,
+            }),
+        },
+        CognitiveDecision::ScheduleFollowup {
+            kind,
+            delay_seconds,
+            note,
+        } => GoalStatus::Complete {
+            reason: format!("scheduled followup: {kind}"),
+            metadata: serde_json::json!({
+                "action": "schedule_followup",
+                "kind": kind,
+                "delay_seconds": delay_seconds,
+                "note": note,
+            }),
+        },
+        CognitiveDecision::StayIdle { reason } => GoalStatus::Blocked {
+            reason: reason.clone(),
+            metadata: serde_json::json!({
+                "action": "stay_idle",
+            }),
+        },
+    }
+}
+
+fn decision_telemetry_fields(decision: &CognitiveDecision) -> (&'static str, &'static str, String) {
+    match decision {
+        CognitiveDecision::StayIdle { reason } => ("stay_idle", "blocked", reason.clone()),
+        CognitiveDecision::RecordInsight { subject_key, .. } => (
+            "record_insight",
+            "complete",
+            subject_key.as_ref().map_or_else(
+                || "recorded cognitive insight".to_string(),
+                |k| format!("recorded cognitive insight for {k}"),
+            ),
+        ),
+        CognitiveDecision::ScheduleFollowup {
+            kind,
+            delay_seconds,
+            note,
+        } => (
+            "schedule_followup",
+            "complete",
+            format!("scheduled {kind} in {delay_seconds}s: {note}"),
+        ),
+    }
+}
+
+fn build_retrieval_query(
+    event: Option<(&str, &str)>,
+    signals: &[MemorySignal],
+    goal: Option<&GoalRecord>,
+) -> String {
     let mut parts = Vec::new();
     if let Some((kind, payload_json)) = event {
         parts.push(kind.to_string());
@@ -321,6 +516,13 @@ fn build_retrieval_query(event: Option<(&str, &str)>, signals: &[MemorySignal]) 
         if !payload.is_empty() && payload != "{}" {
             parts.push(payload.to_string());
         }
+    }
+    if let Some(g) = goal {
+        parts.push(g.title.clone());
+        if !g.rationale.trim().is_empty() {
+            parts.push(g.rationale.clone());
+        }
+        parts.extend(g.domain_tags.iter().cloned());
     }
     for s in signals {
         parts.push(s.summary.clone());
@@ -335,11 +537,22 @@ fn build_retrieval_query(event: Option<(&str, &str)>, signals: &[MemorySignal]) 
 fn format_reasoning_prompt(
     event: Option<(&str, &str)>,
     signals: &[MemorySignal],
+    goal: Option<&GoalRecord>,
     hits: &[clara_memory::MemorySearchHit],
 ) -> String {
     let mut out = String::new();
     if let Some((kind, payload)) = event {
         let _ = writeln!(out, "Triggered event: {kind} payload={payload}");
+    }
+    if let Some(g) = goal {
+        let _ = writeln!(
+            out,
+            "Active goal: id={} title={} priority={:.3} rationale={}",
+            g.id, g.title, g.priority_score, g.rationale
+        );
+        if !g.domain_tags.is_empty() {
+            let _ = writeln!(out, "Goal domain tags: {}", g.domain_tags.join(", "));
+        }
     }
     if !signals.is_empty() {
         out.push_str("Active memory signals:\n");
@@ -642,11 +855,162 @@ mod tests {
         let q = build_retrieval_query(
             Some(("curiosity_followup", r#"{"note":"rust scheduler"}"#)),
             &[],
+            None,
         );
         assert!(q.contains("curiosity_followup"));
         assert!(q.contains("rust scheduler"));
 
-        let empty_payload = build_retrieval_query(Some(("morning_wakeup", "{}")), &[]);
+        let empty_payload = build_retrieval_query(Some(("morning_wakeup", "{}")), &[], None);
         assert_eq!(empty_payload, "morning_wakeup");
+    }
+
+    #[tokio::test]
+    async fn goal_generator_drives_autonomous_cycle_feedback_and_telemetry() {
+        let now = Utc::now();
+        let drive_id = RecordId::new();
+        let goals = Arc::new(
+            clara_projects::GoalGenerator::open_in_memory(clara_projects::GoalPolicy::default())
+                .unwrap(),
+        );
+        let ingested = goals
+            .ingest_drive_signals(
+                &[clara_core::DriveSignal {
+                    drive_id,
+                    title: "Analyze episodic telemetry".to_string(),
+                    rationale: "Ensure autonomous actions are logged".to_string(),
+                    domain_tags: vec!["telemetry".to_string(), "episodic".to_string()],
+                    novelty_score: 0.9,
+                    relevance_score: 0.85,
+                    urgency_score: 0.7,
+                    context_weight: 0.8,
+                    emitted_at: now,
+                }],
+                now,
+            )
+            .unwrap();
+        assert_eq!(ingested.len(), 1);
+        let goal_id = ingested[0].id;
+
+        let reasoner = Arc::new(MockReasoner {
+            calls: AtomicUsize::new(0),
+            decision: CognitiveDecision::RecordInsight {
+                content: "Episodic telemetry pipeline verified.".to_string(),
+                subject_key: Some("telemetry_audit".to_string()),
+            },
+        });
+        let (_sup, mem, loop_ctl) = setup(reasoner.clone(), CognitiveBudget::default(), now);
+        let loop_ctl = loop_ctl.with_goal_generator(Arc::clone(&goals));
+
+        let outcome = loop_ctl.step(now).await.unwrap();
+        assert!(matches!(outcome, CycleOutcome::Executed { .. }));
+        assert_eq!(reasoner.calls.load(Ordering::Relaxed), 1);
+
+        let updated_goal = goals.get_goal(goal_id).unwrap().unwrap();
+        assert_eq!(updated_goal.state, clara_projects::GoalState::Completed);
+
+        let telemetry_hits = mem
+            .query_action_telemetry("Analyze episodic telemetry", 5, Some(now))
+            .unwrap();
+        assert_eq!(telemetry_hits.len(), 1);
+        assert_eq!(
+            telemetry_hits[0].record.memory_class,
+            MemoryClass::Episodic
+        );
+        assert!(telemetry_hits[0].record.content.contains("record_insight"));
+        assert!(telemetry_hits[0].record.content.contains("complete"));
+        assert!(telemetry_hits[0]
+            .record
+            .content
+            .contains(&goal_id.to_string()));
+
+        // No more pending goals -> IdleRestraint without invoking LLM.
+        let idle = loop_ctl.step(now).await.unwrap();
+        assert_eq!(idle, CycleOutcome::IdleRestraint);
+        assert_eq!(reasoner.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn reactive_supervisor_event_preempts_goal_generator() {
+        let now = Utc::now();
+        let goals = Arc::new(
+            clara_projects::GoalGenerator::open_in_memory(clara_projects::GoalPolicy::default())
+                .unwrap(),
+        );
+        let goal = goals
+            .enqueue_goal(
+                "Background curiosity goal",
+                "Low priority background",
+                vec![],
+                0.5,
+                None,
+                now,
+            )
+            .unwrap();
+
+        let reasoner = Arc::new(MockReasoner {
+            calls: AtomicUsize::new(0),
+            decision: CognitiveDecision::RecordInsight {
+                content: "Handled reactive interrupt.".to_string(),
+                subject_key: None,
+            },
+        });
+        let (sup, _mem, loop_ctl) = setup(reasoner.clone(), CognitiveBudget::default(), now);
+        let loop_ctl = loop_ctl.with_goal_generator(Arc::clone(&goals));
+
+        sup.store()
+            .schedule_trigger(None, "reactive_interrupt", now, r#"{"urgent":true}"#)
+            .unwrap();
+
+        let outcome = loop_ctl.step(now).await.unwrap();
+        assert!(matches!(outcome, CycleOutcome::Executed { .. }));
+
+        // Reactive event took priority; the queued goal must still be Pending.
+        let untouched = goals.get_goal(goal.id).unwrap().unwrap();
+        assert_eq!(untouched.state, clara_projects::GoalState::Pending);
+    }
+
+    #[tokio::test]
+    async fn stay_idle_marks_goal_blocked_and_emits_telemetry() {
+        let now = Utc::now();
+        let goals = Arc::new(
+            clara_projects::GoalGenerator::open_in_memory(clara_projects::GoalPolicy::default())
+                .unwrap(),
+        );
+        let goal = goals
+            .enqueue_goal(
+                "Stalled exploration",
+                "Waiting on external input",
+                vec![],
+                0.6,
+                None,
+                now,
+            )
+            .unwrap();
+
+        let reasoner = Arc::new(MockReasoner {
+            calls: AtomicUsize::new(0),
+            decision: CognitiveDecision::StayIdle {
+                reason: "insufficient evidence".to_string(),
+            },
+        });
+        let (_sup, mem, loop_ctl) = setup(reasoner, CognitiveBudget::default(), now);
+        let loop_ctl = loop_ctl.with_goal_generator(Arc::clone(&goals));
+
+        let outcome = loop_ctl.step(now).await.unwrap();
+        assert!(matches!(outcome, CycleOutcome::Executed { .. }));
+
+        let updated = goals.get_goal(goal.id).unwrap().unwrap();
+        assert_eq!(updated.state, clara_projects::GoalState::Blocked);
+        assert_eq!(
+            updated.last_status_reason.as_deref(),
+            Some("insufficient evidence")
+        );
+
+        let telemetry_hits = mem
+            .query_action_telemetry("Stalled exploration", 5, Some(now))
+            .unwrap();
+        assert_eq!(telemetry_hits.len(), 1);
+        assert!(telemetry_hits[0].record.content.contains("stay_idle"));
+        assert!(telemetry_hits[0].record.content.contains("blocked"));
     }
 }

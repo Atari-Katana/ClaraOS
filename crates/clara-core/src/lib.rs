@@ -3,6 +3,7 @@
 //! Includes location-agnostic XDG configuration, executive identity foundations,
 //! structured errors, and early Unified Temporal Orchestrator (UTO) data primitives.
 
+pub mod autonomy;
 pub mod config;
 pub mod error;
 pub mod identity;
@@ -10,6 +11,10 @@ pub mod license;
 pub mod onboarding;
 pub mod temporal;
 
+pub use autonomy::{
+    ActionTelemetry, BehavioralProfile, ConsolidationFeedback, DriveSignal, GoalFeedback,
+    GoalStatus, MotivationalWeights,
+};
 pub use config::{
     atomic_write_bytes, authoritative_autonomy_policy_section, AutonomyConfig, ClaraConfig,
     ClaraPaths, InferenceConfig, ResourceLimits, VoiceConfig, GOVERNOR_POLICY_VERSION,

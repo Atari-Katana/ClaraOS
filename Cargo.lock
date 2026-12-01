@@ -951,6 +951,7 @@ dependencies = [
  "clara-core",
  "clara-inference",
  "clara-memory",
+ "clara-projects",
  "clara-supervisor",
  "serde",
  "serde_json",

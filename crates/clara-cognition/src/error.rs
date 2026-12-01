@@ -16,6 +16,10 @@ pub enum CognitionError {
     #[error(transparent)]
     Memory(#[from] clara_memory::MemoryError),
 
+    /// Project/goal error.
+    #[error(transparent)]
+    Projects(#[from] clara_projects::ProjectError),
+
     /// Inference error.
     #[error(transparent)]
     Inference(#[from] clara_inference::InferenceError),
