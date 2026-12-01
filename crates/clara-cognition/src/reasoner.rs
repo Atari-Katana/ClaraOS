@@ -1,4 +1,4 @@
-//! Reasoning interface connecting `clara-cognition` to `InferenceScheduler` (Dreadnought).
+//! Reasoning interface connecting `clara-cognition` to `InferenceScheduler` (Infer).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -37,7 +37,7 @@ pub struct ReasonOutput {
     pub tokens_used: usize,
 }
 
-/// Trait abstracting reasoning execution (implemented by `DreadnoughtReasoner` in production
+/// Trait abstracting reasoning execution (implemented by `InferReasoner` in production
 /// and deterministic test doubles in unit tests).
 pub trait CognitiveReasoner: Send + Sync {
     fn reason<'a>(
@@ -54,8 +54,8 @@ Respond with one JSON object: \
 {\"action\":\"record_insight\",\"content\":\"...\",\"subject_key\":null} or \
 {\"action\":\"schedule_followup\",\"kind\":\"...\",\"delay_seconds\":60,\"note\":\"...\"}.";
 
-/// Production reasoner backed by `InferenceScheduler` (Dreadnought).
-pub struct DreadnoughtReasoner {
+/// Production reasoner backed by `InferenceScheduler` (Infer).
+pub struct InferReasoner {
     scheduler: Arc<InferenceScheduler>,
     model_name: String,
     max_tokens: usize,
@@ -65,8 +65,8 @@ pub struct DreadnoughtReasoner {
     autonomy: AutonomyConfig,
 }
 
-impl DreadnoughtReasoner {
-    /// Create a new Dreadnought-backed reasoner with default Clara Pennington persona config.
+impl InferReasoner {
+    /// Create a new Infer-backed reasoner with default Clara Pennington persona config.
     #[must_use]
     pub fn new(
         scheduler: Arc<InferenceScheduler>,
@@ -84,7 +84,7 @@ impl DreadnoughtReasoner {
         )
     }
 
-    /// Create a Dreadnought-backed reasoner bound to the configured `PersonaConfig`.
+    /// Create a Infer-backed reasoner bound to the configured `PersonaConfig`.
     #[must_use]
     pub fn with_persona(
         scheduler: Arc<InferenceScheduler>,
@@ -124,7 +124,7 @@ impl DreadnoughtReasoner {
     }
 }
 
-impl CognitiveReasoner for DreadnoughtReasoner {
+impl CognitiveReasoner for InferReasoner {
     fn reason<'a>(
         &'a self,
         prompt: String,
@@ -190,7 +190,7 @@ mod tests {
             2048,
         ));
         let scheduler = Arc::new(InferenceScheduler::new(backend, 4));
-        let reasoner = DreadnoughtReasoner::with_persona(
+        let reasoner = InferReasoner::with_persona(
             scheduler,
             "default",
             128,
@@ -216,7 +216,7 @@ mod tests {
             2048,
         ));
         let scheduler = Arc::new(InferenceScheduler::new(backend, 4));
-        let reasoner = DreadnoughtReasoner::with_persona(
+        let reasoner = InferReasoner::with_persona(
             scheduler,
             "default",
             128,

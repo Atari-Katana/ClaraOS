@@ -32,4 +32,13 @@ pub enum GovernorError {
 
     #[error("work record '{0}' not found")]
     WorkNotFound(String),
+
+    #[error("invalid retention policy: {0}")]
+    InvalidRetentionPolicy(String),
+
+    #[error("retention plan denied: {0}")]
+    RetentionDenied(String),
+
+    #[error("invalid deletion permit '{0}': {1}")]
+    InvalidRetentionPermit(String, String),
 }

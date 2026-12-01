@@ -28,7 +28,7 @@ use crate::types::{
 pub type VerifyFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(bool, Option<String>)>> + Send + 'a>>;
 
-/// Abstract agent execution & verification step (implemented by `DreadnoughtBureauExecutor`
+/// Abstract agent execution & verification step (implemented by `InferBureauExecutor`
 /// in production and deterministic doubles in unit tests).
 pub trait BureauExecutor: Send + Sync {
     fn execute_task<'a>(
@@ -46,15 +46,15 @@ pub trait BureauExecutor: Send + Sync {
     ) -> VerifyFuture<'a>;
 }
 
-/// Production Bureau executor sharing one `InferenceScheduler` (Dreadnought).
-pub struct DreadnoughtBureauExecutor {
+/// Production Bureau executor sharing one `InferenceScheduler` (Infer).
+pub struct InferBureauExecutor {
     scheduler: Arc<InferenceScheduler>,
     model_name: String,
     timeout: Duration,
 }
 
-impl DreadnoughtBureauExecutor {
-    /// Create a new executor backed by the shared Dreadnought `InferenceScheduler`.
+impl InferBureauExecutor {
+    /// Create a new executor backed by the shared Infer `InferenceScheduler`.
     #[must_use]
     pub fn new(
         scheduler: Arc<InferenceScheduler>,
@@ -75,7 +75,7 @@ impl DreadnoughtBureauExecutor {
     }
 }
 
-impl BureauExecutor for DreadnoughtBureauExecutor {
+impl BureauExecutor for InferBureauExecutor {
     fn execute_task<'a>(
         &'a self,
         task: &'a StoredBureauTask,
@@ -606,7 +606,11 @@ impl BureauRuntime {
         }
         self.prune_handoff_guard(id);
         if let Err(err) = self.promote_verified_findings(id, &task, &draft) {
-            return self.transition_on_error(id, err, "cancelled during promotion");
+            tracing::warn!(
+                task_id = %id,
+                error = %err,
+                "failed to promote verified findings after task completion"
+            );
         }
 
         Ok(Some(draft))
@@ -1021,16 +1025,16 @@ mod tests {
     }
 
     #[test]
-    fn dreadnought_verifier_fails_closed_on_ambiguous_output() {
-        assert!(!DreadnoughtBureauExecutor::is_pass_verdict("UNCERTAIN"));
-        assert!(!DreadnoughtBureauExecutor::is_pass_verdict(""));
-        assert!(!DreadnoughtBureauExecutor::is_pass_verdict("   \n  "));
-        assert!(!DreadnoughtBureauExecutor::is_pass_verdict("I cannot tell"));
-        assert!(!DreadnoughtBureauExecutor::is_pass_verdict(
+    fn infer_verifier_fails_closed_on_ambiguous_output() {
+        assert!(!InferBureauExecutor::is_pass_verdict("UNCERTAIN"));
+        assert!(!InferBureauExecutor::is_pass_verdict(""));
+        assert!(!InferBureauExecutor::is_pass_verdict("   \n  "));
+        assert!(!InferBureauExecutor::is_pass_verdict("I cannot tell"));
+        assert!(!InferBureauExecutor::is_pass_verdict(
             "FAIL: missing evidence"
         ));
-        assert!(DreadnoughtBureauExecutor::is_pass_verdict("PASS"));
-        assert!(DreadnoughtBureauExecutor::is_pass_verdict(
+        assert!(InferBureauExecutor::is_pass_verdict("PASS"));
+        assert!(InferBureauExecutor::is_pass_verdict(
             "  pass: verified "
         ));
     }

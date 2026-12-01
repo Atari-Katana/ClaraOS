@@ -5,15 +5,15 @@ use thiserror::Error;
 /// Inference result alias.
 pub type Result<T> = std::result::Result<T, InferenceError>;
 
-/// Errors produced by the inference runtime and Dreadnought adapter.
+/// Errors produced by the inference runtime and Infer adapter.
 #[derive(Debug, Error)]
 pub enum InferenceError {
-    /// Failed to spawn or manage the Dreadnought process.
-    #[error("dreadnought process error: {0}")]
+    /// Failed to spawn or manage the Infer process.
+    #[error("infer process error: {0}")]
     Process(String),
 
-    /// Dreadnought did not become healthy within the startup timeout.
-    #[error("dreadnought health check timed out after {0}ms")]
+    /// Infer did not become healthy within the startup timeout.
+    #[error("infer health check timed out after {0}ms")]
     HealthTimeout(u64),
 
     /// HTTP transport or streaming error.
@@ -45,6 +45,6 @@ pub enum InferenceError {
     NotLoaded,
 
     /// Engine returned an error status or OOM.
-    #[error("dreadnought engine error ({status}): {message}")]
+    #[error("infer engine error ({status}): {message}")]
     Engine { status: u16, message: String },
 }

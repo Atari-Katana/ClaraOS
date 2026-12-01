@@ -32,9 +32,10 @@ use gpui_component::{IndexPath, Sizable as _};
 use crate::backend::{BackendBridge, BackendCommand};
 use crate::state::{
     default_portrait_candidate, load_settings_preserving_malformed, save_preferences_atomic,
-    AutonomyProjectSummary, BackendEvent, ConnectionState, ConversationState, DiagnosticsUiState,
-    HostResources, MessageRole, MessageStatus, PendingApprovalSummary, ReasoningEffort,
-    SendRejected, TranscriptMessage, UiPreferences, MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX,
+    AutonomyProjectSummary, BackendEvent, ConnectionState, ContextGovernanceState,
+    ConversationState, DiagnosticsUiState, HostResources, MessageRole, MessageStatus,
+    PendingApprovalSummary, ReasoningEffort, SendRejected, TranscriptMessage, UiPreferences,
+    MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX,
 };
 use crate::theme::{VictorianPalette, GILDED_SERIF_FAMILY, VICTORIAN_TITLE_FAMILY};
 
@@ -380,6 +381,7 @@ pub struct ClaraGpuiApp {
     memory_query_input: Entity<InputState>,
     diagnostics: DiagnosticsUiState,
     diagnostics_source_input: Entity<InputState>,
+    context_governance: ContextGovernanceState,
 
     focus_handle: FocusHandle,
     scheduled_first_paint_request_id: Option<u64>,
@@ -553,6 +555,10 @@ impl ClaraGpuiApp {
             let _ = bridge.send(BackendCommand::LoadDiagnosticsHistory {
                 source_root: initial_source_root.clone(),
             });
+            let _ = bridge.send(BackendCommand::InspectMemorySources {
+                query: None,
+                limit: 15,
+            });
         }
 
         let focus_handle = cx.focus_handle();
@@ -603,6 +609,7 @@ impl ClaraGpuiApp {
             memory_query_input,
             diagnostics: DiagnosticsUiState::new(initial_source_root),
             diagnostics_source_input,
+            context_governance: ContextGovernanceState::default(),
             focus_handle,
             scheduled_first_paint_request_id: None,
             bench,
@@ -754,7 +761,7 @@ impl ClaraGpuiApp {
                     if self.conversation.apply_event(&ev) {
                         self.connection = ConnectionState::Ready;
                         self.status_notice =
-                            Some("Generation cancelled via Dreadnought stream abort.".to_string());
+                            Some("Generation cancelled via Infer stream abort.".to_string());
                         changed = true;
                     }
                     if matches!(self.bench.phase, BenchPhase::InFlight { request_id: id } if id == *request_id)
@@ -821,6 +828,35 @@ impl ClaraGpuiApp {
                 | BackendEvent::RepairApplied { .. }
                 | BackendEvent::DiagnosticReportExported { .. } => {
                     if self.diagnostics.apply_event(&ev) {
+                        changed = true;
+                    }
+                }
+                BackendEvent::ContextStatusUpdated(_)
+                | BackendEvent::AffectiveStateUpdated { .. }
+                | BackendEvent::MemorySourcesLoaded(_)
+                | BackendEvent::MemoryActionCompleted { .. }
+                | BackendEvent::RetentionPolicyUpdated(_)
+                | BackendEvent::RetentionSweepPreviewed(_)
+                | BackendEvent::RetentionSweepExecuted { .. }
+                | BackendEvent::ContextCheckpointCreated { .. }
+                | BackendEvent::ContextGovernanceError(_) => {
+                    if let BackendEvent::ContextGovernanceError(ref err) = ev {
+                        self.status_notice = Some(err.clone());
+                        changed = true;
+                    }
+                    if self.context_governance.apply_event(&ev) {
+                        if matches!(
+                            ev,
+                            BackendEvent::MemoryActionCompleted { .. }
+                                | BackendEvent::RetentionSweepExecuted { .. }
+                        ) {
+                            if let Some(ref bridge) = self.backend {
+                                let _ = bridge.send(BackendCommand::InspectMemorySources {
+                                    query: None,
+                                    limit: 15,
+                                });
+                            }
+                        }
                         changed = true;
                     }
                 }
@@ -996,7 +1032,7 @@ impl ClaraGpuiApp {
         if matches!(self.connection, ConnectionState::Disconnected) {
             // Preserve unsent draft on recoverable connection failure!
             self.status_notice =
-                Some("Dreadnought is disconnected; unsent draft preserved.".to_string());
+                Some("Infer is disconnected; unsent draft preserved.".to_string());
             self.send_backend(BackendCommand::RefreshHealth);
             cx.notify();
             return;
@@ -1307,7 +1343,7 @@ impl ClaraGpuiApp {
                 div()
                     .text_xs()
                     .text_color(p.muted_green)
-                    .child("Direct Dreadnought adapter (session-only history)"),
+                    .child("Direct Infer adapter (session-only history)"),
             )
             .child(
                 div()
@@ -1477,7 +1513,7 @@ impl ClaraGpuiApp {
             .flex()
             .flex_col()
             .gap_3()
-            .child(Self::pref_label("Dreadnought URL", p))
+            .child(Self::pref_label("Infer URL", p))
             .child(Input::new(&self.prefs_form.endpoint_input))
             .child(Self::pref_label("Target GGUF Model", p))
             .child(Input::new(&self.prefs_form.model_input))
@@ -1673,7 +1709,7 @@ impl ClaraGpuiApp {
                     .text_color(p.deep_green)
                     .text_size(px(self.ui_prefs.font_size_px))
                     .child(
-                        "Session ready. Enter a message below to converse with Clara via Dreadnought.",
+                        "Session ready. Enter a message below to converse with Clara via Infer.",
                     ),
             );
         } else {
@@ -2717,6 +2753,7 @@ impl ClaraGpuiApp {
                             })),
                     ),
             )
+            .child(self.render_context_governance_section(p, cx))
             .children(hits.into_iter().map(|hit| {
                 div()
                     .px_3()
@@ -2728,6 +2765,274 @@ impl ClaraGpuiApp {
                     .text_sm()
                     .child(hit)
             }))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_context_governance_section(
+        &self,
+        p: VictorianPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let gov = &self.context_governance;
+        let status_block = if let Some(ref s) = gov.status {
+            let last_save = s
+                .last_committed_save
+                .map_or_else(|| "None".to_string(), |ts| ts.to_rfc3339());
+            let trace_line = if let Some(ref tr) = s.last_context_trace {
+                format!(
+                    "Last Trace: {}/{} tokens (exact={}) | selected {} memories (omitted {}), {} turns (omitted {}), summary={}, fresh={}",
+                    tr.prompt_tokens,
+                    tr.budget_tokens,
+                    tr.exact_token_count,
+                    tr.selected_memory_ids.len(),
+                    tr.omitted_memory_ids.len(),
+                    tr.selected_turn_count,
+                    tr.omitted_turn_count,
+                    tr.summary_included,
+                    tr.fresh_context
+                )
+            } else {
+                "Last Trace: none recorded yet".to_string()
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .text_xs()
+                .child(format!(
+                    "Persistence: {} | Restore: {} | Last Save: {}",
+                    s.persistence_health, s.restore_status, last_save
+                ))
+                .child(format!(
+                    "Learning Outbox: {} pending (cursor seq {}) | Protected Records: {}",
+                    s.learning_pending, s.learning_cursor_seq, s.protected_count
+                ))
+                .child(format!(
+                    "Storage: {} logical B / {} physical B (ratio {:.2}x)",
+                    s.logical_bytes, s.physical_bytes, s.compression_ratio
+                ))
+                .child(format!(
+                    "Retention Policy: enabled={} (v{}) | 24h Quota: used {} B, reserved {} B, remaining {} B / max {} B",
+                    s.retention_policy.enabled,
+                    s.retention_policy.policy_version,
+                    s.quota_status.used_bytes_24h,
+                    s.quota_status.reserved_bytes_24h,
+                    s.quota_status.remaining_bytes_24h,
+                    s.quota_status.max_bytes_24h
+                ))
+                .child(trace_line)
+                .into_any_element()
+        } else {
+            div()
+                .text_xs()
+                .text_color(p.muted_green)
+                .child("Context status not loaded yet — click Refresh Context Status.")
+                .into_any_element()
+        };
+
+        let affective_line = if let Some(ref aff) = gov.affective_state {
+            let label = gov.emotion_label.unwrap_or_else(|| aff.label());
+            format!(
+                "Affective State: {} | valence={:.2}, arousal={:.2}, warmth={:.2}, curiosity={:.2}, concern={:.2}",
+                label.as_str(),
+                aff.valence,
+                aff.arousal,
+                aff.warmth,
+                aff.curiosity,
+                aff.concern,
+            )
+        } else {
+            "Affective State: not loaded yet".to_string()
+        };
+
+        let mut card = div()
+            .p_3()
+            .rounded_md()
+            .bg(p.parchment)
+            .border_1()
+            .border_color(p.muted_green)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Context & Memory Governance"),
+            )
+            .child(status_block)
+            .child(div().text_xs().child(affective_line))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("ctx-refresh-btn")
+                            .small()
+                            .label("Refresh Context Status")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ref bridge) = this.backend {
+                                    let _ = bridge.send(BackendCommand::RefreshContextStatus);
+                                    let _ = bridge.send(BackendCommand::InspectMemorySources {
+                                        query: None,
+                                        limit: 15,
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("ctx-checkpoint-btn")
+                            .small()
+                            .label("Create Checkpoint")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ref bridge) = this.backend {
+                                    let _ = bridge.send(BackendCommand::CreateContextCheckpoint);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("ctx-preview-sweep-btn")
+                            .small()
+                            .label("Preview Retention Sweep")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ref bridge) = this.backend {
+                                    let _ = bridge.send(BackendCommand::PreviewRetentionSweep {
+                                        reason: "GPUI governance preview".to_string(),
+                                        explicit_forget: false,
+                                        target_ids: Vec::new(),
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("ctx-revoke-policy-btn")
+                            .small()
+                            .label("Revoke Retention Policy")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ref bridge) = this.backend {
+                                    let _ = bridge.send(BackendCommand::RevokeRetentionPolicy);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        if let Some(ref plan) = gov.preview_plan {
+            let plan_for_exec = plan.clone();
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .p_2()
+                    .rounded_sm()
+                    .bg(p.cream)
+                    .border_1()
+                    .border_color(p.warn_amber)
+                    .text_xs()
+                    .child(format!(
+                        "Sweep Plan {}: {} item(s), {} B (excluded {})",
+                        plan.plan_id,
+                        plan.items.len(),
+                        plan.total_uncompressed_bytes,
+                        plan.excluded_ids.len()
+                    ))
+                    .child(
+                        Button::new("ctx-exec-sweep-btn")
+                            .xsmall()
+                            .label("Execute Retention Sweep")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ref bridge) = this.backend {
+                                    let _ = bridge.send(BackendCommand::ExecuteRetentionSweep {
+                                        plan: plan_for_exec.clone(),
+                                        explicit_grant: None,
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        if let Some(ref err) = gov.last_error {
+            card = card.child(div().text_xs().text_color(p.error_crimson).child(err.clone()));
+        } else if let Some(ref notice) = gov.last_notice {
+            card = card.child(div().text_xs().text_color(p.muted_green).child(notice.clone()));
+        }
+
+        if !gov.memory_sources.is_empty() {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(format!("Memory Sources ({})", gov.memory_sources.len())),
+            );
+            for rec in gov.memory_sources.iter().take(15) {
+                let rec_id = rec.id;
+                let next_pinned = !rec.pinned;
+                let is_tombstoned = rec.tombstoned_at.is_some();
+                let snippet: String = rec.content.chars().take(90).collect();
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(p.cream)
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(format!(
+                                "[{:?}{}{}] {}",
+                                rec.memory_class,
+                                if rec.pinned { " | PINNED" } else { "" },
+                                if is_tombstoned { " | TOMBSTONED" } else { "" },
+                                snippet
+                            )),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("mem-pin-{}", rec_id.0)))
+                            .xsmall()
+                            .label(if rec.pinned { "Unpin" } else { "Pin" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ref bridge) = this.backend {
+                                    let _ = bridge.send(BackendCommand::PinMemory {
+                                        memory_id: rec_id,
+                                        pinned: next_pinned,
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    );
+                if is_tombstoned {
+                    row = row.child(
+                        Button::new(SharedString::from(format!("mem-restore-{}", rec_id.0)))
+                            .xsmall()
+                            .label("Restore")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ref bridge) = this.backend {
+                                    let _ = bridge.send(BackendCommand::RestoreTombstoned {
+                                        memory_id: rec_id,
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                card = card.child(row);
+            }
+        }
+
+        card.into_any_element()
     }
 
     fn render_observatory_tab(&self, p: VictorianPalette) -> AnyElement {
@@ -3331,11 +3636,18 @@ impl ClaraGpuiApp {
                         {
                             return;
                         }
-                        this.send_backend(BackendCommand::RerunFailedDiagnostics {
+                        if !this.send_backend(BackendCommand::RerunFailedDiagnostics {
                             run_id,
                             prior_run_id,
                             source_root,
-                        });
+                        }) {
+                            this.diagnostics.is_running = false;
+                            this.diagnostics.active_run_id = None;
+                            this.diagnostics.status_message = Some(
+                                "Backend unavailable; could not rerun failed diagnostics."
+                                    .to_string(),
+                            );
+                        }
                         cx.notify();
                     })),
             )

@@ -4,13 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use clara_cognition::{CognitiveBudget, CognitiveLoop, CycleOutcome, DreadnoughtReasoner};
+use clara_cognition::{CognitiveBudget, CognitiveDecision, CognitiveLoop, CycleOutcome, InferReasoner};
 use clara_core::temporal::Actor;
-use clara_core::{ClaraConfig, ClaraPaths, PersonaIdentity, Result};
+use clara_core::{AffectiveTrigger, ClaraConfig, ClaraPaths, GoalStatus, PersonaIdentity, Result};
 use clara_governor::AutonomyControlState;
 use clara_memory::{LibraryAutoChecker, MemoryEngine};
 use clara_observatory::{BehaviorOrigin, NewObservation, ObservationCategory, ObservatoryStore};
-use clara_runtime::{ClaraRuntime, RuntimeError, RuntimeServer};
+use clara_runtime::{ClaraRuntime, RuntimeError, RuntimeEvent, RuntimeServer};
 use clara_supervisor::Supervisor;
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
@@ -129,7 +129,7 @@ pub async fn run_loop(
             .clone()
             .unwrap_or_else(|| "default".to_string());
         let reasoner = Arc::new(
-            DreadnoughtReasoner::with_persona(
+            InferReasoner::with_persona(
                 Arc::clone(scheduler),
                 model_name,
                 COGNITIVE_MAX_TOKENS,
@@ -198,7 +198,7 @@ pub async fn run_loop(
                             }
                         }
                         if let Some(ref cog) = cognitive_loop {
-                            run_cognitive_tick(cog, runtime.observatory()).await;
+                            run_cognitive_tick(cog, &runtime, library_tick_counter).await;
                         } else {
                             run_supervisor_tick(runtime.supervisor()).await;
                         }
@@ -285,12 +285,10 @@ pub async fn run_loop(
 
 async fn shutdown_daemon(
     runtime: &ClaraRuntime,
-    server_handle: tokio::task::JoinHandle<()>,
+    mut server_handle: tokio::task::JoinHandle<()>,
     sock_path: &std::path::Path,
     observation_summary: String,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    server_handle.abort();
-    let _ = server_handle.await;
     record_observation(
         runtime.observatory(),
         BehaviorOrigin::Scripted,
@@ -301,6 +299,19 @@ async fn shutdown_daemon(
     )
     .await;
     runtime.shutdown().await?;
+    match tokio::time::timeout(Duration::from_secs(5), &mut server_handle).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            if !err.is_cancelled() {
+                warn!(error = %err, "IPC server task join error");
+            }
+        }
+        Err(_) => {
+            warn!("IPC server did not exit within 5s; aborting");
+            server_handle.abort();
+            let _ = server_handle.await;
+        }
+    }
     remove_socket_file(sock_path);
     Ok(())
 }
@@ -329,9 +340,73 @@ async fn evaluate_projects_tick(runtime: &Arc<ClaraRuntime>) {
     }
 }
 
-async fn run_cognitive_tick(cognitive_loop: &CognitiveLoop, observatory: &Arc<ObservatoryStore>) {
+const IDLE_DECAY_TICK_INTERVAL: u64 = 10;
+
+fn decision_to_goal_status(decision: &CognitiveDecision) -> GoalStatus {
+    match decision {
+        CognitiveDecision::RecordInsight { subject_key, .. } => GoalStatus::Complete {
+            reason: "recorded cognitive insight".to_string(),
+            metadata: serde_json::json!({
+                "action": "record_insight",
+                "subject_key": subject_key,
+            }),
+        },
+        CognitiveDecision::ScheduleFollowup {
+            kind,
+            delay_seconds,
+            note,
+        } => GoalStatus::Complete {
+            reason: format!("scheduled followup: {kind}"),
+            metadata: serde_json::json!({
+                "action": "schedule_followup",
+                "kind": kind,
+                "delay_seconds": delay_seconds,
+                "note": note,
+            }),
+        },
+        CognitiveDecision::StayIdle { reason } => GoalStatus::Blocked {
+            reason: reason.clone(),
+            metadata: serde_json::json!({
+                "action": "stay_idle",
+            }),
+        },
+    }
+}
+
+async fn apply_emotion_trigger(runtime: &Arc<ClaraRuntime>, trigger: AffectiveTrigger) {
+    let rt = Arc::clone(runtime);
+    match tokio::task::spawn_blocking(move || {
+        let transition = rt.emotion().apply_trigger(&trigger, Utc::now())?;
+        rt.emit_event(RuntimeEvent::AffectiveStateChanged {
+            state: transition.state,
+            label: transition.new_label,
+        });
+        Ok::<(), RuntimeError>(())
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            warn!(error = %err, "failed to apply affective trigger");
+        }
+        Err(err) => {
+            warn!(error = %err, "affective trigger task join error");
+        }
+    }
+}
+
+async fn run_cognitive_tick(
+    cognitive_loop: &CognitiveLoop,
+    runtime: &Arc<ClaraRuntime>,
+    tick_counter: u64,
+) {
+    let observatory = runtime.observatory();
     match cognitive_loop.step(Utc::now()).await {
-        Ok(CycleOutcome::IdleRestraint) => {}
+        Ok(CycleOutcome::IdleRestraint) => {
+            if tick_counter % IDLE_DECAY_TICK_INTERVAL == 0 {
+                apply_emotion_trigger(runtime, AffectiveTrigger::IdleDecay).await;
+            }
+        }
         Ok(CycleOutcome::BudgetRestrained) => {
             record_observation(
                 observatory,
@@ -348,6 +423,7 @@ async fn run_cognitive_tick(cognitive_loop: &CognitiveLoop, observatory: &Arc<Ob
             tokens_used,
             latency_us,
         }) => {
+            let status = decision_to_goal_status(&decision);
             let tokens_cost = u64::try_from(tokens_used).unwrap_or(u64::MAX);
             record_observation(
                 observatory,
@@ -356,6 +432,14 @@ async fn run_cognitive_tick(cognitive_loop: &CognitiveLoop, observatory: &Arc<Ob
                 Actor::Clara,
                 format!("cognitive cycle executed ({latency_us}us): {decision:?}"),
                 tokens_cost,
+            )
+            .await;
+            apply_emotion_trigger(
+                runtime,
+                AffectiveTrigger::GoalOutcome {
+                    status,
+                    drive_relevance: 0.5,
+                },
             )
             .await;
         }
@@ -370,6 +454,7 @@ async fn run_cognitive_tick(cognitive_loop: &CognitiveLoop, observatory: &Arc<Ob
                 0,
             )
             .await;
+            apply_emotion_trigger(runtime, AffectiveTrigger::SystemError { severity: 0.5 }).await;
         }
     }
 }
@@ -530,6 +615,7 @@ mod tests {
         assert!(paths.data_dir.join("observatory.sqlite3").exists());
         assert!(paths.data_dir.join("governor.sqlite3").exists());
         assert!(paths.data_dir.join("projects.sqlite3").exists());
+        assert!(paths.data_dir.join("emotion.sqlite3").exists());
         assert!(!paths.state_dir.join("runtime.sock").exists());
 
         let obs = ObservatoryStore::open(&paths.data_dir.join("observatory.sqlite3")).unwrap();
@@ -605,5 +691,60 @@ mod tests {
 
         handle.await.unwrap().unwrap();
         assert!(!sock_path.exists());
+    }
+
+    #[tokio::test]
+    async fn cognitive_decisions_map_to_goal_status_and_update_emotion() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let mut cfg = ClaraConfig::load_or_default(paths.clone()).unwrap();
+        cfg.inference.endpoint = Some("http://127.0.0.1:1".to_string());
+        let runtime = ClaraRuntime::start_with_backend(paths, cfg, None).unwrap();
+
+        let insight_status = decision_to_goal_status(&CognitiveDecision::RecordInsight {
+            content: "learned something".to_string(),
+            subject_key: Some("topic".to_string()),
+        });
+        assert!(matches!(insight_status, GoalStatus::Complete { .. }));
+
+        let followup_status = decision_to_goal_status(&CognitiveDecision::ScheduleFollowup {
+            kind: "check".to_string(),
+            delay_seconds: 60,
+            note: "later".to_string(),
+        });
+        assert!(matches!(followup_status, GoalStatus::Complete { .. }));
+
+        let idle_status = decision_to_goal_status(&CognitiveDecision::StayIdle {
+            reason: "nothing to do".to_string(),
+        });
+        assert!(matches!(idle_status, GoalStatus::Blocked { .. }));
+
+        apply_emotion_trigger(
+            &runtime,
+            AffectiveTrigger::GoalOutcome {
+                status: insight_status,
+                drive_relevance: 0.5,
+            },
+        )
+        .await;
+        apply_emotion_trigger(
+            &runtime,
+            AffectiveTrigger::GoalOutcome {
+                status: idle_status,
+                drive_relevance: 0.5,
+            },
+        )
+        .await;
+        apply_emotion_trigger(&runtime, AffectiveTrigger::IdleDecay).await;
+        apply_emotion_trigger(&runtime, AffectiveTrigger::SystemError { severity: 0.5 }).await;
+
+        let transitions = runtime.emotion().recent_transitions(10).unwrap();
+        assert_eq!(transitions.len(), 4);
+        assert_eq!(transitions[0].trigger_kind, "system_error");
+        assert_eq!(transitions[1].trigger_kind, "idle_decay");
+        assert_eq!(transitions[2].trigger_kind, "goal_blocked");
+        assert_eq!(transitions[3].trigger_kind, "goal_complete");
+
+        runtime.shutdown().await.unwrap();
     }
 }

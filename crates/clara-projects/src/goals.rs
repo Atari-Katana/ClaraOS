@@ -137,7 +137,7 @@ impl GoalGenerator {
     fn init(conn: Connection, policy: GoalPolicy) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
@@ -197,11 +197,13 @@ impl GoalGenerator {
     }
 
     /// Ingest [`DriveSignal`]s, compute motivational priority via the live `behavioral_profile`
-    /// weights, deduplicate against existing non-terminal goals for the same `drive_id` (updating
-    /// `priority_score` if higher), enforce `max_active_goals`, and persist to `goals`.
-    pub fn ingest_drive_signals(
+    /// weights (optionally modulated by [`clara_core::AffectiveState`]), deduplicate against
+    /// existing non-terminal goals for the same `drive_id` (updating `priority_score` if higher),
+    /// enforce `max_active_goals`, and persist to `goals`.
+    pub fn ingest_drive_signals_with_affect(
         &self,
         signals: &[DriveSignal],
+        affect: Option<&clara_core::AffectiveState>,
         now: DateTime<Utc>,
     ) -> Result<Vec<GoalRecord>> {
         let weights = self
@@ -209,6 +211,8 @@ impl GoalGenerator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .weights;
+        let (curiosity_mult, caution_boost) = affect
+            .map_or((1.0, 0.0), clara_core::AffectiveState::motivational_modulation);
 
         let mut conn = self
             .conn
@@ -224,7 +228,17 @@ impl GoalGenerator {
             if sig.title.trim().is_empty() || sig.rationale.trim().is_empty() {
                 continue;
             }
-            let priority = weights.score(sig);
+            let base_priority = weights.score(sig);
+            let is_caution_drive = sig
+                .domain_tags
+                .iter()
+                .any(|t| matches!(t.as_str(), "knowledge_gap" | "verification" | "contradiction"));
+            let boost = if caution_boost > 0.0 && is_caution_drive {
+                caution_boost
+            } else {
+                0.0
+            };
+            let priority = (base_priority * curiosity_mult + boost).clamp(0.0, 1.0);
 
             if let Some(mut existing) = find_non_terminal_by_drive_in_conn(&tx, sig.drive_id)? {
                 if priority > existing.priority_score {
@@ -266,6 +280,17 @@ impl GoalGenerator {
 
         tx.commit()?;
         Ok(results)
+    }
+
+    /// Ingest [`DriveSignal`]s, compute motivational priority via the live `behavioral_profile`
+    /// weights, deduplicate against existing non-terminal goals for the same `drive_id` (updating
+    /// `priority_score` if higher), enforce `max_active_goals`, and persist to `goals`.
+    pub fn ingest_drive_signals(
+        &self,
+        signals: &[DriveSignal],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<GoalRecord>> {
+        self.ingest_drive_signals_with_affect(signals, None, now)
     }
 
     /// Return a snapshot of the live [`BehavioralProfile`].
@@ -952,5 +977,62 @@ mod tests {
         let priority_after = goals_after[0].priority_score;
         assert!((priority_after - updated_profile.weights.score(&sig_after)).abs() < 1e-9);
         assert!(priority_after > priority_before);
+    }
+
+    #[test]
+    fn ingest_drive_signals_with_affect_changes_priority_ranking() {
+        let now = Utc::now();
+        let d_explore = RecordId::new();
+        let d_verify = RecordId::new();
+
+        let explore_sig = DriveSignal {
+            drive_id: d_explore,
+            title: "Explore new memory layout".into(),
+            rationale: "Investigate cache-friendly index structure".into(),
+            domain_tags: vec!["systems".into()],
+            novelty_score: 0.90,
+            relevance_score: 0.75,
+            urgency_score: 0.70,
+            context_weight: 0.60,
+            emitted_at: now,
+        };
+        let verify_sig = DriveSignal {
+            drive_id: d_verify,
+            title: "Verify contradictory claim".into(),
+            rationale: "Resolve conflicting memory claims".into(),
+            domain_tags: vec!["knowledge_gap".into(), "verification".into()],
+            novelty_score: 0.50,
+            relevance_score: 0.55,
+            urgency_score: 0.55,
+            context_weight: 0.85,
+            emitted_at: now,
+        };
+
+        // Baseline (no affect): exploratory signal has higher priority than verification signal.
+        let baseline_gen = GoalGenerator::open_in_memory(GoalPolicy::default()).unwrap();
+        baseline_gen
+            .ingest_drive_signals(&[explore_sig.clone(), verify_sig.clone()], now)
+            .unwrap();
+        let baseline_top = baseline_gen.next_ranked_goal(now).unwrap().unwrap();
+        assert_eq!(baseline_top.drive_id, Some(d_explore));
+
+        // High concern affect: caution_boost promotes verification signal above exploratory signal.
+        let high_concern = clara_core::AffectiveState {
+            curiosity: 0.1,
+            concern: 1.0,
+            updated_at: now,
+            ..clara_core::AffectiveState::default()
+        };
+        let concern_gen = GoalGenerator::open_in_memory(GoalPolicy::default()).unwrap();
+        let concern_goals = concern_gen
+            .ingest_drive_signals_with_affect(
+                &[explore_sig, verify_sig],
+                Some(&high_concern),
+                now,
+            )
+            .unwrap();
+        assert!(concern_goals.iter().all(|g| (0.0..=1.0).contains(&g.priority_score)));
+        let concern_top = concern_gen.next_ranked_goal(now).unwrap().unwrap();
+        assert_eq!(concern_top.drive_id, Some(d_verify));
     }
 }

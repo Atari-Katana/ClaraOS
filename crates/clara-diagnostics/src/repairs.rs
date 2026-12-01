@@ -498,7 +498,7 @@ impl RepairEngine {
                 let final_status = if matches!(err, DiagnosticsError::ConflictDetected { .. }) {
                     RepairPlanStatus::ConflictDetected
                 } else if let Some(ref preserved) = preserved_path {
-                    rollback_if_unmodified(&plan.target_path, preserved, &plan.target_hash_before)?
+                    rollback_preserved(&plan.target_path, preserved)?
                 } else {
                     RepairPlanStatus::Failed
                 };
@@ -531,6 +531,18 @@ impl RepairEngine {
     }
 }
 
+fn rollback_preserved(target_path: &Path, preserved_path: &Path) -> Result<RepairPlanStatus> {
+    if !preserved_path.exists() {
+        return Ok(RepairPlanStatus::Failed);
+    }
+    fs::copy(preserved_path, target_path).map_err(|source| DiagnosticsError::Io {
+        path: target_path.display().to_string(),
+        source,
+    })?;
+    Ok(RepairPlanStatus::RolledBack)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn rollback_if_unmodified(
     target_path: &Path,
     preserved_path: &Path,
@@ -552,11 +564,7 @@ fn rollback_if_unmodified(
             });
         }
     }
-    fs::copy(preserved_path, target_path).map_err(|source| DiagnosticsError::Io {
-        path: target_path.display().to_string(),
-        source,
-    })?;
-    Ok(RepairPlanStatus::RolledBack)
+    rollback_preserved(target_path, preserved_path)
 }
 
 fn apply_create_verify_backup(

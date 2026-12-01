@@ -17,6 +17,7 @@ path = "src/main.rs"
 chrono = { workspace = true }
 clara-autotuner = { workspace = true }
 clara-cognition = { workspace = true }
+clara-conversation = { workspace = true }
 clara-core = { workspace = true }
 clara-governor = { workspace = true }
 clara-inference = { workspace = true }

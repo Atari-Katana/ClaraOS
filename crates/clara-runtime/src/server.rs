@@ -407,6 +407,67 @@ async fn dispatch_op(runtime: &Arc<ClaraRuntime>, req: IpcRequest) -> IpcRespons
         RuntimeOp::SubscribeEvents { .. } => {
             Err(RuntimeError::Protocol("handled separately".to_string()))
         }
+        RuntimeOp::GetContextStatus => runtime.context_status().map(RuntimePayload::ContextStatus),
+        RuntimeOp::InspectMemorySources { query, limit } => runtime
+            .inspect_memory_sources(query.as_deref(), limit)
+            .map(RuntimePayload::MemoryRecords),
+        RuntimeOp::PinMemory { memory_id, pinned } => runtime
+            .pin_memory(memory_id, pinned)
+            .map(|()| RuntimePayload::Pong),
+        RuntimeOp::CorrectMemory {
+            target_id,
+            corrected_content,
+            reason,
+        } => runtime
+            .correct_memory(target_id, &corrected_content, &reason)
+            .map(RuntimePayload::MemoryRecord),
+        RuntimeOp::GetRetentionPolicy => runtime
+            .retention_policy()
+            .map(RuntimePayload::RetentionPolicy),
+        RuntimeOp::SetRetentionPolicy { policy, grant } => runtime
+            .set_retention_policy(policy, grant.as_ref())
+            .map(RuntimePayload::RetentionPolicy),
+        RuntimeOp::RevokeRetentionPolicy => runtime
+            .revoke_retention_policy()
+            .map(RuntimePayload::RetentionPolicy),
+        RuntimeOp::PreviewRetentionSweep {
+            reason,
+            explicit_forget,
+            target_ids,
+        } => runtime
+            .preview_retention_sweep(&reason, explicit_forget, &target_ids)
+            .map(RuntimePayload::DeletionPlan),
+        RuntimeOp::ExecuteRetentionSweep {
+            plan,
+            explicit_grant,
+        } => runtime
+            .execute_retention_sweep(&plan, explicit_grant.as_ref())
+            .map(|deleted_count| RuntimePayload::RetentionSweepExecuted { deleted_count }),
+        RuntimeOp::RestoreTombstoned { memory_id } => runtime
+            .restore_tombstoned_memory(memory_id)
+            .map(|()| RuntimePayload::Pong),
+        RuntimeOp::CreateContextCheckpoint => runtime.create_context_checkpoint().map(
+            |(checkpoint_dir, files)| RuntimePayload::CheckpointCreated {
+                checkpoint_dir,
+                files,
+            },
+        ),
+        RuntimeOp::GetEmotionState => {
+            runtime
+                .emotion_state(20)
+                .map(|(state, label, recent)| RuntimePayload::EmotionState {
+                    state,
+                    label,
+                    recent,
+                })
+        }
+        RuntimeOp::GetSandboxCapabilities => Ok(RuntimePayload::SandboxCapabilities(
+            runtime.sandbox_capabilities(),
+        )),
+        RuntimeOp::RunSandboxedCommand { program, args } => runtime
+            .run_sandboxed_command(&program, &args)
+            .await
+            .map(RuntimePayload::SandboxResult),
         RuntimeOp::Shutdown => Ok(RuntimePayload::ShuttingDown),
     };
 

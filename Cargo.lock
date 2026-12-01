@@ -967,6 +967,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clara-core",
+ "clara-governor",
  "clara-inference",
  "clara-memory",
  "clara-supervisor",
@@ -974,6 +975,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -987,6 +989,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "directories",
+ "lz4_flex",
  "proptest",
  "serde",
  "serde_json",
@@ -1020,6 +1023,7 @@ dependencies = [
  "chrono",
  "clara-autotuner",
  "clara-cognition",
+ "clara-conversation",
  "clara-core",
  "clara-governor",
  "clara-inference",
@@ -1137,6 +1141,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clara-core",
+ "clara-governor",
  "petgraph",
  "proptest",
  "rusqlite",
@@ -1202,11 +1207,13 @@ dependencies = [
  "clara-memory",
  "clara-observatory",
  "clara-projects",
+ "clara-sandbox",
  "clara-supervisor",
  "clara-uto",
  "clara-voice",
  "futures-util",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -4055,6 +4062,15 @@ dependencies = [
  "float_next_after",
  "lyon_path",
  "num-traits",
+]
+
+[[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+dependencies = [
+ "twox-hash",
 ]
 
 [[package]]
@@ -7332,6 +7348,12 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 dependencies = [
  "core_maths",
 ]
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typenum"

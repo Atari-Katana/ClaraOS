@@ -2,14 +2,19 @@
 
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clara_autotuner::{
     AutotunerStore, SamplingDefaults, SettingRegistry, TrialMetrics, TrialStatus, TunableSnapshot,
 };
 use clara_cognition::CognitiveBudget;
+use clara_conversation::SessionStore;
+use clara_core::{AffectiveState, ClaraPaths, EmotionLabel};
 use clara_daemon::{bootstrap, init_tracing, run_loop};
 use clara_governor::GovernorStore;
 use clara_inference::LlamaCppConfig;
+use clara_memory::{LexicalHashEmbedder, MemoryEngine};
+use clara_runtime::EmotionStore;
 use clara_sandbox::SandboxPolicy;
 use tokio::sync::watch;
 use tracing::{error, warn};
@@ -24,6 +29,8 @@ async fn main() -> ExitCode {
     let check_config = args.iter().any(|a| a == "--check-config");
     let print_paths = args.iter().any(|a| a == "--print-paths");
     let onboard = args.iter().any(|a| a == "--onboard");
+    let context_status = args.iter().any(|a| a == "--context-status");
+    let checkpoint = args.iter().any(|a| a == "--checkpoint");
     let autotune_list = args.iter().any(|a| a == "--autotune-list");
     let mut autotune_set: Option<String> = None;
     let mut idx = 0;
@@ -226,6 +233,14 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if context_status {
+        return run_context_status(&paths);
+    }
+
+    if checkpoint {
+        return run_checkpoint(&paths);
+    }
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let _shutdown_keepalive = shutdown_tx.clone();
     tokio::spawn(async move {
@@ -288,6 +303,206 @@ fn overlay_latest_applied_snapshot(snap: &mut TunableSnapshot, db_path: &Path) {
     {
         for (k, v) in latest.snapshot.values {
             snap.values.insert(k, v);
+        }
+    }
+}
+
+struct ContextStores {
+    sessions: SessionStore,
+    memory: MemoryEngine,
+    governor: GovernorStore,
+}
+
+fn open_context_stores(paths: &ClaraPaths) -> Result<ContextStores, String> {
+    let sessions = SessionStore::open(&paths.data_dir.join("sessions.sqlite3"))
+        .map_err(|e| format!("failed to open sessions store: {e}"))?;
+    let memory = MemoryEngine::open(
+        &paths.data_dir.join("memory.sqlite3"),
+        Arc::new(LexicalHashEmbedder::default()),
+    )
+    .map_err(|e| format!("failed to open memory store: {e}"))?;
+    let governor = GovernorStore::open(&paths.data_dir.join("governor.sqlite3"))
+        .map_err(|e| format!("failed to open governor store: {e}"))?;
+    Ok(ContextStores {
+        sessions,
+        memory,
+        governor,
+    })
+}
+
+fn read_emotion_status(
+    paths: &ClaraPaths,
+) -> Result<(Option<AffectiveState>, Option<EmotionLabel>), String> {
+    let emotion_db_path = paths.data_dir.join("emotion.sqlite3");
+    if !emotion_db_path.exists() {
+        return Ok((None, None));
+    }
+    let store = EmotionStore::open(&emotion_db_path)
+        .map_err(|err| format!("failed to open emotion store: {err}"))?;
+    let state = store
+        .current_state()
+        .map_err(|err| format!("failed to read emotion state: {err}"))?;
+    let label = state.label();
+    Ok((Some(state), Some(label)))
+}
+
+fn build_context_status_payload(paths: &ClaraPaths) -> Result<serde_json::Value, String> {
+    let stores = open_context_stores(paths)?;
+    let now = chrono::Utc::now();
+    let mem_ok = stores
+        .memory
+        .integrity_check()
+        .map_err(|err| format!("memory integrity_check failed: {err}"))?;
+    let sess_ver = stores
+        .sessions
+        .schema_version()
+        .map_err(|err| format!("sessions schema_version failed: {err}"))?;
+    let persistence_health = if mem_ok && sess_ver > 0 {
+        "ok".to_string()
+    } else {
+        format!("degraded (memory_ok={mem_ok}, sessions_schema=v{sess_ver})")
+    };
+
+    let (learning_pending, learning_cursor_seq) = stores
+        .sessions
+        .outbox_stats()
+        .map_err(|err| format!("failed to query outbox stats: {err}"))?;
+    let (turn_count, turn_uncompressed, turn_compressed, turn_pinned) = stores
+        .sessions
+        .storage_stats()
+        .map_err(|err| format!("failed to query session storage stats: {err}"))?;
+    let (memory_count, mem_uncompressed, mem_compressed, mem_pinned) = stores
+        .memory
+        .storage_stats()
+        .map_err(|err| format!("failed to query memory storage stats: {err}"))?;
+    let retention_policy = stores
+        .governor
+        .retention_policy()
+        .map_err(|err| format!("failed to query retention policy: {err}"))?;
+    let quota_status = stores
+        .governor
+        .retention_quota_status(now)
+        .map_err(|err| format!("failed to query retention quota status: {err}"))?;
+    let (affective_state, emotion_label) = read_emotion_status(paths)?;
+
+    let logical_bytes = turn_uncompressed.saturating_add(mem_uncompressed);
+    let physical_bytes = turn_compressed.saturating_add(mem_compressed);
+    #[allow(clippy::cast_precision_loss)]
+    let compression_ratio = if physical_bytes > 0 {
+        logical_bytes as f64 / physical_bytes as f64
+    } else {
+        1.0
+    };
+
+    Ok(serde_json::json!({
+        "persistence_health": persistence_health,
+        "sessions_schema_version": sess_ver,
+        "learning_pending": learning_pending,
+        "learning_cursor_seq": learning_cursor_seq,
+        "turn_count": turn_count,
+        "memory_count": memory_count,
+        "logical_bytes": logical_bytes,
+        "physical_bytes": physical_bytes,
+        "compression_ratio": compression_ratio,
+        "protected_count": turn_pinned.saturating_add(mem_pinned),
+        "retention_policy": retention_policy,
+        "quota_status": quota_status,
+        "affective_state": affective_state,
+        "emotion_label": emotion_label,
+    }))
+}
+
+fn run_context_status(paths: &ClaraPaths) -> ExitCode {
+    let payload = match build_context_status_payload(paths) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match serde_json::to_string_pretty(&payload) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("failed to serialize context status: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_checkpoint(paths: &ClaraPaths) -> ExitCode {
+    let stores = match open_context_stores(paths) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let now = chrono::Utc::now();
+    let checkpoint_dir = paths
+        .data_dir
+        .join("checkpoints")
+        .join(format!("ckpt-{}", now.format("%Y%m%dT%H%M%S%.3fZ")));
+    if let Err(err) = std::fs::create_dir_all(&checkpoint_dir) {
+        eprintln!("failed to create checkpoint directory: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    if let Err(err) = stores
+        .sessions
+        .backup_to(&checkpoint_dir.join("sessions.sqlite3"))
+    {
+        eprintln!("failed to backup sessions.sqlite3: {err}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(err) = stores
+        .memory
+        .backup_to(&checkpoint_dir.join("memory.sqlite3"))
+    {
+        eprintln!("failed to backup memory.sqlite3: {err}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(err) = stores
+        .governor
+        .backup_to(&checkpoint_dir.join("governor.sqlite3"))
+    {
+        eprintln!("failed to backup governor.sqlite3: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let mut files = vec!["sessions.sqlite3", "memory.sqlite3", "governor.sqlite3"];
+    let emotion_db_path = paths.data_dir.join("emotion.sqlite3");
+    if emotion_db_path.exists() {
+        let emotion_store = match EmotionStore::open(&emotion_db_path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("failed to open emotion store: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(err) = emotion_store.backup_to(&checkpoint_dir.join("emotion.sqlite3")) {
+            eprintln!("failed to backup emotion.sqlite3: {err}");
+            return ExitCode::FAILURE;
+        }
+        files.push("emotion.sqlite3");
+    }
+
+    let payload = serde_json::json!({
+        "checkpoint_dir": checkpoint_dir,
+        "files": files,
+        "created_at": now,
+    });
+    match serde_json::to_string_pretty(&payload) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("failed to serialize checkpoint summary: {err}");
+            ExitCode::FAILURE
         }
     }
 }

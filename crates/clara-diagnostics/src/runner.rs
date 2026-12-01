@@ -18,9 +18,15 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use clara_bureau::{AgentResult, BureauExecutor, BureauRuntime, StoredBureauTask};
-use clara_core::{ClaraConfig, ClaraPaths};
+use clara_conversation::SessionStore;
+use clara_core::{
+    decode_json, decode_utf8, encode_json, encode_utf8, temporal::RecordId, ClaraConfig,
+    ClaraPaths,
+};
 use clara_curiosity::{CuriosityEngine, CuriosityPolicy};
-use clara_governor::{AutonomyGovernor, GovernorStore};
+use clara_governor::{
+    AutonomyGovernor, DeletionPlan, DeletionPlanItem, GovernorError, GovernorStore, RetentionPolicy,
+};
 use clara_memory::{default_library_dir, LexicalHashEmbedder, MemoryEngine};
 use clara_observatory::ObservatoryStore;
 use clara_projects::ProjectManager;
@@ -353,6 +359,9 @@ impl DiagnosticsRunner {
             "CORE-CONFIG" => self.check_core_config(def, expected, timer),
             "CORE-PATHS" => self.check_core_paths(def, expected, timer),
             "MEM-STORES" => self.check_mem_stores(def, expected, timer),
+            "MEM-CONTEXT-RETENTION" => {
+                run_isolated_check(def, expected, timer, check_context_retention_isolated)
+            }
             "SCHED-OWNER" => self.check_sched_owner(def, expected, timer),
             "LIB-STATUS" => self.check_lib_status(def, expected, timer),
             "MAINT-STORE" => self.check_maint_store(def, expected, timer),
@@ -1077,7 +1086,8 @@ impl DiagnosticsRunner {
         cmd.args(args)
             .current_dir(source_root)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         if let Some(target_dir) = &self.config.cargo_target_dir {
             cmd.env("CARGO_TARGET_DIR", target_dir);
         }
@@ -1124,12 +1134,14 @@ impl DiagnosticsRunner {
 
             let wait_fut = child.wait();
             tokio::pin!(wait_fut);
+            let sleep = tokio::time::sleep(timeout);
+            tokio::pin!(sleep);
             let res = if let Some(rx) = cancel_rx {
                 let mut cancel_closed = false;
                 loop {
                     tokio::select! {
                         res = &mut wait_fut => break WaitOutcome::Exited(res),
-                        () = tokio::time::sleep(timeout) => break WaitOutcome::TimedOut,
+                        () = &mut sleep => break WaitOutcome::TimedOut,
                         res = rx.changed(), if !cancel_closed => {
                             if res.is_err() {
                                 cancel_closed = true;
@@ -1143,7 +1155,7 @@ impl DiagnosticsRunner {
             } else {
                 tokio::select! {
                     res = &mut wait_fut => WaitOutcome::Exited(res),
-                    () = tokio::time::sleep(timeout) => WaitOutcome::TimedOut,
+                    () = &mut sleep => WaitOutcome::TimedOut,
                 }
             };
             match res {
@@ -1397,6 +1409,140 @@ fn check_governor_isolated(dir: &Path) -> std::result::Result<String, String> {
         Arc::new(GovernorStore::open(&dir.join("governor.sqlite3")).map_err(|e| e.to_string())?);
     let _gov = AutonomyGovernor::new(store);
     Ok("AutonomyGovernor initialized cleanly in isolated TempDir".to_string())
+}
+
+fn check_context_retention_isolated(dir: &Path) -> std::result::Result<String, String> {
+    let encoded_bytes = verify_codec_roundtrip()?;
+    let governor_db = dir.join("governor.sqlite3");
+    verify_default_retention_zero_deletion(&governor_db)?;
+    let (sess_ver, mem_ver) = verify_sqlite_full_sync_and_schema(dir, &governor_db)?;
+
+    Ok(format!(
+        "codec round-trip ok (encoded={encoded_bytes}B), RetentionPolicy::default() zero-deletion enforced, SQLite synchronous=FULL & schema_version (sessions=v{sess_ver}, memory=v{mem_ver}) verified"
+    ))
+}
+
+fn verify_codec_roundtrip() -> std::result::Result<usize, String> {
+    let rec_id = RecordId::new();
+    let sample = "clara context persistence & retention diagnostic payload — UTF-8 ✓";
+    let (encoded_utf8, enc_metrics) =
+        encode_utf8(sample, rec_id, 1).map_err(|e| format!("encode_utf8 failed: {e}"))?;
+    let (decoded_utf8, utf8_hdr, _) = decode_utf8(&encoded_utf8, Some(rec_id), Some(1))
+        .map_err(|e| format!("decode_utf8 failed: {e}"))?;
+    if decoded_utf8 != sample || utf8_hdr.record_id != rec_id || utf8_hdr.seq != 1 {
+        return Err("UTF-8 codec round-trip mismatch".to_string());
+    }
+
+    let json_val = serde_json::json!({"ok": true, "seq": 2});
+    let (encoded_json, _) =
+        encode_json(&json_val, rec_id, 2).map_err(|e| format!("encode_json failed: {e}"))?;
+    let (decoded_json, json_hdr, _): (serde_json::Value, _, _) =
+        decode_json(&encoded_json, Some(rec_id), Some(2))
+            .map_err(|e| format!("decode_json failed: {e}"))?;
+    if decoded_json != json_val || json_hdr.record_id != rec_id || json_hdr.seq != 2 {
+        return Err("JSON codec round-trip mismatch".to_string());
+    }
+
+    Ok(enc_metrics.encoded_bytes)
+}
+
+fn verify_default_retention_zero_deletion(governor_db: &Path) -> std::result::Result<(), String> {
+    let default_policy = RetentionPolicy::default();
+    default_policy
+        .validate()
+        .map_err(|e| format!("default RetentionPolicy failed validation: {e}"))?;
+    if default_policy.enabled
+        || default_policy.max_records_per_sweep != 0
+        || default_policy.max_uncompressed_bytes_per_sweep != 0
+        || default_policy.max_fraction_bps_per_sweep != 0
+        || default_policy.max_uncompressed_bytes_per_24h != 0
+        || default_policy.allow_pinned
+    {
+        return Err("RetentionPolicy::default() violated zero-deletion invariant".to_string());
+    }
+
+    let gov_store = GovernorStore::open(governor_db).map_err(|e| e.to_string())?;
+    let persisted_policy = gov_store.retention_policy().map_err(|e| e.to_string())?;
+    if persisted_policy != default_policy {
+        return Err("fresh GovernorStore retention_policy does not match default".to_string());
+    }
+    let test_plan = DeletionPlan {
+        plan_id: "diag-zero-delete-check".to_string(),
+        policy_version: default_policy.policy_version,
+        eligible_snapshot_count: 1,
+        items: vec![DeletionPlanItem {
+            record_id: "rec-1".to_string(),
+            store_kind: "memory".to_string(),
+            revision: 1,
+            uncompressed_bytes: 64,
+            content_sha256: "0".repeat(64),
+            pinned: false,
+            age_secs: 999_999,
+            dependencies: Vec::new(),
+        }],
+        excluded_ids: Vec::new(),
+        total_uncompressed_bytes: 64,
+        explicit_forget: false,
+        reason: "diagnostic zero-deletion invariant check".to_string(),
+        created_at: Utc::now(),
+    };
+    match gov_store.authorize_retention_plan(&test_plan, Utc::now()) {
+        Err(GovernorError::RetentionDenied(_)) => Ok(()),
+        other => Err(format!(
+            "expected RetentionDenied under default policy, got {other:?}"
+        )),
+    }
+}
+
+fn verify_sqlite_full_sync_and_schema(
+    dir: &Path,
+    governor_db: &Path,
+) -> std::result::Result<(u32, u32), String> {
+    let sessions_db = dir.join("sessions.sqlite3");
+    let sessions = SessionStore::open(&sessions_db).map_err(|e| e.to_string())?;
+    let sess_ver = sessions.schema_version().map_err(|e| e.to_string())?;
+    if sess_ver < 2 {
+        return Err(format!(
+            "sessions.sqlite3 schema_version expected >= 2, got {sess_ver}"
+        ));
+    }
+
+    let memory_db = dir.join("memory.sqlite3");
+    let memory = MemoryEngine::open(&memory_db, Arc::new(LexicalHashEmbedder::default()))
+        .map_err(|e| e.to_string())?;
+    if !memory.integrity_check().map_err(|e| e.to_string())? {
+        return Err("memory.sqlite3 integrity_check failed".to_string());
+    }
+
+    let mut mem_ver = 0u32;
+    for (name, db_path) in [
+        ("sessions.sqlite3", sessions_db.as_path()),
+        ("memory.sqlite3", memory_db.as_path()),
+        ("governor.sqlite3", governor_db),
+    ] {
+        let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("failed to open {name} read-only: {e}"))?;
+        let sync_mode: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .map_err(|e| format!("failed to query PRAGMA synchronous on {name}: {e}"))?;
+        if sync_mode != 2 {
+            return Err(format!(
+                "{name} PRAGMA synchronous expected 2 (FULL), got {sync_mode}"
+            ));
+        }
+        if name == "memory.sqlite3" {
+            mem_ver = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .map_err(|e| format!("failed to query PRAGMA user_version on {name}: {e}"))?;
+            if mem_ver < 2 {
+                return Err(format!(
+                    "memory.sqlite3 PRAGMA user_version expected >= 2, got {mem_ver}"
+                ));
+            }
+        }
+    }
+
+    Ok((sess_ver, mem_ver))
 }
 
 fn check_uto_isolated(dir: &Path) -> std::result::Result<String, String> {

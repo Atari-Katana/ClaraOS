@@ -17,6 +17,8 @@ pub use policy::{inspect_shell_command, is_untrusted_authorization_attempt, sha2
 pub use store::{GovernorStore, VersionedWriteOutcome};
 pub use types::{
     ActionInitiator, ActionOperation, ApprovalCategory, ApprovalRecord, ApprovalStatus,
-    AutonomyControlState, CostClassification, DeletionEffect, EffectfulAction, ExecutionEvidence,
-    ExplicitUserGrant, GovernorDecision, ProvenanceKind, UntrustedSource, WorkRecord, WorkStatus,
+    AutonomyControlState, CostClassification, DeletionEffect, DeletionManifestEntry,
+    DeletionPermit, DeletionPlan, DeletionPlanItem, EffectfulAction, ExecutionEvidence,
+    ExplicitUserGrant, GovernorDecision, ProvenanceKind, RetentionPolicy, RetentionQuotaStatus,
+    UntrustedSource, WorkRecord, WorkStatus,
 };

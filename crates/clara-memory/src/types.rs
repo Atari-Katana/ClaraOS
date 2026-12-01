@@ -113,10 +113,26 @@ impl AccessClass {
 }
 
 /// Current persisted schema version for `MemoryRecord`.
-pub const MEMORY_SCHEMA_VERSION: u32 = 1;
+pub const MEMORY_SCHEMA_VERSION: u32 = 3;
 
 const fn default_schema_version() -> u32 {
     MEMORY_SCHEMA_VERSION
+}
+
+const fn default_source_revision() -> u64 {
+    1
+}
+
+const fn default_affective_valence() -> f64 {
+    0.15
+}
+
+const fn default_affective_arousal() -> f64 {
+    0.30
+}
+
+fn default_emotion_label() -> String {
+    "calm".to_string()
 }
 
 /// Durable memory record stored in `SQLite` (authoritative source of truth).
@@ -143,6 +159,24 @@ pub struct MemoryRecord {
     pub project_id: Option<RecordId>,
     pub event_id: Option<RecordId>,
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default = "default_source_revision")]
+    pub source_revision: u64,
+    #[serde(default)]
+    pub source_hash: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub tombstoned_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub purge_after: Option<DateTime<Utc>>,
+    #[serde(default = "default_affective_valence")]
+    pub affective_valence: f64,
+    #[serde(default = "default_affective_arousal")]
+    pub affective_arousal: f64,
+    #[serde(default = "default_emotion_label")]
+    pub emotion_label: String,
 }
 
 /// Input payload for creating a new durable memory record.

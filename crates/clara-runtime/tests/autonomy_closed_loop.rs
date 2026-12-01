@@ -1,7 +1,7 @@
 //! End-to-end closed-loop autonomy integration tests for `ClaraRuntime`.
 //!
 //! Uses real `ClaraRuntime`, `MemoryEngine`, `CuriosityEngine`, `GoalGenerator`,
-//! `Supervisor`, `InferenceScheduler`, `DreadnoughtReasoner`, and `CognitiveLoop`
+//! `Supervisor`, `InferenceScheduler`, `InferReasoner`, and `CognitiveLoop`
 //! backed by real `SQLite` persistence in a `TempDir`.
 
 use std::future::Future;
@@ -12,7 +12,7 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
 use clara_cognition::{
-    CognitiveBudget, CognitiveDecision, CognitiveLoop, CycleOutcome, DreadnoughtReasoner,
+    CognitiveBudget, CognitiveDecision, CognitiveLoop, CycleOutcome, InferReasoner,
 };
 use clara_core::{ClaraConfig, ClaraPaths};
 use clara_inference::{
@@ -134,7 +134,7 @@ fn build_cognitive_loop(
         .clone()
         .unwrap_or_else(|| "default".to_string());
     let reasoner = Arc::new(
-        DreadnoughtReasoner::with_persona(
+        InferReasoner::with_persona(
             Arc::clone(scheduler),
             model_name,
             256,

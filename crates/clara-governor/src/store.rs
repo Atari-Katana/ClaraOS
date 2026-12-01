@@ -1,18 +1,20 @@
 //! Durable `SQLite` WAL store for the Autonomy Governor.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use clara_core::{ClaraError, GOVERNOR_POLICY_VERSION};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{backup, params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
 use crate::error::{GovernorError, Result};
 use crate::policy::sha256_hex;
 use crate::types::{
-    ApprovalCategory, ApprovalRecord, ApprovalStatus, AutonomyControlState, ExecutionEvidence,
-    ProvenanceKind, WorkRecord, WorkStatus,
+    ApprovalCategory, ApprovalRecord, ApprovalStatus, AutonomyControlState, DeletionManifestEntry,
+    DeletionPermit, DeletionPlan, ExecutionEvidence, ExplicitUserGrant, ProvenanceKind,
+    RetentionPolicy, RetentionQuotaStatus, WorkRecord, WorkStatus,
 };
 
 /// Result of a version-preserving file write.
@@ -71,7 +73,7 @@ impl GovernorStore {
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
@@ -148,6 +150,51 @@ impl GovernorStore {
             CREATE INDEX IF NOT EXISTS idx_versioned_path ON versioned_artifacts(target_path, version);",
         )?;
 
+        Self::init_retention_schema(&conn)?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn init_retention_schema(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS retention_policies (
+                policy_version INTEGER PRIMARY KEY,
+                enabled INTEGER NOT NULL,
+                policy_json TEXT NOT NULL,
+                updated_by TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS retention_quota_ledger (
+                id TEXT PRIMARY KEY,
+                permit_id TEXT NOT NULL UNIQUE,
+                policy_version INTEGER NOT NULL,
+                bytes INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                explicit_forget INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_retention_ledger_window
+                ON retention_quota_ledger(status, created_at_ms);
+
+            CREATE TABLE IF NOT EXISTS deletion_manifest (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_id TEXT NOT NULL,
+                store_kind TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                policy_version INTEGER NOT NULL,
+                explicit_forget INTEGER NOT NULL DEFAULT 0,
+                deleted_at TEXT NOT NULL,
+                reason TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_deletion_manifest_record
+                ON deletion_manifest(record_id);",
+        )?;
+
         let now_str = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT OR IGNORE INTO governor_state (id, control_state, policy_version, updated_at)
@@ -159,9 +206,19 @@ impl GovernorStore {
             ],
         )?;
 
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        let default_policy = RetentionPolicy::default();
+        let default_policy_json = serde_json::to_string(&default_policy)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO retention_policies (policy_version, enabled, policy_json, updated_by, updated_at)
+             VALUES (?1, ?2, ?3, 'system_default', ?4)",
+            params![
+                i64::try_from(default_policy.policy_version).unwrap_or(1),
+                i32::from(default_policy.enabled),
+                default_policy_json,
+                now_str
+            ],
+        )?;
+        Ok(())
     }
 
     /// Read the persisted user-controlled autonomy state (`Enabled`, `Paused`, `Stopped`).
@@ -790,6 +847,694 @@ impl GovernorStore {
             .ok_or_else(|| GovernorError::WorkNotFound(work_id.to_string()))
     }
 
+    /// Read the active persisted retention policy.
+    pub fn retention_policy(&self) -> Result<RetentionPolicy> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::retention_policy_locked(&conn)
+    }
+
+    /// Update and persist the retention policy, rejecting untrusted/non-user actors and invalid configs.
+    pub fn set_retention_policy(
+        &self,
+        mut policy: RetentionPolicy,
+        grant: Option<&ExplicitUserGrant>,
+        actor: &str,
+        now: DateTime<Utc>,
+    ) -> Result<RetentionPolicy> {
+        if !is_trusted_user_actor(actor) {
+            return Err(GovernorError::RetentionDenied(format!(
+                "untrusted or non-user actor '{actor}' cannot modify retention policy"
+            )));
+        }
+        policy.validate()?;
+
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let tx = if let Some(g) = grant {
+            let (tx, _rec) = Self::validate_delete_grant_locked(tx, g, now)?;
+            tx
+        } else {
+            tx
+        };
+
+        let current = Self::retention_policy_locked(&tx)?;
+        policy.policy_version = current.policy_version.saturating_add(1);
+        let policy_json = serde_json::to_string(&policy)?;
+        tx.execute(
+            "INSERT INTO retention_policies (policy_version, enabled, policy_json, updated_by, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                i64::try_from(policy.policy_version).map_err(|_| {
+                    GovernorError::InvalidRetentionPolicy("policy_version overflow".to_string())
+                })?,
+                i32::from(policy.enabled),
+                policy_json,
+                actor.trim(),
+                now.to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(policy)
+    }
+
+    /// Disable the retention policy, zero all deletion quotas, and bump `policy_version`.
+    pub fn revoke_retention_policy(&self, now: DateTime<Utc>) -> Result<RetentionPolicy> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut policy = Self::retention_policy_locked(&tx)?;
+        policy.policy_version = policy.policy_version.saturating_add(1);
+        policy.enabled = false;
+        policy.max_records_per_sweep = 0;
+        policy.max_uncompressed_bytes_per_sweep = 0;
+        policy.max_fraction_bps_per_sweep = 0;
+        policy.max_uncompressed_bytes_per_24h = 0;
+        policy.allow_pinned = false;
+
+        let policy_json = serde_json::to_string(&policy)?;
+        tx.execute(
+            "INSERT INTO retention_policies (policy_version, enabled, policy_json, updated_by, updated_at)
+             VALUES (?1, 0, ?2, 'revoked', ?3)",
+            params![
+                i64::try_from(policy.policy_version).map_err(|_| {
+                    GovernorError::InvalidRetentionPolicy("policy_version overflow".to_string())
+                })?,
+                policy_json,
+                now.to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(policy)
+    }
+
+    /// Inspect rolling 24-hour retention quota usage and remaining allowance.
+    pub fn retention_quota_status(&self, now: DateTime<Utc>) -> Result<RetentionQuotaStatus> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let policy = Self::retention_policy_locked(&conn)?;
+        let (used_bytes_24h, reserved_bytes_24h) = Self::quota_usage_24h_locked(&conn, now)?;
+        let consumed = used_bytes_24h.saturating_add(reserved_bytes_24h);
+        let remaining_bytes_24h = policy.max_uncompressed_bytes_per_24h.saturating_sub(consumed);
+        Ok(RetentionQuotaStatus {
+            policy_version: policy.policy_version,
+            enabled: policy.enabled,
+            used_bytes_24h,
+            reserved_bytes_24h,
+            remaining_bytes_24h,
+            max_bytes_24h: policy.max_uncompressed_bytes_per_24h,
+        })
+    }
+
+    /// Validate a proposed deletion plan against the active policy and atomically reserve quota.
+    #[allow(clippy::too_many_lines)]
+    pub fn authorize_retention_plan(
+        &self,
+        plan: &DeletionPlan,
+        now: DateTime<Utc>,
+    ) -> Result<DeletionPermit> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let policy = Self::retention_policy_locked(&tx)?;
+        if !policy.enabled {
+            return Err(GovernorError::RetentionDenied(
+                "retention policy is disabled".to_string(),
+            ));
+        }
+        if plan.explicit_forget {
+            return Err(GovernorError::RetentionDenied(
+                "explicit_forget plan must use authorize_explicit_forget".to_string(),
+            ));
+        }
+        if plan.policy_version != policy.policy_version {
+            return Err(GovernorError::RetentionDenied(format!(
+                "stale deletion plan: plan policy_version {} != active {}",
+                plan.policy_version, policy.policy_version
+            )));
+        }
+        if plan.items.is_empty() {
+            return Err(GovernorError::RetentionDenied(
+                "deletion plan contains no items".to_string(),
+            ));
+        }
+        if policy.max_records_per_sweep == 0 {
+            return Err(GovernorError::RetentionDenied(
+                "max_records_per_sweep is 0 (no deletion allowed)".to_string(),
+            ));
+        }
+        if policy.max_uncompressed_bytes_per_sweep == 0 {
+            return Err(GovernorError::RetentionDenied(
+                "max_uncompressed_bytes_per_sweep is 0 (no deletion allowed)".to_string(),
+            ));
+        }
+        if policy.max_fraction_bps_per_sweep == 0 {
+            return Err(GovernorError::RetentionDenied(
+                "max_fraction_bps_per_sweep is 0 (no deletion allowed)".to_string(),
+            ));
+        }
+        if policy.max_uncompressed_bytes_per_24h == 0 {
+            return Err(GovernorError::RetentionDenied(
+                "max_uncompressed_bytes_per_24h is 0 (no deletion allowed)".to_string(),
+            ));
+        }
+
+        let mut seen_ids = HashSet::with_capacity(plan.items.len());
+        let mut sum_bytes: u64 = 0;
+        for item in &plan.items {
+            if !seen_ids.insert(item.record_id.as_str()) {
+                return Err(GovernorError::RetentionDenied(format!(
+                    "duplicate record_id '{}' in deletion plan",
+                    item.record_id
+                )));
+            }
+            if item.pinned && !policy.allow_pinned {
+                return Err(GovernorError::RetentionDenied(format!(
+                    "record '{}' is pinned and allow_pinned is false",
+                    item.record_id
+                )));
+            }
+            if item.age_secs < policy.min_age_secs {
+                return Err(GovernorError::RetentionDenied(format!(
+                    "record '{}' age ({}s) is below min_age_secs ({}s)",
+                    item.record_id, item.age_secs, policy.min_age_secs
+                )));
+            }
+            if !policy.eligible_classes.is_empty()
+                && !policy
+                    .eligible_classes
+                    .iter()
+                    .any(|c| c == &item.store_kind)
+            {
+                return Err(GovernorError::RetentionDenied(format!(
+                    "record '{}' store_kind '{}' is not in eligible_classes",
+                    item.record_id, item.store_kind
+                )));
+            }
+            sum_bytes = sum_bytes.checked_add(item.uncompressed_bytes).ok_or_else(|| {
+                GovernorError::RetentionDenied("plan byte total overflow".to_string())
+            })?;
+        }
+
+        if sum_bytes != plan.total_uncompressed_bytes {
+            return Err(GovernorError::RetentionDenied(format!(
+                "plan total_uncompressed_bytes ({}) does not match item sum ({sum_bytes})",
+                plan.total_uncompressed_bytes
+            )));
+        }
+
+        let record_count = u64::try_from(plan.items.len()).unwrap_or(u64::MAX);
+        if record_count > policy.max_records_per_sweep {
+            return Err(GovernorError::RetentionDenied(format!(
+                "plan record count ({record_count}) exceeds max_records_per_sweep ({})",
+                policy.max_records_per_sweep
+            )));
+        }
+        if sum_bytes > policy.max_uncompressed_bytes_per_sweep {
+            return Err(GovernorError::RetentionDenied(format!(
+                "plan bytes ({sum_bytes}) exceeds max_uncompressed_bytes_per_sweep ({})",
+                policy.max_uncompressed_bytes_per_sweep
+            )));
+        }
+
+        let max_fraction_records = (u128::from(plan.eligible_snapshot_count)
+            * u128::from(policy.max_fraction_bps_per_sweep))
+            / 10_000u128;
+        if u128::from(record_count) > max_fraction_records {
+            return Err(GovernorError::RetentionDenied(format!(
+                "plan record count ({record_count}) exceeds fraction cap ({max_fraction_records} of {} eligible at {} bps)",
+                plan.eligible_snapshot_count, policy.max_fraction_bps_per_sweep
+            )));
+        }
+
+        let (used_24h, reserved_24h) = Self::quota_usage_24h_locked(&tx, now)?;
+        let projected_24h = used_24h
+            .checked_add(reserved_24h)
+            .and_then(|v| v.checked_add(sum_bytes))
+            .ok_or_else(|| GovernorError::RetentionDenied("24h quota arithmetic overflow".to_string()))?;
+        if projected_24h > policy.max_uncompressed_bytes_per_24h {
+            return Err(GovernorError::RetentionDenied(format!(
+                "24h quota exceeded: used ({used_24h}) + reserved ({reserved_24h}) + requested ({sum_bytes}) = {projected_24h} > max ({})",
+                policy.max_uncompressed_bytes_per_24h
+            )));
+        }
+
+        let permit = Self::reserve_permit_locked(
+            &tx,
+            policy.policy_version,
+            plan,
+            sum_bytes,
+            false,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(permit)
+    }
+
+    /// Authorize an explicit user forget plan backed by a valid `ExplicitUserGrant`.
+    pub fn authorize_explicit_forget(
+        &self,
+        plan: &DeletionPlan,
+        grant: &ExplicitUserGrant,
+        now: DateTime<Utc>,
+    ) -> Result<DeletionPermit> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let policy = Self::retention_policy_locked(&tx)?;
+        if plan.items.is_empty() {
+            return Err(GovernorError::RetentionDenied(
+                "explicit forget plan contains no items".to_string(),
+            ));
+        }
+
+        let mut seen_ids = HashSet::with_capacity(plan.items.len());
+        let mut sum_bytes: u64 = 0;
+        for item in &plan.items {
+            if !seen_ids.insert(item.record_id.as_str()) {
+                return Err(GovernorError::RetentionDenied(format!(
+                    "duplicate record_id '{}' in explicit forget plan",
+                    item.record_id
+                )));
+            }
+            if item.pinned && !policy.allow_pinned {
+                return Err(GovernorError::RetentionDenied(format!(
+                    "record '{}' is pinned and allow_pinned is false",
+                    item.record_id
+                )));
+            }
+            sum_bytes = sum_bytes.checked_add(item.uncompressed_bytes).ok_or_else(|| {
+                GovernorError::RetentionDenied("plan byte total overflow".to_string())
+            })?;
+        }
+
+        if sum_bytes != plan.total_uncompressed_bytes {
+            return Err(GovernorError::RetentionDenied(format!(
+                "plan total_uncompressed_bytes ({}) does not match item sum ({sum_bytes})",
+                plan.total_uncompressed_bytes
+            )));
+        }
+
+        let (tx, rec) = Self::validate_delete_grant_locked(tx, grant, now)?;
+        let expected_target = grant.target_id.as_deref().unwrap_or(&rec.target_id);
+        let scope_matches = plan.plan_id == expected_target
+            || (plan.items.len() == 1 && plan.items[0].record_id == expected_target);
+        if !scope_matches {
+            return Err(GovernorError::InvalidApproval(
+                grant.approval_id.clone(),
+                format!("explicit forget scope mismatch for target '{expected_target}'"),
+            ));
+        }
+        if let Some(expected_hash) = grant.target_hash.as_deref() {
+            if rec.target_hash != expected_hash {
+                return Err(GovernorError::InvalidApproval(
+                    grant.approval_id.clone(),
+                    format!(
+                        "target_hash mismatch: approved '{}' vs grant '{expected_hash}'",
+                        rec.target_hash
+                    ),
+                ));
+            }
+        }
+        for item in &plan.items {
+            if item.content_sha256 != rec.target_hash {
+                return Err(GovernorError::InvalidApproval(
+                    grant.approval_id.clone(),
+                    format!(
+                        "item '{}' content_sha256 '{}' does not match approved target_hash '{}'",
+                        item.record_id, item.content_sha256, rec.target_hash
+                    ),
+                ));
+            }
+        }
+
+        let permit = Self::reserve_permit_locked(
+            &tx,
+            policy.policy_version,
+            plan,
+            sum_bytes,
+            true,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(permit)
+    }
+
+    /// Commit a reserved deletion permit and record content-free manifest entries.
+    pub fn complete_deletion_permit(
+        &self,
+        permit: &DeletionPermit,
+        manifest_entries: &[DeletionManifestEntry],
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT permit_id, status FROM retention_quota_ledger WHERE id = ?1",
+                params![permit.reservation_id()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((stored_permit_id, status)) = row else {
+            return Err(GovernorError::InvalidRetentionPermit(
+                permit.permit_id().to_string(),
+                "reservation not found".to_string(),
+            ));
+        };
+        if stored_permit_id != permit.permit_id() {
+            return Err(GovernorError::InvalidRetentionPermit(
+                permit.permit_id().to_string(),
+                "permit_id mismatch".to_string(),
+            ));
+        }
+        if status != "reserved" {
+            return Err(GovernorError::InvalidRetentionPermit(
+                permit.permit_id().to_string(),
+                format!("permit status is '{status}', expected 'reserved'"),
+            ));
+        }
+
+        let mut seen = HashSet::with_capacity(manifest_entries.len());
+        for entry in manifest_entries {
+            if !permit.contains_record(&entry.record_id) {
+                return Err(GovernorError::InvalidRetentionPermit(
+                    permit.permit_id().to_string(),
+                    format!("record '{}' is not authorized by permit", entry.record_id),
+                ));
+            }
+            if !seen.insert(entry.record_id.as_str()) {
+                return Err(GovernorError::InvalidRetentionPermit(
+                    permit.permit_id().to_string(),
+                    format!("duplicate manifest entry for '{}'", entry.record_id),
+                ));
+            }
+            if entry.policy_version != permit.policy_version() {
+                return Err(GovernorError::InvalidRetentionPermit(
+                    permit.permit_id().to_string(),
+                    format!(
+                        "manifest policy_version {} != permit {}",
+                        entry.policy_version,
+                        permit.policy_version()
+                    ),
+                ));
+            }
+            if entry.explicit_forget != permit.explicit_forget() {
+                return Err(GovernorError::InvalidRetentionPermit(
+                    permit.permit_id().to_string(),
+                    "manifest explicit_forget flag does not match permit".to_string(),
+                ));
+            }
+        }
+
+        tx.execute(
+            "UPDATE retention_quota_ledger SET status = 'committed', updated_at = ?1 WHERE id = ?2",
+            params![now.to_rfc3339(), permit.reservation_id()],
+        )?;
+
+        for entry in manifest_entries {
+            tx.execute(
+                "INSERT INTO deletion_manifest (
+                    record_id, store_kind, content_sha256, policy_version,
+                    explicit_forget, deleted_at, reason
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    entry.record_id,
+                    entry.store_kind,
+                    entry.content_sha256,
+                    i64::try_from(entry.policy_version).unwrap_or(i64::MAX),
+                    i32::from(entry.explicit_forget),
+                    entry.deleted_at.to_rfc3339(),
+                    entry.reason,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Release an unused or failed deletion permit reservation.
+    pub fn release_deletion_permit(
+        &self,
+        permit: &DeletionPermit,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT permit_id, status FROM retention_quota_ledger WHERE id = ?1",
+                params![permit.reservation_id()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((stored_permit_id, status)) = row else {
+            return Err(GovernorError::InvalidRetentionPermit(
+                permit.permit_id().to_string(),
+                "reservation not found".to_string(),
+            ));
+        };
+        if stored_permit_id != permit.permit_id() {
+            return Err(GovernorError::InvalidRetentionPermit(
+                permit.permit_id().to_string(),
+                "permit_id mismatch".to_string(),
+            ));
+        }
+        if status != "reserved" {
+            return Err(GovernorError::InvalidRetentionPermit(
+                permit.permit_id().to_string(),
+                format!("permit status is '{status}', expected 'reserved'"),
+            ));
+        }
+
+        tx.execute(
+            "UPDATE retention_quota_ledger SET status = 'released', updated_at = ?1 WHERE id = ?2",
+            params![now.to_rfc3339(), permit.reservation_id()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// List recent content-free deletion manifest entries (newest first).
+    pub fn list_deletion_manifest(&self, limit: usize) -> Result<Vec<DeletionManifestEntry>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT record_id, store_kind, content_sha256, policy_version,
+                    explicit_forget, deleted_at, reason
+             FROM deletion_manifest
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+            let pv: i64 = r.get(3)?;
+            let ef: i32 = r.get(4)?;
+            let dt_raw: String = r.get(5)?;
+            Ok(DeletionManifestEntry {
+                record_id: r.get(0)?,
+                store_kind: r.get(1)?,
+                content_sha256: r.get(2)?,
+                policy_version: u64::try_from(pv.max(0)).unwrap_or(0),
+                explicit_forget: ef != 0,
+                deleted_at: parse_ts(&dt_raw).unwrap_or_else(Utc::now),
+                reason: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Check whether `record_id` has been recorded as deleted in the manifest.
+    pub fn is_deleted_in_manifest(&self, record_id: &str) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let exists: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM deletion_manifest WHERE record_id = ?1 LIMIT 1",
+                params![record_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    /// Create a hot `SQLite` backup at `dest_path`.
+    pub fn backup_to(&self, dest_path: &Path) -> Result<()> {
+        let mut dst = Connection::open(dest_path)?;
+        let src = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bk = backup::Backup::new(&src, &mut dst)?;
+        bk.run_to_completion(100, std::time::Duration::from_millis(5), None)?;
+        Ok(())
+    }
+
+    fn retention_policy_locked(conn: &Connection) -> Result<RetentionPolicy> {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT policy_json FROM retention_policies ORDER BY policy_version DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(RetentionPolicy::default()),
+        }
+    }
+
+    fn quota_usage_24h_locked(conn: &Connection, now: DateTime<Utc>) -> Result<(u64, u64)> {
+        let cutoff_ms = (now - Duration::hours(24)).timestamp_millis();
+        let used_raw: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(bytes), 0)
+             FROM retention_quota_ledger
+             WHERE status = 'committed' AND created_at_ms > ?1",
+            params![cutoff_ms],
+            |r| r.get(0),
+        )?;
+        let reserved_raw: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(bytes), 0)
+             FROM retention_quota_ledger
+             WHERE status = 'reserved' AND created_at_ms > ?1",
+            params![cutoff_ms],
+            |r| r.get(0),
+        )?;
+        Ok((
+            u64::try_from(used_raw.max(0)).unwrap_or(0),
+            u64::try_from(reserved_raw.max(0)).unwrap_or(0),
+        ))
+    }
+
+    fn validate_delete_grant_locked<'a>(
+        tx: rusqlite::Transaction<'a>,
+        grant: &ExplicitUserGrant,
+        now: DateTime<Utc>,
+    ) -> Result<(rusqlite::Transaction<'a>, ApprovalRecord)> {
+        let rec = Self::get_approval_locked(&tx, &grant.approval_id)?
+            .ok_or_else(|| GovernorError::ApprovalNotFound(grant.approval_id.clone()))?;
+        if rec.status != ApprovalStatus::Approved {
+            return Err(GovernorError::InvalidApproval(
+                grant.approval_id.clone(),
+                format!("approval status is {:?}, expected Approved", rec.status),
+            ));
+        }
+        if let Some(valid_until) = rec.valid_until {
+            if now > valid_until {
+                tx.execute(
+                    "UPDATE approval_requests SET status = 'expired' WHERE id = ?1",
+                    params![grant.approval_id],
+                )?;
+                tx.commit()?;
+                return Err(GovernorError::InvalidApproval(
+                    grant.approval_id.clone(),
+                    "approval expired".to_string(),
+                ));
+            }
+        }
+        if !rec.categories.contains(&ApprovalCategory::Delete) {
+            return Err(GovernorError::InvalidApproval(
+                grant.approval_id.clone(),
+                "approval does not authorize Delete category".to_string(),
+            ));
+        }
+        if let Some(gtid) = grant.target_id.as_deref() {
+            if rec.target_id != gtid {
+                return Err(GovernorError::InvalidApproval(
+                    grant.approval_id.clone(),
+                    format!(
+                        "target_id mismatch: approved '{}' vs grant '{gtid}'",
+                        rec.target_id
+                    ),
+                ));
+            }
+        }
+        if rec.one_time {
+            tx.execute(
+                "UPDATE approval_requests SET status = ?1 WHERE id = ?2",
+                params![ApprovalStatus::Consumed.as_str(), grant.approval_id],
+            )?;
+        }
+        Ok((tx, rec))
+    }
+
+    fn reserve_permit_locked(
+        tx: &Connection,
+        policy_version: u64,
+        plan: &DeletionPlan,
+        total_bytes: u64,
+        explicit_forget: bool,
+        now: DateTime<Utc>,
+    ) -> Result<DeletionPermit> {
+        let reservation_id = Uuid::now_v7().to_string();
+        let permit_id = Uuid::now_v7().to_string();
+        let bytes_i64 = i64::try_from(total_bytes).map_err(|_| {
+            GovernorError::RetentionDenied("byte count exceeds SQLite integer range".to_string())
+        })?;
+        let pv_i64 = i64::try_from(policy_version).map_err(|_| {
+            GovernorError::RetentionDenied("policy_version exceeds SQLite integer range".to_string())
+        })?;
+        let now_str = now.to_rfc3339();
+        tx.execute(
+            "INSERT INTO retention_quota_ledger (
+                id, permit_id, policy_version, bytes, status, explicit_forget,
+                created_at, created_at_ms, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, 'reserved', ?5, ?6, ?7, ?6)",
+            params![
+                reservation_id,
+                permit_id,
+                pv_i64,
+                bytes_i64,
+                i32::from(explicit_forget),
+                now_str,
+                now.timestamp_millis(),
+            ],
+        )?;
+        let record_ids = plan.items.iter().map(|i| i.record_id.clone()).collect();
+        Ok(DeletionPermit::new(
+            permit_id,
+            reservation_id,
+            policy_version,
+            record_ids,
+            total_bytes,
+            explicit_forget,
+            now,
+        ))
+    }
+
     fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
         let parent = path
             .parent()
@@ -892,4 +1637,191 @@ fn parse_ts(raw: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw)
         .ok()
         .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn is_trusted_user_actor(actor: &str) -> bool {
+    matches!(
+        actor.trim().to_ascii_lowercase().as_str(),
+        "user" | "david" | "ui" | "owner" | "human"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::DeletionPlanItem;
+    use chrono::Duration;
+
+    fn make_item(id: &str, content_sha256: &str) -> DeletionPlanItem {
+        DeletionPlanItem {
+            record_id: id.to_string(),
+            store_kind: "context_turn".to_string(),
+            revision: 1,
+            uncompressed_bytes: 128,
+            content_sha256: content_sha256.to_string(),
+            pinned: false,
+            age_secs: 60,
+            dependencies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn authorize_explicit_forget_rejects_hash_mismatch_when_grant_hash_is_none() {
+        let store = GovernorStore::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        let app = store
+            .request_approval_dedup(
+                &NewApprovalRequest {
+                    categories: vec![ApprovalCategory::Delete],
+                    action_kind: "explicit_forget".to_string(),
+                    target_id: "rec-1".to_string(),
+                    target_hash: "expected-sha256".to_string(),
+                    service_or_payee: None,
+                    purpose: "forget rec-1".to_string(),
+                    currency: None,
+                    max_amount: None,
+                    valid_until: None,
+                    recurring: false,
+                    one_time: true,
+                    proposed_effects: vec!["delete rec-1".to_string()],
+                },
+                now,
+            )
+            .unwrap();
+        store.decide_approval(&app.id, true, "David", now).unwrap();
+
+        let grant = ExplicitUserGrant {
+            approval_id: app.id.clone(),
+            target_id: None,
+            target_hash: None,
+            idempotency_key: "idem-1".to_string(),
+            reserve_amount: 0.0,
+        };
+
+        // Single-item plan with mismatched content_sha256 must be rejected even when grant.target_hash is None.
+        let single_mismatch = DeletionPlan {
+            plan_id: "plan-single".to_string(),
+            policy_version: 1,
+            eligible_snapshot_count: 1,
+            items: vec![make_item("rec-1", "wrong-sha256")],
+            excluded_ids: Vec::new(),
+            total_uncompressed_bytes: 128,
+            reason: "explicit forget".to_string(),
+            explicit_forget: true,
+            created_at: now,
+        };
+        let err = store
+            .authorize_explicit_forget(&single_mismatch, &grant, now)
+            .unwrap_err();
+        assert!(matches!(err, GovernorError::InvalidApproval(_, _)));
+
+        // Multi-item plan where one item has a mismatched hash must also be rejected.
+        let multi_app = store
+            .request_approval_dedup(
+                &NewApprovalRequest {
+                    categories: vec![ApprovalCategory::Delete],
+                    action_kind: "explicit_forget".to_string(),
+                    target_id: "plan-multi".to_string(),
+                    target_hash: "expected-sha256".to_string(),
+                    service_or_payee: None,
+                    purpose: "forget batch".to_string(),
+                    currency: None,
+                    max_amount: None,
+                    valid_until: None,
+                    recurring: false,
+                    one_time: true,
+                    proposed_effects: vec!["delete batch".to_string()],
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .decide_approval(&multi_app.id, true, "David", now)
+            .unwrap();
+
+        let multi_grant = ExplicitUserGrant {
+            approval_id: multi_app.id,
+            target_id: None,
+            target_hash: None,
+            idempotency_key: "idem-2".to_string(),
+            reserve_amount: 0.0,
+        };
+        let multi_mismatch = DeletionPlan {
+            plan_id: "plan-multi".to_string(),
+            policy_version: 1,
+            eligible_snapshot_count: 2,
+            items: vec![
+                make_item("rec-a", "expected-sha256"),
+                make_item("rec-b", "tampered-sha256"),
+            ],
+            excluded_ids: Vec::new(),
+            total_uncompressed_bytes: 256,
+            reason: "explicit forget".to_string(),
+            explicit_forget: true,
+            created_at: now,
+        };
+        let err = store
+            .authorize_explicit_forget(&multi_mismatch, &multi_grant, now)
+            .unwrap_err();
+        assert!(matches!(err, GovernorError::InvalidApproval(_, _)));
+    }
+
+    #[test]
+    fn expired_delete_grant_persists_expired_status() {
+        let store = GovernorStore::open_in_memory().unwrap();
+        let created = Utc::now();
+        let valid_until = created + Duration::seconds(30);
+        let after_expiry = valid_until + Duration::seconds(1);
+
+        let app = store
+            .request_approval_dedup(
+                &NewApprovalRequest {
+                    categories: vec![ApprovalCategory::Delete],
+                    action_kind: "explicit_forget".to_string(),
+                    target_id: "rec-exp".to_string(),
+                    target_hash: "sha-exp".to_string(),
+                    service_or_payee: None,
+                    purpose: "forget rec-exp".to_string(),
+                    currency: None,
+                    max_amount: None,
+                    valid_until: Some(valid_until),
+                    recurring: false,
+                    one_time: true,
+                    proposed_effects: vec!["delete rec-exp".to_string()],
+                },
+                created,
+            )
+            .unwrap();
+        store
+            .decide_approval(&app.id, true, "David", created)
+            .unwrap();
+
+        let grant = ExplicitUserGrant {
+            approval_id: app.id.clone(),
+            target_id: Some("rec-exp".to_string()),
+            target_hash: Some("sha-exp".to_string()),
+            idempotency_key: "idem-exp".to_string(),
+            reserve_amount: 0.0,
+        };
+        let plan = DeletionPlan {
+            plan_id: "plan-exp".to_string(),
+            policy_version: 1,
+            eligible_snapshot_count: 1,
+            items: vec![make_item("rec-exp", "sha-exp")],
+            excluded_ids: Vec::new(),
+            total_uncompressed_bytes: 128,
+            reason: "explicit forget".to_string(),
+            explicit_forget: true,
+            created_at: after_expiry,
+        };
+
+        let err = store
+            .authorize_explicit_forget(&plan, &grant, after_expiry)
+            .unwrap_err();
+        assert!(matches!(err, GovernorError::InvalidApproval(_, _)));
+
+        let stored = store.get_approval(&app.id).unwrap().unwrap();
+        assert_eq!(stored.status, ApprovalStatus::Expired);
+    }
 }

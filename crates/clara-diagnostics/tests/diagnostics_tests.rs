@@ -420,3 +420,31 @@ fn clara_doctor_exit_code_mapping_and_cli_smoke() {
     assert!(!select_checks(RunProfile::QuickCheck, None, &[]).is_empty());
     let _ = params![1];
 }
+
+#[tokio::test]
+async fn context_retention_diagnostic_check_passes() {
+    let tmp = TempDir::new().unwrap();
+    let paths = make_paths(tmp.path());
+    let store = DiagnosticsStore::open(&paths.state_dir.join("diagnostics")).unwrap();
+    let runner = DiagnosticsRunner::new(RunnerConfig::new(paths));
+
+    let record = runner
+        .run(
+            RunProfile::Selected,
+            &["MEM-CONTEXT-RETENTION".to_string()],
+            &store,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(record.aggregate, RunAggregate::Passed);
+    assert_eq!(record.results.len(), 1);
+    let res = &record.results[0];
+    assert_eq!(res.check_id, "MEM-CONTEXT-RETENTION");
+    assert_eq!(res.outcome, CheckOutcome::Pass, "{}", res.observed);
+    assert!(res.observed.contains("codec round-trip ok"));
+    assert!(res.observed.contains("zero-deletion enforced"));
+    assert!(res.observed.contains("synchronous=FULL"));
+}

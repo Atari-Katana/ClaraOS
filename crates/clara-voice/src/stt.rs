@@ -11,7 +11,7 @@ use clara_core::VoiceConfig;
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use crate::audio::find_first_bin;
+use crate::audio::{find_first_bin, wait_cancelled};
 use crate::error::{Result, VoiceError};
 use crate::pipeline::{SttEngine, TranscriptResult};
 use crate::wav::encode_pcm16_wav;
@@ -96,7 +96,7 @@ impl SttEngine for WhisperCliSttEngine {
                 .map_err(|e| VoiceError::Engine(format!("spawn whisper-cli failed: {e}")))?;
 
             let output = tokio::select! {
-                _ = cancel_rx.changed(), if !*cancel_rx.borrow() => {
+                () = wait_cancelled(&mut cancel_rx) => {
                     return Err(VoiceError::Cancelled);
                 }
                 () = tokio::time::sleep(STT_TIMEOUT) => {
@@ -160,5 +160,31 @@ mod tests {
             !expected_wav.exists(),
             "temporary WAV file should be removed on spawn failure"
         );
+    }
+
+    #[tokio::test]
+    async fn transcribe_returns_cancelled_when_already_cancelled() {
+        let engine = WhisperCliSttEngine::new(
+            PathBuf::from("/nonexistent-clara-whisper-bin"),
+            PathBuf::from("/nonexistent-clara-whisper-model"),
+        );
+        let (_tx, rx) = watch::channel(true);
+        let err = engine
+            .transcribe(&[0_i16; 160], rx)
+            .await
+            .expect_err("expected cancellation");
+        assert!(matches!(err, VoiceError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn transcribe_ignores_dropped_sender_and_completes() {
+        let engine = WhisperCliSttEngine::new(PathBuf::from("true"), PathBuf::from("ignored"));
+        let (tx, rx) = watch::channel(false);
+        drop(tx);
+        let res = engine
+            .transcribe(&[0_i16; 160], rx)
+            .await
+            .expect("dropped sender must not cancel");
+        assert!(res.text.is_empty());
     }
 }

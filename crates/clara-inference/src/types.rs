@@ -25,7 +25,7 @@ pub struct ChatMessage {
     pub content: String,
 }
 
-/// Exact prompt count and configured context capacity reported by Dreadnought.
+/// Exact prompt count and configured context capacity reported by Infer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatTokenCount {
     pub prompt_tokens: usize,
@@ -189,7 +189,7 @@ pub(crate) fn build_non_stream_response(
     }
 }
 
-/// Health snapshot reported by Dreadnought `/health`.
+/// Health snapshot reported by Infer `/health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineHealth {
     pub status: String,
@@ -199,7 +199,7 @@ pub struct EngineHealth {
     pub speculation_status: Option<String>,
 }
 
-/// Telemetry snapshot reported by Dreadnought `/v1/dreadnought/telemetry`.
+/// Telemetry snapshot reported by Infer `/v1/infer/telemetry`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EngineTelemetry {
     pub in_flight_requests: usize,

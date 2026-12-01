@@ -487,19 +487,19 @@ async fn send_chat_persists_episodic_memories_and_retrieves_private_and_internal
     assert_eq!(runtime.config().persona_name, "Clara Prime");
     assert_eq!(runtime.config().inference.max_context_tokens, 8192);
 
-    // Start a fresh_context session so prior turns are not replayed from SessionStore;
+    // Start a new session with fresh_context=false so MemoryEngine retrieval is active;
     // the second prompt must retrieve the Internal episodic memories via MemoryEngine.
-    let fresh_session = runtime
-        .new_session(Some("Fresh follow-up"), true)
+    let followup_session = runtime
+        .new_session(Some("Follow-up"), false)
         .expect("new_session should succeed");
     let ack2 = runtime
         .send_chat(
-            Some(fresh_session.id),
+            Some(followup_session.id),
             "req-mem-2".to_string(),
             "Did you acknowledge Cobalt-42 earlier?",
             64,
             0.0,
-            true,
+            false,
         )
         .expect("second send_chat should succeed");
     wait_for_chat_completed(&mut rx, &ack2.request_id).await;
@@ -643,4 +643,196 @@ async fn runtime_routes_chat_through_scheduler_and_stop_preserves_project() {
     assert_eq!(resumed.status, ProjectStatus::Active);
 
     runtime.shutdown().await.expect("shutdown should succeed");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn governance_and_context_ipc_end_to_end() {
+    use clara_governor::RetentionPolicy;
+    use clara_memory::{AccessClass, MemoryClass, NewMemory, VerificationStatus};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(&tmp);
+    let runtime = ClaraRuntime::start_with_backend(paths.clone(), ClaraConfig::default(), None)
+        .expect("runtime starts");
+    let server = RuntimeServer::bind(&paths.state_dir, Arc::clone(&runtime)).expect("server binds");
+    let sock_path = server.sock_path().to_path_buf();
+    let server_handle = server.spawn();
+
+    let rec = runtime
+        .memory()
+        .write_record(NewMemory {
+            memory_class: MemoryClass::Semantic,
+            content: "Original memory content for governance test".to_string(),
+            subject_key: None,
+            actor: Actor::User,
+            source_provenance: "test".to_string(),
+            untrusted_source: false,
+            observed_at: Utc::now(),
+            valid_from: Some(Utc::now()),
+            valid_until: None,
+            confidence: 1.0,
+            verification_status: VerificationStatus::Verified,
+            access_class: AccessClass::PrivateUser,
+            project_id: None,
+            event_id: None,
+            idempotency_key: None,
+        })
+        .unwrap();
+
+    let client = RuntimeClient::connect(&sock_path).await.unwrap();
+
+    let RuntimePayload::ContextStatus(status) = client
+        .call(RuntimeOp::GetContextStatus)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ContextStatus");
+    };
+    assert_eq!(status.persistence_health, "ok");
+
+    let RuntimePayload::MemoryRecords(found) = client
+        .call(RuntimeOp::InspectMemorySources {
+            query: Some("governance".to_string()),
+            limit: 10,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected MemoryRecords");
+    };
+    assert!(found.iter().any(|m| m.id == rec.id));
+
+    client
+        .call(RuntimeOp::PinMemory {
+            memory_id: rec.id,
+            pinned: true,
+        })
+        .await
+        .unwrap();
+
+    let RuntimePayload::MemoryRecord(corrected) = client
+        .call(RuntimeOp::CorrectMemory {
+            target_id: rec.id,
+            corrected_content: "Corrected memory content".to_string(),
+            reason: "user correction".to_string(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected MemoryRecord");
+    };
+    assert_eq!(corrected.content, "Corrected memory content");
+
+    let policy = RetentionPolicy {
+        enabled: true,
+        policy_version: 1,
+        eligible_classes: vec!["memory".to_string()],
+        min_age_secs: 0,
+        recent_turns_protected: 10,
+        max_records_per_sweep: 10,
+        max_uncompressed_bytes_per_sweep: 100_000,
+        max_fraction_bps_per_sweep: 10_000,
+        max_uncompressed_bytes_per_24h: 100_000,
+        allow_pinned: false,
+        grace_period_secs: 3600,
+        storage_high_water_bytes: 0,
+    };
+    let grant = None;
+    client
+        .call(RuntimeOp::SetRetentionPolicy { policy, grant })
+        .await
+        .unwrap();
+
+    // Pinned record should be excluded from non-explicit sweep preview.
+    let RuntimePayload::DeletionPlan(plan) = client
+        .call(RuntimeOp::PreviewRetentionSweep {
+            reason: "routine sweep".to_string(),
+            explicit_forget: false,
+            target_ids: vec![rec.id],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected DeletionPlan");
+    };
+    assert!(plan.items.is_empty());
+    assert_eq!(plan.excluded_ids, vec![rec.id.to_string()]);
+
+    // Unpin, preview, execute tombstone, then restore.
+    client
+        .call(RuntimeOp::PinMemory {
+            memory_id: rec.id,
+            pinned: false,
+        })
+        .await
+        .unwrap();
+
+    let RuntimePayload::DeletionPlan(plan2) = client
+        .call(RuntimeOp::PreviewRetentionSweep {
+            reason: "routine sweep".to_string(),
+            explicit_forget: false,
+            target_ids: vec![rec.id],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected DeletionPlan");
+    };
+    assert_eq!(plan2.items.len(), 1);
+
+    let RuntimePayload::RetentionSweepExecuted { deleted_count } = client
+        .call(RuntimeOp::ExecuteRetentionSweep {
+            plan: plan2,
+            explicit_grant: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected RetentionSweepExecuted");
+    };
+    assert_eq!(deleted_count, 1);
+
+    client
+        .call(RuntimeOp::RestoreTombstoned { memory_id: rec.id })
+        .await
+        .unwrap();
+
+    let RuntimePayload::CheckpointCreated {
+        checkpoint_dir,
+        files,
+    } = client
+        .call(RuntimeOp::CreateContextCheckpoint)
+        .await
+        .unwrap()
+    else {
+        panic!("expected CheckpointCreated");
+    };
+    assert_eq!(files.len(), 4);
+    for f in &files {
+        assert!(std::path::Path::new(&checkpoint_dir).join(f).exists());
+    }
+
+    let RuntimePayload::EmotionState {
+        state: emotion_state,
+        label: emotion_label,
+        ..
+    } = client.call(RuntimeOp::GetEmotionState).await.unwrap()
+    else {
+        panic!("expected EmotionState");
+    };
+    assert_eq!(emotion_state.label(), emotion_label);
+
+    let RuntimePayload::SandboxCapabilities(caps) = client
+        .call(RuntimeOp::GetSandboxCapabilities)
+        .await
+        .unwrap()
+    else {
+        panic!("expected SandboxCapabilities");
+    };
+    assert!(!caps.bwrap_path.is_empty());
+
+    client.call(RuntimeOp::RevokeRetentionPolicy).await.unwrap();
+    client.call(RuntimeOp::Shutdown).await.unwrap();
+    let _ = server_handle.await;
 }

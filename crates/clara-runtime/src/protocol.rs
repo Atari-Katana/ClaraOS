@@ -3,10 +3,14 @@
 use chrono::{DateTime, Utc};
 use clara_conversation::{SessionRecord, TurnRecord};
 use clara_core::temporal::RecordId;
-use clara_core::ClaraConfig;
+use clara_core::{AffectiveState, ClaraConfig, EmotionLabel, EmotionTransition};
+use clara_governor::{DeletionPlan, ExplicitUserGrant, RetentionPolicy, RetentionQuotaStatus};
 use clara_inference::VramBudgetSnapshot;
+use clara_memory::MemoryRecord;
 use clara_projects::{ManagedProject, ProjectStatus};
 use serde::{Deserialize, Serialize};
+
+use crate::context::ContextSelectionTrace;
 
 /// Current wire protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -20,6 +24,25 @@ pub struct RuntimeStatus {
     pub degraded_subsystems: Vec<String>,
     pub active_projects: usize,
     pub latest_event_seq: u64,
+}
+
+/// Snapshot of durable context, learning outbox, compression, and retention governance status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextStatusSnapshot {
+    pub persistence_health: String,
+    pub restore_status: String,
+    pub last_committed_save: Option<DateTime<Utc>>,
+    pub learning_pending: usize,
+    pub learning_cursor_seq: u64,
+    pub logical_bytes: u64,
+    pub physical_bytes: u64,
+    pub compression_ratio: f64,
+    pub last_context_trace: Option<ContextSelectionTrace>,
+    pub retention_policy: RetentionPolicy,
+    pub quota_status: RetentionQuotaStatus,
+    pub protected_count: usize,
+    pub affective_state: AffectiveState,
+    pub emotion_label: EmotionLabel,
 }
 
 /// Request envelope sent from a client to `RuntimeServer`.
@@ -88,6 +111,45 @@ pub enum RuntimeOp {
     VoiceCancel,
     SubscribeEvents {
         since_seq: u64,
+    },
+    GetContextStatus,
+    InspectMemorySources {
+        query: Option<String>,
+        limit: usize,
+    },
+    PinMemory {
+        memory_id: RecordId,
+        pinned: bool,
+    },
+    CorrectMemory {
+        target_id: RecordId,
+        corrected_content: String,
+        reason: String,
+    },
+    GetRetentionPolicy,
+    SetRetentionPolicy {
+        policy: RetentionPolicy,
+        grant: Option<ExplicitUserGrant>,
+    },
+    RevokeRetentionPolicy,
+    PreviewRetentionSweep {
+        reason: String,
+        explicit_forget: bool,
+        target_ids: Vec<RecordId>,
+    },
+    ExecuteRetentionSweep {
+        plan: DeletionPlan,
+        explicit_grant: Option<ExplicitUserGrant>,
+    },
+    RestoreTombstoned {
+        memory_id: RecordId,
+    },
+    CreateContextCheckpoint,
+    GetEmotionState,
+    GetSandboxCapabilities,
+    RunSandboxedCommand {
+        program: String,
+        args: Vec<String>,
     },
     Shutdown,
 }
@@ -161,6 +223,25 @@ pub enum RuntimePayload {
         stopped: bool,
     },
     VramStatus(VramBudgetSnapshot),
+    ContextStatus(ContextStatusSnapshot),
+    MemoryRecords(Vec<MemoryRecord>),
+    MemoryRecord(MemoryRecord),
+    RetentionPolicy(RetentionPolicy),
+    DeletionPlan(DeletionPlan),
+    RetentionSweepExecuted {
+        deleted_count: usize,
+    },
+    CheckpointCreated {
+        checkpoint_dir: String,
+        files: Vec<String>,
+    },
+    EmotionState {
+        state: AffectiveState,
+        label: EmotionLabel,
+        recent: Vec<EmotionTransition>,
+    },
+    SandboxCapabilities(clara_sandbox::SandboxCapabilities),
+    SandboxResult(clara_sandbox::SandboxOutput),
     ShuttingDown,
 }
 
@@ -213,5 +294,9 @@ pub enum RuntimeEvent {
     },
     VoiceBargeIn {
         request_id: String,
+    },
+    AffectiveStateChanged {
+        state: AffectiveState,
+        label: EmotionLabel,
     },
 }

@@ -3,6 +3,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::error::{GovernorError, Result};
+
 /// Category of an approval request under the three governing rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -353,4 +355,188 @@ impl AutonomyControlState {
             _ => None,
         }
     }
+}
+
+/// Governor-controlled context retention policy (default-deny / zero deletion).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPolicy {
+    pub enabled: bool,
+    pub policy_version: u64,
+    pub eligible_classes: Vec<String>,
+    pub min_age_secs: u64,
+    pub recent_turns_protected: u64,
+    pub max_records_per_sweep: u64,
+    pub max_uncompressed_bytes_per_sweep: u64,
+    pub max_fraction_bps_per_sweep: u32,
+    pub max_uncompressed_bytes_per_24h: u64,
+    pub allow_pinned: bool,
+    pub grace_period_secs: u64,
+    pub storage_high_water_bytes: u64,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            policy_version: 1,
+            eligible_classes: Vec::new(),
+            min_age_secs: 0,
+            recent_turns_protected: 50,
+            max_records_per_sweep: 0,
+            max_uncompressed_bytes_per_sweep: 0,
+            max_fraction_bps_per_sweep: 0,
+            max_uncompressed_bytes_per_24h: 0,
+            allow_pinned: false,
+            grace_period_secs: 7 * 86_400,
+            storage_high_water_bytes: 0,
+        }
+    }
+}
+
+impl RetentionPolicy {
+    /// Validate policy invariants.
+    pub fn validate(&self) -> Result<()> {
+        if self.policy_version == 0 {
+            return Err(GovernorError::InvalidRetentionPolicy(
+                "policy_version must be >= 1".to_string(),
+            ));
+        }
+        if self.max_fraction_bps_per_sweep > 10_000 {
+            return Err(GovernorError::InvalidRetentionPolicy(format!(
+                "max_fraction_bps_per_sweep ({}) exceeds 10_000 basis points",
+                self.max_fraction_bps_per_sweep
+            )));
+        }
+        if self.eligible_classes.iter().any(|c| c.trim().is_empty()) {
+            return Err(GovernorError::InvalidRetentionPolicy(
+                "eligible_classes cannot contain empty class names".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Candidate item inside a proposed context deletion plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletionPlanItem {
+    pub record_id: String,
+    pub store_kind: String,
+    pub revision: u64,
+    pub uncompressed_bytes: u64,
+    pub content_sha256: String,
+    pub pinned: bool,
+    pub age_secs: u64,
+    pub dependencies: Vec<String>,
+}
+
+/// Proposed deletion plan submitted to the governor for authorization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletionPlan {
+    pub plan_id: String,
+    pub policy_version: u64,
+    pub eligible_snapshot_count: u64,
+    pub items: Vec<DeletionPlanItem>,
+    pub excluded_ids: Vec<String>,
+    pub total_uncompressed_bytes: u64,
+    pub reason: String,
+    pub explicit_forget: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Unforgeable deletion permit issued exclusively by `clara-governor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeletionPermit {
+    permit_id: String,
+    reservation_id: String,
+    policy_version: u64,
+    authorized_record_ids: Vec<String>,
+    authorized_uncompressed_bytes: u64,
+    explicit_forget: bool,
+    issued_at: DateTime<Utc>,
+}
+
+impl DeletionPermit {
+    #[must_use]
+    pub(crate) fn new(
+        permit_id: String,
+        reservation_id: String,
+        policy_version: u64,
+        authorized_record_ids: Vec<String>,
+        authorized_uncompressed_bytes: u64,
+        explicit_forget: bool,
+        issued_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            permit_id,
+            reservation_id,
+            policy_version,
+            authorized_record_ids,
+            authorized_uncompressed_bytes,
+            explicit_forget,
+            issued_at,
+        }
+    }
+
+    #[must_use]
+    pub fn permit_id(&self) -> &str {
+        &self.permit_id
+    }
+
+    #[must_use]
+    pub fn reservation_id(&self) -> &str {
+        &self.reservation_id
+    }
+
+    #[must_use]
+    pub const fn policy_version(&self) -> u64 {
+        self.policy_version
+    }
+
+    #[must_use]
+    pub fn authorized_record_ids(&self) -> &[String] {
+        &self.authorized_record_ids
+    }
+
+    #[must_use]
+    pub const fn authorized_uncompressed_bytes(&self) -> u64 {
+        self.authorized_uncompressed_bytes
+    }
+
+    #[must_use]
+    pub const fn explicit_forget(&self) -> bool {
+        self.explicit_forget
+    }
+
+    #[must_use]
+    pub const fn issued_at(&self) -> DateTime<Utc> {
+        self.issued_at
+    }
+
+    #[must_use]
+    pub fn contains_record(&self, id: &str) -> bool {
+        self.authorized_record_ids.iter().any(|r| r == id)
+    }
+}
+
+/// Content-free audit manifest entry recorded after a permitted deletion completes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletionManifestEntry {
+    pub record_id: String,
+    pub store_kind: String,
+    pub content_sha256: String,
+    pub policy_version: u64,
+    pub explicit_forget: bool,
+    pub deleted_at: DateTime<Utc>,
+    pub reason: String,
+}
+
+/// Rolling 24-hour retention quota accounting snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionQuotaStatus {
+    pub policy_version: u64,
+    pub enabled: bool,
+    pub used_bytes_24h: u64,
+    pub reserved_bytes_24h: u64,
+    pub remaining_bytes_24h: u64,
+    pub max_bytes_24h: u64,
 }

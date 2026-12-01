@@ -12,6 +12,10 @@ pub enum MemoryError {
     #[error(transparent)]
     Core(#[from] clara_core::ClaraError),
 
+    /// Codec error.
+    #[error("codec error: {0}")]
+    Codec(#[from] clara_core::CodecError),
+
     /// `SQLite` error.
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),

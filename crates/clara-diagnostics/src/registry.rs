@@ -96,6 +96,23 @@ pub fn coverage_manifest() -> Vec<CheckDefinition> {
             &["All existing SQLite databases pass PRAGMA quick_check"],
             &[EvidenceKind::Deterministic],
         ),
+        def(
+            "MEM-CONTEXT-RETENTION",
+            SubsystemPrefix::MEM,
+            "Validate persistent context codec round-trip, RetentionPolicy::default() zero-deletion invariant, and SQLite synchronous=FULL & schema version",
+            &[
+                RunProfile::QuickCheck,
+                RunProfile::OfflineTests,
+                RunProfile::FullTest,
+            ],
+            false,
+            false,
+            false,
+            &[],
+            15,
+            &["Codec round-trip, RetentionPolicy::default() zero-deletion invariant, and SQLite synchronous=FULL + schema version pass"],
+            &[EvidenceKind::Deterministic],
+        ),
         // 3. SCHED
         def(
             "SCHED-OWNER",

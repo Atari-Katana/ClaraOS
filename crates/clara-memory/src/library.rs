@@ -121,7 +121,7 @@ impl LibraryAutoChecker {
     fn init(conn: Connection, library_dir: PathBuf) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(

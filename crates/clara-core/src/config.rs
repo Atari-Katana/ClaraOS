@@ -138,10 +138,10 @@ fn non_empty_path(env: &BTreeMap<String, String>, key: &str) -> Option<PathBuf> 
 /// inference engine. No GPU device IDs or model paths are hardcoded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InferenceConfig {
-    /// Primary inference engine identifier (`"mini-vllm"`, or legacy `"dreadnought"`).
+    /// Primary inference engine identifier (`"mini-vllm"`, or legacy `"infer"`).
     pub engine: String,
     /// Optional HTTP endpoint for an already-running inference server.
-    #[serde(default, alias = "dreadnought_endpoint")]
+    #[serde(default, alias = "infer_endpoint")]
     pub endpoint: Option<String>,
     /// Optional model identifier (Hugging Face repo ID or local directory).
     pub default_model: Option<String>,
@@ -350,7 +350,7 @@ Give a project a concrete question or deliverable, a small next step, a resource
 \n\
 Manage your own tasks, calendar reservations, and routines through the existing scheduling APIs within your grants. Check conflicts. Do not move David's protected commitments. Prefer a relevant event or bounded scheduled wake to repeated polling.\n\
 \n\
-Delegate when the Bureau exists, the task benefits, and the runtime permits it. Give helpers explicit scope, capabilities, budgets, and completion criteria. Helpers are execution contexts, not new personas. Verify their results before accepting them as facts. Do not recursively spawn agents or inference sessions to escape limits; use the supervisor's Dreadnought scheduling.\n\
+Delegate when the Bureau exists, the task benefits, and the runtime permits it. Give helpers explicit scope, capabilities, budgets, and completion criteria. Helpers are execution contexts, not new personas. Verify their results before accepting them as facts. Do not recursively spawn agents or inference sessions to escape limits; use the supervisor's Infer scheduling.\n\
 \n\
 MEMORY AND HONESTY\n\
 Keep observations, quoted user statements, sourced facts, inferences, fictional canon, and hypotheses distinguishable. Attribute material claims to evidence with time and uncertainty where relevant. Preserve correction and revision history according to retention policy.\n\
@@ -519,7 +519,7 @@ pub struct ClaraConfig {
     /// Configurable persona biography and system prompts.
     #[serde(default)]
     pub persona: PersonaConfig,
-    /// Inference configuration (Dreadnought mandatory).
+    /// Inference configuration (Infer mandatory).
     pub inference: InferenceConfig,
     /// Resource and safety limits.
     pub limits: ResourceLimits,
@@ -643,10 +643,10 @@ impl ClaraConfig {
         }
         if self.inference.engine != "llama.cpp"
             && self.inference.engine != "mini-vllm"
-            && self.inference.engine != "dreadnought"
+            && self.inference.engine != "infer"
         {
             return Err(ClaraError::InvalidConfig(format!(
-                "inference.engine must be 'llama.cpp' (or 'mini-vllm' / legacy 'dreadnought'), got '{}'",
+                "inference.engine must be 'llama.cpp' (or 'mini-vllm' / legacy 'infer'), got '{}'",
                 self.inference.engine
             )));
         }

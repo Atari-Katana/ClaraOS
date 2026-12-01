@@ -1,11 +1,11 @@
-//! Live Stage 4 end-to-end continuous cognition test (Supervisor + Memory + Dreadnought).
+//! Live Stage 4 end-to-end continuous cognition test (Supervisor + Memory + Infer).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use clara_cognition::{CognitiveBudget, CognitiveLoop, CycleOutcome, DreadnoughtReasoner};
+use clara_cognition::{CognitiveBudget, CognitiveLoop, CycleOutcome, InferReasoner};
 use clara_core::temporal::Actor;
 use clara_inference::{InferenceScheduler, LlamaCppBackend, LlamaCppConfig};
 use clara_memory::{
@@ -63,7 +63,7 @@ async fn live_cognitive_cycle_with_llamacpp_and_memory() {
     let sched_w = Arc::clone(&sched);
     let worker = tokio::spawn(async move { sched_w.run_worker(stop_rx).await });
 
-    let reasoner = Arc::new(DreadnoughtReasoner::new(
+    let reasoner = Arc::new(InferReasoner::new(
         Arc::clone(&sched),
         "qwen3.5-0.8b",
         96,

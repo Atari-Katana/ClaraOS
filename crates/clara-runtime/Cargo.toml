@@ -21,6 +21,7 @@ clara-bureau = { workspace = true }
 clara-uto = { workspace = true }
 clara-curiosity = { workspace = true }
 clara-projects = { workspace = true }
+clara-sandbox = { workspace = true }
 clara-observatory = { workspace = true }
 clara-conversation = { workspace = true }
 clara-voice = { workspace = true }
@@ -30,6 +31,7 @@ tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
+rusqlite = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

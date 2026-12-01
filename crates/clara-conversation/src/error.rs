@@ -12,6 +12,12 @@ pub enum ConversationError {
     Core(#[from] clara_core::ClaraError),
 
     #[error(transparent)]
+    Codec(#[from] clara_core::CodecError),
+
+    #[error(transparent)]
+    Governor(#[from] clara_governor::GovernorError),
+
+    #[error(transparent)]
     Supervisor(#[from] clara_supervisor::SupervisorError),
 
     #[error(transparent)]

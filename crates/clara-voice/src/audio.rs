@@ -4,6 +4,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -14,6 +15,46 @@ use crate::pipeline::SynthesizedAudio;
 
 /// Maximum raw PCM capture buffer size (32 MiB).
 const MAX_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
+const PLAYBACK_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel_rx.borrow_and_update() {
+            return;
+        }
+        if cancel_rx.changed().await.is_err() {
+            // Sender dropped without cancelling; never resolve as cancelled.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn write_playback_stdin_with_timeout(
+    mut stdin: tokio::process::ChildStdin,
+    pcm_s16: &[i16],
+    cancel_rx: &mut watch::Receiver<bool>,
+    timeout: Duration,
+) -> Result<()> {
+    if *cancel_rx.borrow() {
+        return Err(VoiceError::Cancelled);
+    }
+    let mut bytes = Vec::with_capacity(pcm_s16.len() * 2);
+    for &s in pcm_s16 {
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    let write_fut = async {
+        let _ = stdin.write_all(&bytes).await;
+        let _ = stdin.flush().await;
+    };
+    tokio::select! {
+        () = wait_cancelled(cancel_rx) => Err(VoiceError::Cancelled),
+        () = tokio::time::sleep(timeout) => Err(VoiceError::Engine(format!(
+            "audio playback stdin write timed out after {}s",
+            timeout.as_secs()
+        ))),
+        () = write_fut => Ok(()),
+    }
+}
 
 /// Local microphone audio capture abstraction.
 pub trait AudioCapture: Send + Sync {
@@ -105,12 +146,10 @@ impl AudioCapture for SubprocessAudioBackend {
             let mut buf = [0_u8; 4096];
             loop {
                 tokio::select! {
-                    res = cancel_rx.changed() => {
-                        if res.is_err() || *cancel_rx.borrow() {
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
-                            break;
-                        }
+                    () = wait_cancelled(&mut cancel_rx) => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        break;
                     }
                     read_res = stdout.read(&mut buf) => {
                         match read_res {
@@ -200,35 +239,33 @@ impl AudioPlayback for SubprocessAudioBackend {
             let mut child = cmd
                 .spawn()
                 .map_err(|e| VoiceError::Engine(format!("spawn audio playback failed: {e}")))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let mut bytes = Vec::with_capacity(audio.pcm_s16.len() * 2);
-                for &s in &audio.pcm_s16 {
-                    bytes.extend_from_slice(&s.to_le_bytes());
+            if let Some(stdin) = child.stdin.take() {
+                if let Err(err) = write_playback_stdin_with_timeout(
+                    stdin,
+                    &audio.pcm_s16,
+                    &mut cancel_rx,
+                    PLAYBACK_WRITE_TIMEOUT,
+                )
+                .await
+                {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(err);
                 }
-                let _ = stdin.write_all(&bytes).await;
-                let _ = stdin.flush().await;
             }
 
-            let mut cancel_closed = false;
-            loop {
-                tokio::select! {
-                    res = cancel_rx.changed(), if !cancel_closed => {
-                        if res.is_err() {
-                            cancel_closed = true;
-                        }
-                        if *cancel_rx.borrow() {
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
-                            return Err(VoiceError::Cancelled);
-                        }
+            tokio::select! {
+                () = wait_cancelled(&mut cancel_rx) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    Err(VoiceError::Cancelled)
+                }
+                status = child.wait() => {
+                    let exit = status.map_err(|e| VoiceError::Engine(format!("audio playback wait failed: {e}")))?;
+                    if !exit.success() {
+                        return Err(VoiceError::Engine(format!("audio playback exited with {exit}")));
                     }
-                    status = child.wait() => {
-                        let exit = status.map_err(|e| VoiceError::Engine(format!("audio playback wait failed: {e}")))?;
-                        if !exit.success() {
-                            return Err(VoiceError::Engine(format!("audio playback exited with {exit}")));
-                        }
-                        return Ok(());
-                    }
+                    Ok(())
                 }
             }
         })
@@ -246,4 +283,85 @@ pub(crate) fn find_first_bin(candidates: &[&str]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spawn_sleep(secs: &str) -> tokio::process::Child {
+        Command::new("sleep")
+            .arg(secs)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep")
+    }
+
+    #[tokio::test]
+    async fn wait_cancelled_ignores_dropped_sender_and_false_updates() {
+        let (tx, mut rx) = watch::channel(false);
+        let _ = tx.send(false);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), wait_cancelled(&mut rx))
+                .await
+                .is_err()
+        );
+        drop(tx);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), wait_cancelled(&mut rx))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn write_playback_stdin_returns_cancelled_when_already_cancelled() {
+        let (_tx, mut rx) = watch::channel(true);
+        let mut child = spawn_sleep("5");
+        let stdin = child.stdin.take().expect("stdin");
+        let pcm = vec![0_i16; 16];
+        let err = write_playback_stdin_with_timeout(stdin, &pcm, &mut rx, Duration::from_secs(5))
+            .await
+            .expect_err("expected cancellation");
+        assert!(matches!(err, VoiceError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn write_playback_stdin_cancels_on_barge_in_with_large_audio() {
+        // >64 KiB payload (256 KiB) blocks in write_all when child never reads stdin.
+        let pcm = vec![1_i16; 128 * 1024];
+        let (tx, mut rx) = watch::channel(false);
+        let mut child = spawn_sleep("5");
+        let stdin = child.stdin.take().expect("stdin");
+
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(false);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(true);
+        });
+
+        let err = write_playback_stdin_with_timeout(stdin, &pcm, &mut rx, Duration::from_secs(5))
+            .await
+            .expect_err("expected barge-in cancellation");
+        canceller.await.expect("canceller task");
+        assert!(matches!(err, VoiceError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn write_playback_stdin_times_out_on_blocked_pipe() {
+        let pcm = vec![1_i16; 128 * 1024];
+        let (_tx, mut rx) = watch::channel(false);
+        let mut child = spawn_sleep("5");
+        let stdin = child.stdin.take().expect("stdin");
+
+        let err =
+            write_playback_stdin_with_timeout(stdin, &pcm, &mut rx, Duration::from_millis(30))
+                .await
+                .expect_err("expected stdin write timeout");
+        assert!(matches!(err, VoiceError::Engine(msg) if msg.contains("timed out")));
+    }
 }

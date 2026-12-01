@@ -8,15 +8,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use chrono::{DateTime, Utc};
 use clara_conversation::{SessionRecord, TurnRecord, TurnStatus};
 use clara_core::temporal::RecordId;
-use clara_core::{ClaraConfig, ClaraPaths};
+use clara_core::{AffectiveState, ClaraConfig, ClaraPaths, EmotionLabel};
 #[allow(unused_imports)]
 use clara_diagnostics::{
     CheckDefinition, CheckOutcome, CheckResult, DiagnosticProgressEvent, DiagnosticRunRecord,
     ExportFormat, RepairActionKind, RepairDescriptor, RepairOutcome, RepairPlan, RunAggregate,
     RunProfile,
 };
-use clara_governor::AutonomyControlState;
+use clara_governor::{AutonomyControlState, DeletionPlan, RetentionPolicy};
 use clara_inference::ChatMessage;
+use clara_memory::MemoryRecord;
+use clara_runtime::ContextStatusSnapshot;
 use clara_supervisor::LifecycleState;
 use serde::{Deserialize, Serialize};
 
@@ -123,7 +125,7 @@ pub struct PendingApprovalSummary {
     pub created_at: DateTime<Utc>,
 }
 
-/// Events sent from the background `DreadnoughtAdapter` to the GPUI UI thread.
+/// Events sent from the background `InferAdapter` to the GPUI UI thread.
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
     HealthUpdated {
@@ -217,6 +219,25 @@ pub enum BackendEvent {
         path: PathBuf,
         format: ExportFormat,
     },
+    ContextStatusUpdated(ContextStatusSnapshot),
+    AffectiveStateUpdated {
+        state: AffectiveState,
+        label: EmotionLabel,
+    },
+    MemorySourcesLoaded(Vec<MemoryRecord>),
+    MemoryActionCompleted {
+        message: String,
+    },
+    RetentionPolicyUpdated(RetentionPolicy),
+    RetentionSweepPreviewed(DeletionPlan),
+    RetentionSweepExecuted {
+        deleted_count: usize,
+    },
+    ContextCheckpointCreated {
+        checkpoint_dir: String,
+        files: Vec<String>,
+    },
+    ContextGovernanceError(String),
 }
 
 /// Measured host RAM and GPU VRAM telemetry (never fabricated or inferred).
@@ -489,6 +510,102 @@ impl DiagnosticsUiState {
             }
         }
         false
+    }
+}
+
+/// UI state for Context & Memory governance controls.
+#[derive(Debug, Clone, Default)]
+pub struct ContextGovernanceState {
+    pub status: Option<ContextStatusSnapshot>,
+    pub affective_state: Option<AffectiveState>,
+    pub emotion_label: Option<EmotionLabel>,
+    pub memory_sources: Vec<MemoryRecord>,
+    pub preview_plan: Option<DeletionPlan>,
+    pub last_checkpoint: Option<(String, Vec<String>)>,
+    pub last_notice: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl ContextGovernanceState {
+    /// Apply a `BackendEvent` if it relates to Context & Memory governance.
+    pub fn apply_event(&mut self, event: &BackendEvent) -> bool {
+        match event {
+            BackendEvent::ContextStatusUpdated(snapshot) => {
+                self.status = Some(snapshot.clone());
+                self.affective_state = Some(snapshot.affective_state);
+                self.emotion_label = Some(snapshot.emotion_label);
+                self.last_error = None;
+                true
+            }
+            BackendEvent::AffectiveStateUpdated { state, label } => {
+                self.affective_state = Some(*state);
+                self.emotion_label = Some(*label);
+                if let Some(ref mut status) = self.status {
+                    status.affective_state = *state;
+                    status.emotion_label = *label;
+                }
+                self.last_error = None;
+                true
+            }
+            BackendEvent::MemorySourcesLoaded(records) => {
+                self.memory_sources = records.clone();
+                self.last_error = None;
+                true
+            }
+            BackendEvent::MemoryActionCompleted { message } => {
+                self.last_notice = Some(message.clone());
+                self.last_error = None;
+                true
+            }
+            BackendEvent::RetentionPolicyUpdated(policy) => {
+                if let Some(ref mut status) = self.status {
+                    status.retention_policy = policy.clone();
+                }
+                self.last_notice = Some(if policy.enabled {
+                    format!("Retention policy updated (v{}).", policy.policy_version)
+                } else {
+                    "Retention policy revoked (default-deny).".to_string()
+                });
+                self.last_error = None;
+                true
+            }
+            BackendEvent::RetentionSweepPreviewed(plan) => {
+                self.last_notice = Some(format!(
+                    "Previewed retention sweep: {} item(s), {} bytes.",
+                    plan.items.len(),
+                    plan.total_uncompressed_bytes
+                ));
+                self.preview_plan = Some(plan.clone());
+                self.last_error = None;
+                true
+            }
+            BackendEvent::RetentionSweepExecuted { deleted_count } => {
+                self.preview_plan = None;
+                self.last_notice = Some(format!(
+                    "Retention sweep executed: {deleted_count} record(s) tombstoned."
+                ));
+                self.last_error = None;
+                true
+            }
+            BackendEvent::ContextCheckpointCreated {
+                checkpoint_dir,
+                files,
+            } => {
+                self.last_notice = Some(format!(
+                    "Checkpoint created ({} files) at {checkpoint_dir}",
+                    files.len()
+                ));
+                self.last_checkpoint = Some((checkpoint_dir.clone(), files.clone()));
+                self.last_error = None;
+                true
+            }
+            BackendEvent::ContextGovernanceError(err) => {
+                self.last_error = Some(err.clone());
+                self.last_notice = None;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1682,5 +1799,77 @@ mod tests {
         assert!(id_a.ends_with(":1"));
         assert!(id_b.ends_with(":1"));
         assert_ne!(id_a, id_b);
+    }
+
+    #[test]
+    fn context_governance_state_tracks_snapshot_preview_and_checkpoint() {
+        let mut gov = ContextGovernanceState::default();
+        let snapshot = ContextStatusSnapshot {
+            persistence_health: "healthy".to_string(),
+            restore_status: "clean".to_string(),
+            last_committed_save: Some(Utc::now()),
+            learning_pending: 2,
+            learning_cursor_seq: 11,
+            logical_bytes: 1024,
+            physical_bytes: 512,
+            compression_ratio: 2.0,
+            last_context_trace: None,
+            retention_policy: RetentionPolicy::default(),
+            quota_status: clara_governor::RetentionQuotaStatus {
+                policy_version: 1,
+                enabled: false,
+                used_bytes_24h: 0,
+                reserved_bytes_24h: 0,
+                remaining_bytes_24h: 0,
+                max_bytes_24h: 0,
+            },
+            protected_count: 3,
+            affective_state: AffectiveState::default(),
+            emotion_label: EmotionLabel::Calm,
+        };
+        assert!(gov.apply_event(&BackendEvent::ContextStatusUpdated(snapshot.clone())));
+        assert_eq!(gov.status.as_ref(), Some(&snapshot));
+        assert_eq!(gov.affective_state, Some(snapshot.affective_state));
+        assert_eq!(gov.emotion_label, Some(EmotionLabel::Calm));
+
+        let updated_affective = AffectiveState {
+            curiosity: 0.90,
+            ..AffectiveState::default()
+        };
+        assert!(gov.apply_event(&BackendEvent::AffectiveStateUpdated {
+            state: updated_affective,
+            label: EmotionLabel::Curious,
+        }));
+        assert_eq!(gov.affective_state, Some(updated_affective));
+        assert_eq!(gov.emotion_label, Some(EmotionLabel::Curious));
+
+        let plan = DeletionPlan {
+            plan_id: "plan-1".to_string(),
+            policy_version: 1,
+            eligible_snapshot_count: 1,
+            items: Vec::new(),
+            excluded_ids: Vec::new(),
+            total_uncompressed_bytes: 0,
+            reason: "test".to_string(),
+            explicit_forget: false,
+            created_at: Utc::now(),
+        };
+        assert!(gov.apply_event(&BackendEvent::RetentionSweepPreviewed(plan)));
+        assert!(gov.preview_plan.is_some());
+
+        assert!(gov.apply_event(&BackendEvent::RetentionSweepExecuted { deleted_count: 0 }));
+        assert!(gov.preview_plan.is_none());
+
+        assert!(gov.apply_event(&BackendEvent::ContextCheckpointCreated {
+            checkpoint_dir: "/tmp/ckpt".to_string(),
+            files: vec!["memory.sqlite".to_string()],
+        }));
+        assert_eq!(
+            gov.last_checkpoint.as_ref().map(|(d, _)| d.as_str()),
+            Some("/tmp/ckpt")
+        );
+
+        assert!(gov.apply_event(&BackendEvent::ContextGovernanceError("boom".to_string())));
+        assert_eq!(gov.last_error.as_deref(), Some("boom"));
     }
 }

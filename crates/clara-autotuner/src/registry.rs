@@ -295,7 +295,7 @@ impl SettingRegistry {
             "inference",
             "Active inference backend identifier",
             SettingDomain::Enum {
-                options: vec!["llama.cpp".into(), "mini-vllm".into(), "dreadnought".into()],
+                options: vec!["llama.cpp".into(), "mini-vllm".into(), "infer".into()],
             },
             SettingValue::Str("llama.cpp".into()),
         );

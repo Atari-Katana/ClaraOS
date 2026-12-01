@@ -1,7 +1,7 @@
 //! Default-deny capability policy and path-escape / zero-spend guards.
 
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,18 @@ pub struct SandboxPolicy {
     /// Maximum number of processes/threads (`RLIMIT_NPROC`), if limited.
     #[serde(default)]
     pub max_pids: Option<u64>,
+    /// Explicitly allowlisted network hostnames (requires `allow_network = true` as well).
+    #[serde(default)]
+    pub allowed_hosts: HashSet<String>,
+    /// Read-only host paths mounted inside `bwrap` via `--ro-bind`.
+    #[serde(default)]
+    pub allowed_ro_paths: Vec<PathBuf>,
+    /// Whether non-`/workspace` absolute paths are permitted in command arguments.
+    #[serde(default)]
+    pub allow_absolute_arg_paths: bool,
+    /// Safe extra environment variables injected into the sandbox via `--setenv`.
+    #[serde(default)]
+    pub env_allowlist: BTreeMap<String, String>,
 }
 
 impl SandboxPolicy {
@@ -49,6 +61,10 @@ impl SandboxPolicy {
             max_memory_bytes: Some(512 * 1024 * 1024),
             max_cpu_seconds: Some(30),
             max_pids: Some(64),
+            allowed_hosts: HashSet::new(),
+            allowed_ro_paths: Vec::new(),
+            allow_absolute_arg_paths: false,
+            env_allowlist: BTreeMap::new(),
         }
     }
 
@@ -63,6 +79,45 @@ impl SandboxPolicy {
             return Err(SandboxError::PolicyDenied(format!(
                 "command '{program}' is not in allowed_commands"
             )));
+        }
+        Ok(())
+    }
+
+    /// Validate both `program` and `args` against command allowlist, NUL bytes, and path-escape rules.
+    pub fn authorize_invocation(&self, program: &str, args: &[&str]) -> Result<()> {
+        self.authorize_command(program)?;
+
+        let mut after_double_dash = false;
+        for arg in args {
+            if arg.contains('\0') {
+                return Err(SandboxError::PolicyDenied(
+                    "argument contains NUL byte".to_string(),
+                ));
+            }
+            if !after_double_dash && *arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            let is_flag = !after_double_dash && arg.starts_with('-');
+            if !is_flag {
+                let path = Path::new(arg);
+                if path
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+                {
+                    return Err(SandboxError::PathEscape(format!(
+                        "path traversal '..' not permitted in argument '{arg}'"
+                    )));
+                }
+                if !self.allow_absolute_arg_paths
+                    && path.is_absolute()
+                    && !path.starts_with("/workspace")
+                {
+                    return Err(SandboxError::PathEscape(format!(
+                        "absolute path '{arg}' outside /workspace not permitted"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -133,6 +188,11 @@ impl SandboxPolicy {
                 "paid/billable host '{host}' blocked by zero-spend policy"
             )));
         }
+        if !self.allowed_hosts.contains(host) {
+            return Err(SandboxError::PolicyDenied(format!(
+                "host '{host}' is not in allowed_hosts"
+            )));
+        }
         Ok(())
     }
 }
@@ -159,5 +219,82 @@ mod tests {
             matches!(err, SandboxError::PathEscape(_)),
             "expected PathEscape for broken symlink, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn authorize_invocation_blocks_traversal_absolute_and_nul_allows_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let mut policy = SandboxPolicy::strict(tmp.path().to_path_buf());
+
+        // Relative paths, flags, and /workspace paths are allowed
+        assert!(policy.authorize_invocation("cat", &["hello.txt"]).is_ok());
+        assert!(policy
+            .authorize_invocation("cat", &["-n", "sub/file.txt"])
+            .is_ok());
+        assert!(policy
+            .authorize_invocation("cat", &["/workspace/hello.txt"])
+            .is_ok());
+        assert!(policy.authorize_invocation("ls", &["/workspace"]).is_ok());
+
+        // Traversal '..' blocked
+        assert!(matches!(
+            policy.authorize_invocation("cat", &["../secret.txt"]),
+            Err(SandboxError::PathEscape(_))
+        ));
+        assert!(matches!(
+            policy.authorize_invocation("cat", &["sub/../../etc/passwd"]),
+            Err(SandboxError::PathEscape(_))
+        ));
+        assert!(matches!(
+            policy.authorize_invocation("cat", &["--", "-foo/../secret"]),
+            Err(SandboxError::PathEscape(_))
+        ));
+
+        // Absolute path outside /workspace blocked by default
+        assert!(matches!(
+            policy.authorize_invocation("cat", &["/etc/passwd"]),
+            Err(SandboxError::PathEscape(_))
+        ));
+        assert!(matches!(
+            policy.authorize_invocation("cat", &["/workspace2/file"]),
+            Err(SandboxError::PathEscape(_))
+        ));
+
+        // NUL bytes blocked
+        assert!(matches!(
+            policy.authorize_invocation("echo", &["hello\0world"]),
+            Err(SandboxError::PolicyDenied(_))
+        ));
+
+        // Allowed when allow_absolute_arg_paths is true
+        policy.allow_absolute_arg_paths = true;
+        assert!(policy.authorize_invocation("cat", &["/etc/passwd"]).is_ok());
+    }
+
+    #[test]
+    fn authorize_network_host_requires_allow_network_and_allowed_hosts() {
+        let tmp = TempDir::new().unwrap();
+        let mut policy = SandboxPolicy::strict(tmp.path().to_path_buf());
+        policy.allowed_hosts.insert("example.com".to_string());
+
+        // allow_network is false -> blocked even if in allowed_hosts
+        assert!(matches!(
+            policy.authorize_network_host("example.com"),
+            Err(SandboxError::PolicyDenied(_))
+        ));
+
+        // allow_network is true -> only allowed_hosts permitted, paid domains still blocked
+        policy.allow_network = true;
+        assert!(policy.authorize_network_host("example.com").is_ok());
+        assert!(matches!(
+            policy.authorize_network_host("other.org"),
+            Err(SandboxError::PolicyDenied(_))
+        ));
+
+        policy.allowed_hosts.insert("api.openai.com".to_string());
+        assert!(matches!(
+            policy.authorize_network_host("api.openai.com"),
+            Err(SandboxError::PolicyDenied(_))
+        ));
     }
 }

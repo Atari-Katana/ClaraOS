@@ -51,7 +51,7 @@ impl CuriosityEngine {
     fn init(conn: Connection, memory: Arc<MemoryEngine>, policy: CuriosityPolicy) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
@@ -245,13 +245,20 @@ impl CuriosityEngine {
 
     /// Form any new interests from memory gaps, promote eligible `Candidate` interests
     /// up to `max_active_interests`, and emit [`clara_core::DriveSignal`] values for all
-    /// `Active` interests whose `revisit_cooldown_secs` has elapsed.
-    pub fn emit_drive_signals(&self, now: DateTime<Utc>) -> Result<Vec<clara_core::DriveSignal>> {
+    /// `Active` interests whose `revisit_cooldown_secs` has elapsed, optionally modulated
+    /// by the current [`clara_core::AffectiveState`].
+    pub fn emit_drive_signals_with_affect(
+        &self,
+        affect: Option<&clara_core::AffectiveState>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<clara_core::DriveSignal>> {
         let _ = self.form_interests_from_memory_gaps(now)?;
         self.promote_eligible_candidates(now)?;
 
         let active = self.list_by_status(InterestStatus::Active)?;
         let (novelty_offset, relevance_offset) = self.baseline_offsets()?;
+        let (curiosity_mult, caution_boost) = affect
+            .map_or((1.0, 0.0), clara_core::AffectiveState::motivational_modulation);
         let cooldown = Duration::seconds(self.policy.revisit_cooldown_secs);
 
         let mut signals = Vec::new();
@@ -261,7 +268,15 @@ impl CuriosityEngine {
                     continue;
                 }
             }
-            let urgency_score = compute_urgency_score(&rec);
+            let base_urgency = compute_urgency_score(&rec);
+            let base_relevance = (rec.relevance_score + relevance_offset).clamp(0.0, 1.0);
+            let boost = if caution_boost > 0.0 && is_caution_drive(&rec.domain_tags) {
+                caution_boost
+            } else {
+                0.0
+            };
+            let urgency_score = (base_urgency * curiosity_mult + boost).clamp(0.0, 1.0);
+            let relevance_score = (base_relevance * curiosity_mult + boost).clamp(0.0, 1.0);
             let context_weight = compute_context_weight(&rec.domain_tags);
             signals.push(clara_core::DriveSignal {
                 drive_id: rec.id,
@@ -269,7 +284,7 @@ impl CuriosityEngine {
                 rationale: rec.rationale,
                 domain_tags: rec.domain_tags,
                 novelty_score: (rec.novelty_score + novelty_offset).clamp(0.0, 1.0),
-                relevance_score: (rec.relevance_score + relevance_offset).clamp(0.0, 1.0),
+                relevance_score,
                 urgency_score,
                 context_weight,
                 emitted_at: now,
@@ -284,6 +299,13 @@ impl CuriosityEngine {
         });
 
         Ok(signals)
+    }
+
+    /// Form any new interests from memory gaps, promote eligible `Candidate` interests
+    /// up to `max_active_interests`, and emit [`clara_core::DriveSignal`] values for all
+    /// `Active` interests whose `revisit_cooldown_secs` has elapsed.
+    pub fn emit_drive_signals(&self, now: DateTime<Utc>) -> Result<Vec<clara_core::DriveSignal>> {
+        self.emit_drive_signals_with_affect(None, now)
     }
 
     /// Return the current persisted `(novelty_offset, relevance_offset)` baseline adjustments.
@@ -623,11 +645,14 @@ fn compute_urgency_score(rec: &InterestRecord) -> f64 {
     }
 }
 
-fn compute_context_weight(domain_tags: &[String]) -> f64 {
-    let has_gap_tag = domain_tags
+fn is_caution_drive(domain_tags: &[String]) -> bool {
+    domain_tags
         .iter()
-        .any(|t| t == "knowledge_gap" || t == "verification");
-    if has_gap_tag {
+        .any(|t| matches!(t.as_str(), "knowledge_gap" | "verification" | "contradiction"))
+}
+
+fn compute_context_weight(domain_tags: &[String]) -> f64 {
+    if is_caution_drive(domain_tags) {
         0.85
     } else {
         #[allow(clippy::cast_precision_loss)]
@@ -984,5 +1009,94 @@ mod tests {
         let (clamped_nov, clamped_rel) = reopened.baseline_offsets().unwrap();
         assert!((clamped_nov - (-0.25)).abs() < 1e-9);
         assert!((clamped_rel - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn emit_drive_signals_with_affect_modulates_curiosity_and_caution_drives() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Arc::new(
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap(),
+        );
+        let engine = CuriosityEngine::open(
+            &dir.path().join("curiosity.db"),
+            mem,
+            CuriosityPolicy {
+                revisit_cooldown_secs: 0,
+                ..CuriosityPolicy::default()
+            },
+        )
+        .unwrap();
+
+        let now = Utc::now();
+        let exploratory = engine
+            .propose_candidate(
+                "Explore lock-free ring buffers",
+                "Evaluate wait-free SPSC ring buffer algorithms.",
+                vec!["systems".into()],
+                0.60,
+                now,
+            )
+            .unwrap();
+        let verification = engine
+            .propose_candidate(
+                "Verify memory ordering claims",
+                "Resolve conflicting acquire/release claims.",
+                vec!["knowledge_gap".into(), "verification".into()],
+                0.50,
+                now,
+            )
+            .unwrap();
+
+        let baseline = engine.emit_drive_signals(now).unwrap();
+        assert_eq!(baseline.len(), 2);
+        let base_exp = baseline
+            .iter()
+            .find(|s| s.drive_id == exploratory.id)
+            .unwrap();
+        let base_ver = baseline
+            .iter()
+            .find(|s| s.drive_id == verification.id)
+            .unwrap();
+        assert!(base_exp.urgency_score > base_ver.urgency_score);
+
+        let high_curiosity = clara_core::AffectiveState {
+            curiosity: 1.0,
+            concern: 0.0,
+            updated_at: now,
+            ..clara_core::AffectiveState::default()
+        };
+        let curious_signals = engine
+            .emit_drive_signals_with_affect(Some(&high_curiosity), now)
+            .unwrap();
+        let cur_exp = curious_signals
+            .iter()
+            .find(|s| s.drive_id == exploratory.id)
+            .unwrap();
+        assert!(cur_exp.urgency_score > base_exp.urgency_score);
+        assert!(cur_exp.relevance_score > base_exp.relevance_score);
+        assert!((0.0..=1.0).contains(&cur_exp.urgency_score));
+        assert!((0.0..=1.0).contains(&cur_exp.relevance_score));
+
+        let high_concern = clara_core::AffectiveState {
+            curiosity: 0.1,
+            concern: 1.0,
+            updated_at: now,
+            ..clara_core::AffectiveState::default()
+        };
+        let concern_signals = engine
+            .emit_drive_signals_with_affect(Some(&high_concern), now)
+            .unwrap();
+        let con_exp = concern_signals
+            .iter()
+            .find(|s| s.drive_id == exploratory.id)
+            .unwrap();
+        let con_ver = concern_signals
+            .iter()
+            .find(|s| s.drive_id == verification.id)
+            .unwrap();
+        assert!(con_exp.urgency_score < base_exp.urgency_score);
+        assert!(con_ver.urgency_score > base_ver.urgency_score);
+        assert!(con_ver.relevance_score > base_ver.relevance_score);
+        assert_eq!(concern_signals[0].drive_id, verification.id);
     }
 }

@@ -1,4 +1,4 @@
-//! Live Stage 5 Bureau integration test using shared Dreadnought inference.
+//! Live Stage 5 Bureau integration test using shared Infer inference.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,7 +7,7 @@ use std::time::Duration;
 use chrono::{Duration as ChronoDuration, Utc};
 use clara_bureau::{
     AgentLifecycle, BureauRole, BureauRuntime, BureauStore, BureauTaskSpec,
-    DreadnoughtBureauExecutor, ToolCapability,
+    InferBureauExecutor, ToolCapability,
 };
 use clara_core::temporal::{Actor, RecordId};
 use clara_inference::{InferenceScheduler, LlamaCppBackend, LlamaCppConfig};
@@ -36,7 +36,7 @@ async fn live_bureau_delegation_verification_and_memory_update() {
     );
     mem.write_record(NewMemory {
         memory_class: MemoryClass::Semantic,
-        content: "Clara OS uses Dreadnought for local GPU inference.".into(),
+        content: "Clara OS uses Infer for local GPU inference.".into(),
         subject_key: Some("inference_engine".into()),
         actor: Actor::Clara,
         source_provenance: "seed".into(),
@@ -62,7 +62,7 @@ async fn live_bureau_delegation_verification_and_memory_update() {
     let sched_w = Arc::clone(&sched);
     let worker = tokio::spawn(async move { sched_w.run_worker(stop_rx).await });
 
-    let exec = Arc::new(DreadnoughtBureauExecutor::new(
+    let exec = Arc::new(InferBureauExecutor::new(
         Arc::clone(&sched),
         "qwen3.5-0.8b",
         Duration::from_secs(30),

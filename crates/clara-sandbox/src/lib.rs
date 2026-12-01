@@ -6,4 +6,4 @@ pub mod runner;
 
 pub use error::{Result, SandboxError};
 pub use policy::SandboxPolicy;
-pub use runner::{SandboxOutput, SandboxRunner};
+pub use runner::{SandboxCapabilities, SandboxOutput, SandboxRunner};

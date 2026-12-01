@@ -14,7 +14,10 @@ use clara_diagnostics::{
     coverage_manifest, select_checks, CheckOutcome, DiagnosticProgressEvent, DiagnosticsRunner,
     DiagnosticsStore, ExportFormat, RepairActionKind, RepairEngine, RunProfile, RunnerConfig,
 };
-use clara_governor::{ApprovalCategory, AutonomyControlState, AutonomyGovernor, GovernorStore};
+use clara_governor::{
+    ApprovalCategory, AutonomyControlState, AutonomyGovernor, DeletionPlan, ExplicitUserGrant,
+    GovernorStore, RetentionPolicy,
+};
 use clara_inference::{ChatMessage, InferenceBackend, LlamaCppBackend, LlamaCppConfig};
 use clara_memory::{default_library_dir, LexicalHashEmbedder, LibraryAutoChecker, MemoryEngine};
 use clara_projects::{ManagedProject, ProjectStatus};
@@ -100,6 +103,40 @@ pub enum BackendCommand {
         run_id: String,
         format: ExportFormat,
     },
+    RefreshContextStatus,
+    InspectMemorySources {
+        query: Option<String>,
+        limit: usize,
+    },
+    PinMemory {
+        memory_id: RecordId,
+        pinned: bool,
+    },
+    #[allow(dead_code)]
+    CorrectMemory {
+        target_id: RecordId,
+        corrected_content: String,
+        reason: String,
+    },
+    #[allow(dead_code)]
+    SetRetentionPolicy {
+        policy: RetentionPolicy,
+        grant: Option<ExplicitUserGrant>,
+    },
+    RevokeRetentionPolicy,
+    PreviewRetentionSweep {
+        reason: String,
+        explicit_forget: bool,
+        target_ids: Vec<RecordId>,
+    },
+    ExecuteRetentionSweep {
+        plan: DeletionPlan,
+        explicit_grant: Option<ExplicitUserGrant>,
+    },
+    RestoreTombstoned {
+        memory_id: RecordId,
+    },
+    CreateContextCheckpoint,
     Shutdown,
 }
 
@@ -343,7 +380,7 @@ fn build_backend_from_config(paths: &ClaraPaths, cfg: &ClaraConfig) -> LlamaCppB
     let draft_path = cfg.inference.draft_model.as_ref().map(PathBuf::from);
     if let Ok(url) = std::env::var("LLAMA_SERVER_URL")
         .or_else(|_| std::env::var("MINIVLLM_URL"))
-        .or_else(|_| std::env::var("DREADNOUGHT_URL"))
+        .or_else(|_| std::env::var("INFER_URL"))
     {
         if !url.trim().is_empty() {
             return LlamaCppBackend::connect_existing(url, max_ctx).with_model_info(
@@ -407,7 +444,7 @@ async fn fit_chat_context(
         let count = backend
             .count_chat_tokens(&messages, Duration::from_secs(5))
             .await
-            .map_err(|err| format!("Cannot verify chat context with Dreadnought: {err}"))?;
+            .map_err(|err| format!("Cannot verify chat context with Infer: {err}"))?;
         let available = count.max_context_tokens.saturating_sub(count.prompt_tokens);
         if available >= requested_output {
             tracing::info!(
@@ -665,6 +702,80 @@ impl RuntimeHandle {
                 RuntimeOp::SubscribeEvents { .. } => {
                     Err("SubscribeEvents is only valid over IPC".to_string())
                 }
+                RuntimeOp::GetContextStatus => rt
+                    .context_status()
+                    .map(RuntimePayload::ContextStatus)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::InspectMemorySources { query, limit } => rt
+                    .inspect_memory_sources(query.as_deref(), limit)
+                    .map(RuntimePayload::MemoryRecords)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::PinMemory { memory_id, pinned } => rt
+                    .pin_memory(memory_id, pinned)
+                    .map(|()| RuntimePayload::Pong)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::CorrectMemory {
+                    target_id,
+                    corrected_content,
+                    reason,
+                } => rt
+                    .correct_memory(target_id, &corrected_content, &reason)
+                    .map(RuntimePayload::MemoryRecord)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::GetRetentionPolicy => rt
+                    .retention_policy()
+                    .map(RuntimePayload::RetentionPolicy)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::SetRetentionPolicy { policy, grant } => rt
+                    .set_retention_policy(policy, grant.as_ref())
+                    .map(RuntimePayload::RetentionPolicy)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::RevokeRetentionPolicy => rt
+                    .revoke_retention_policy()
+                    .map(RuntimePayload::RetentionPolicy)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::PreviewRetentionSweep {
+                    reason,
+                    explicit_forget,
+                    target_ids,
+                } => rt
+                    .preview_retention_sweep(&reason, explicit_forget, &target_ids)
+                    .map(RuntimePayload::DeletionPlan)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::ExecuteRetentionSweep {
+                    plan,
+                    explicit_grant,
+                } => rt
+                    .execute_retention_sweep(&plan, explicit_grant.as_ref())
+                    .map(|deleted_count| RuntimePayload::RetentionSweepExecuted { deleted_count })
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::RestoreTombstoned { memory_id } => rt
+                    .restore_tombstoned_memory(memory_id)
+                    .map(|()| RuntimePayload::Pong)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::CreateContextCheckpoint => rt
+                    .create_context_checkpoint()
+                    .map(|(checkpoint_dir, files)| RuntimePayload::CheckpointCreated {
+                        checkpoint_dir,
+                        files,
+                    })
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::GetEmotionState => rt
+                    .emotion_state(20)
+                    .map(|(state, label, recent)| RuntimePayload::EmotionState {
+                        state,
+                        label,
+                        recent,
+                    })
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::GetSandboxCapabilities => Ok(RuntimePayload::SandboxCapabilities(
+                    rt.sandbox_capabilities(),
+                )),
+                RuntimeOp::RunSandboxedCommand { program, args } => rt
+                    .run_sandboxed_command(&program, &args)
+                    .await
+                    .map(RuntimePayload::SandboxResult)
+                    .map_err(|e| e.to_string()),
                 RuntimeOp::Shutdown => Ok(RuntimePayload::ShuttingDown),
             },
         }
@@ -1036,6 +1147,9 @@ fn translate_runtime_event(
         RuntimeEvent::AutonomyActivity { summary } => {
             vec![BackendEvent::LibraryIngested { summary }]
         }
+        RuntimeEvent::AffectiveStateChanged { state, label } => {
+            vec![BackendEvent::AffectiveStateUpdated { state, label }]
+        }
         RuntimeEvent::ProjectUpdated { .. }
         | RuntimeEvent::VoiceStateChanged { .. }
         | RuntimeEvent::VoiceBargeIn { .. } => Vec::new(),
@@ -1200,6 +1314,24 @@ async fn emit_session_restored(runtime: &RuntimeHandle, evt_tx: &mpsc::Sender<Ba
     }
 }
 
+async fn emit_context_status(runtime: &RuntimeHandle, evt_tx: &mpsc::Sender<BackendEvent>) {
+    match runtime.call(RuntimeOp::GetContextStatus).await {
+        Ok(RuntimePayload::ContextStatus(snapshot)) => {
+            let _ = evt_tx
+                .send(BackendEvent::ContextStatusUpdated(snapshot))
+                .await;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            let _ = evt_tx
+                .send(BackendEvent::ContextGovernanceError(format!(
+                    "Failed to load context status: {err}"
+                )))
+                .await;
+        }
+    }
+}
+
 async fn emit_health(
     runtime: &RuntimeHandle,
     core_config: &ClaraConfig,
@@ -1333,9 +1465,10 @@ async fn run_backend_loop_with_backend(
     ));
     let mut step_projects_task: Option<tokio::task::JoinHandle<()>> = None;
 
-    // Initial startup sync: restore latest session, emit health, resources, and autonomy snapshot.
+    // Initial startup sync: restore latest session, emit health, context status, resources, and autonomy snapshot.
     emit_session_restored(&runtime, &evt_tx).await;
     emit_health(&runtime, &core_config, &evt_tx).await;
+    emit_context_status(&runtime, &evt_tx).await;
     let mut resource_probe = Some(spawn_resource_probe(evt_tx.clone()));
     let initial_summary = last_activity_summary
         .lock()
@@ -1484,6 +1617,11 @@ async fn run_backend_loop_with_backend(
                     Ok(_) => {}
                     Err(err) => {
                         tracing::warn!(error = %err, "failed to create new session");
+                        let _ = evt_tx
+                            .send(BackendEvent::ContextGovernanceError(format!(
+                                "Failed to create new session: {err}"
+                            )))
+                            .await;
                     }
                 }
             }
@@ -2000,6 +2138,226 @@ async fn run_backend_loop_with_backend(
                         }
                     }
                 });
+            }
+            BackendCommand::RefreshContextStatus => {
+                emit_context_status(&runtime, &evt_tx).await;
+            }
+            BackendCommand::InspectMemorySources { query, limit } => {
+                match runtime
+                    .call(RuntimeOp::InspectMemorySources { query, limit })
+                    .await
+                {
+                    Ok(RuntimePayload::MemoryRecords(records)) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::MemorySourcesLoaded(records))
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::ContextGovernanceError(format!(
+                                "Failed to inspect memory sources: {err}"
+                            )))
+                            .await;
+                    }
+                }
+            }
+            BackendCommand::PinMemory { memory_id, pinned } => {
+                match runtime
+                    .call(RuntimeOp::PinMemory { memory_id, pinned })
+                    .await
+                {
+                    Ok(_) => {
+                        let action = if pinned { "Pinned" } else { "Unpinned" };
+                        let _ = evt_tx
+                            .send(BackendEvent::MemoryActionCompleted {
+                                message: format!("{action} memory {}", memory_id.0),
+                            })
+                            .await;
+                        emit_context_status(&runtime, &evt_tx).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::ContextGovernanceError(format!(
+                                "Pin memory failed: {err}"
+                            )))
+                            .await;
+                    }
+                }
+            }
+            BackendCommand::CorrectMemory {
+                target_id,
+                corrected_content,
+                reason,
+            } => {
+                match runtime
+                    .call(RuntimeOp::CorrectMemory {
+                        target_id,
+                        corrected_content,
+                        reason,
+                    })
+                    .await
+                {
+                    Ok(RuntimePayload::MemoryRecord(record)) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::MemoryActionCompleted {
+                                message: format!(
+                                    "Corrected memory {} -> new record {}",
+                                    target_id.0, record.id.0
+                                ),
+                            })
+                            .await;
+                        emit_context_status(&runtime, &evt_tx).await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::ContextGovernanceError(format!(
+                                "Correct memory failed: {err}"
+                            )))
+                            .await;
+                    }
+                }
+            }
+            BackendCommand::SetRetentionPolicy { policy, grant } => {
+                match runtime
+                    .call(RuntimeOp::SetRetentionPolicy { policy, grant })
+                    .await
+                {
+                    Ok(RuntimePayload::RetentionPolicy(updated)) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::RetentionPolicyUpdated(updated))
+                            .await;
+                        emit_context_status(&runtime, &evt_tx).await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::ContextGovernanceError(format!(
+                                "Set retention policy failed: {err}"
+                            )))
+                            .await;
+                    }
+                }
+            }
+            BackendCommand::RevokeRetentionPolicy => {
+                match runtime.call(RuntimeOp::RevokeRetentionPolicy).await {
+                    Ok(RuntimePayload::RetentionPolicy(updated)) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::RetentionPolicyUpdated(updated))
+                            .await;
+                        emit_context_status(&runtime, &evt_tx).await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::ContextGovernanceError(format!(
+                                "Revoke retention policy failed: {err}"
+                            )))
+                            .await;
+                    }
+                }
+            }
+            BackendCommand::PreviewRetentionSweep {
+                reason,
+                explicit_forget,
+                target_ids,
+            } => {
+                match runtime
+                    .call(RuntimeOp::PreviewRetentionSweep {
+                        reason,
+                        explicit_forget,
+                        target_ids,
+                    })
+                    .await
+                {
+                    Ok(RuntimePayload::DeletionPlan(plan)) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::RetentionSweepPreviewed(plan))
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::ContextGovernanceError(format!(
+                                "Preview retention sweep failed: {err}"
+                            )))
+                            .await;
+                    }
+                }
+            }
+            BackendCommand::ExecuteRetentionSweep {
+                plan,
+                explicit_grant,
+            } => {
+                match runtime
+                    .call(RuntimeOp::ExecuteRetentionSweep {
+                        plan,
+                        explicit_grant,
+                    })
+                    .await
+                {
+                    Ok(RuntimePayload::RetentionSweepExecuted { deleted_count }) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::RetentionSweepExecuted { deleted_count })
+                            .await;
+                        emit_context_status(&runtime, &evt_tx).await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::ContextGovernanceError(format!(
+                                "Execute retention sweep failed: {err}"
+                            )))
+                            .await;
+                    }
+                }
+            }
+            BackendCommand::RestoreTombstoned { memory_id } => {
+                match runtime
+                    .call(RuntimeOp::RestoreTombstoned { memory_id })
+                    .await
+                {
+                    Ok(_) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::MemoryActionCompleted {
+                                message: format!("Restored tombstoned memory {}", memory_id.0),
+                            })
+                            .await;
+                        emit_context_status(&runtime, &evt_tx).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::ContextGovernanceError(format!(
+                                "Restore tombstoned memory failed: {err}"
+                            )))
+                            .await;
+                    }
+                }
+            }
+            BackendCommand::CreateContextCheckpoint => {
+                match runtime.call(RuntimeOp::CreateContextCheckpoint).await {
+                    Ok(RuntimePayload::CheckpointCreated {
+                        checkpoint_dir,
+                        files,
+                    }) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::ContextCheckpointCreated {
+                                checkpoint_dir,
+                                files,
+                            })
+                            .await;
+                        emit_context_status(&runtime, &evt_tx).await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::ContextGovernanceError(format!(
+                                "Create context checkpoint failed: {err}"
+                            )))
+                            .await;
+                    }
+                }
             }
         }
     }

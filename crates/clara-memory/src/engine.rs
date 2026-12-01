@@ -1,14 +1,16 @@
 //! `MemoryEngine`: `SQLite` WAL source-of-truth + `USearch` vector index + `petgraph`
 //! relationship graph + local `EmbeddingProvider` (Amendment 002).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use clara_core::temporal::{Actor, RecordId, Revision};
+use clara_governor::{DeletionManifestEntry, DeletionPermit};
 use rusqlite::{backup, params, Connection, OptionalExtension, TransactionBehavior};
+use sha2::{Digest, Sha256};
 use tracing::debug;
 use uuid::Uuid;
 
@@ -21,6 +23,24 @@ use crate::types::{
     MEMORY_SCHEMA_VERSION,
 };
 use crate::vector::VectorIndex;
+
+const MEMORY_DB_USER_VERSION: u32 = 3;
+
+const RECORD_SELECT_COLS: &str = "id, memory_class, content, subject_key, actor_json, source_provenance,
+    untrusted_source, observed_at, valid_from, valid_until, confidence,
+    verification_status, access_class, revision, superseded_by, embedding_version,
+    project_id, event_id, idempotency_key, schema_version,
+    payload_blob, source_id, source_revision, source_hash, pinned, tombstoned_at, purge_after,
+    affective_valence, affective_arousal, emotion_label";
+
+const RECORD_SELECT_MR_COLS: &str = "mr.id, mr.memory_class, mr.content, mr.subject_key, mr.actor_json,
+    mr.source_provenance, mr.untrusted_source, mr.observed_at,
+    mr.valid_from, mr.valid_until, mr.confidence, mr.verification_status,
+    mr.access_class, mr.revision, mr.superseded_by, mr.embedding_version,
+    mr.project_id, mr.event_id, mr.idempotency_key, mr.schema_version,
+    mr.payload_blob, mr.source_id, mr.source_revision, mr.source_hash,
+    mr.pinned, mr.tombstoned_at, mr.purge_after,
+    mr.affective_valence, mr.affective_arousal, mr.emotion_label";
 
 /// Hybrid durable Memory Engine for Clara OS.
 pub struct MemoryEngine {
@@ -69,15 +89,44 @@ impl MemoryEngine {
         embedder: Arc<dyn EmbeddingProvider>,
         vector_index_path: Option<PathBuf>,
     ) -> Result<Self> {
+        Self::apply_schema_and_migrations(&conn)?;
+
+        let dims = embedder.dimensions();
+        let engine = Self {
+            conn: Mutex::new(conn),
+            vectors: Mutex::new(VectorIndex::new(dims, 1024)?),
+            graph: Mutex::new(MemoryGraph::new()),
+            embedder,
+            last_diagnostics: Mutex::new(None),
+            vector_index_path,
+        };
+        if let Some(ref vec_path) = engine.vector_index_path {
+            if engine.try_load_persisted_vectors(vec_path)? {
+                engine.hydrate_graph()?;
+                return Ok(engine);
+            }
+        }
+        engine.hydrate_graph_and_vectors()?;
+        engine.save_vectors()?;
+        Ok(engine)
+    }
+
+    fn apply_schema_and_migrations(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
 
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS memory_records (
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS memory_records (
                 id TEXT PRIMARY KEY,
                 memory_class TEXT NOT NULL,
                 content TEXT NOT NULL,
@@ -97,7 +146,19 @@ impl MemoryEngine {
                 project_id TEXT,
                 event_id TEXT,
                 idempotency_key TEXT UNIQUE,
-                schema_version INTEGER NOT NULL DEFAULT 1
+                schema_version INTEGER NOT NULL DEFAULT 3,
+                payload_blob BLOB,
+                source_id TEXT,
+                source_revision INTEGER NOT NULL DEFAULT 1,
+                source_hash TEXT,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                tombstoned_at TEXT,
+                purge_after TEXT,
+                uncompressed_bytes INTEGER NOT NULL DEFAULT 0,
+                compressed_bytes INTEGER NOT NULL DEFAULT 0,
+                affective_valence REAL NOT NULL DEFAULT 0.15,
+                affective_arousal REAL NOT NULL DEFAULT 0.30,
+                emotion_label TEXT NOT NULL DEFAULT 'calm'
             );
             CREATE INDEX IF NOT EXISTS idx_memory_class ON memory_records(memory_class);
             CREATE INDEX IF NOT EXISTS idx_memory_subject ON memory_records(subject_key);
@@ -133,38 +194,64 @@ impl MemoryEngine {
             CREATE INDEX IF NOT EXISTS idx_audit_memory_id ON memory_audit(memory_id);",
         )?;
 
-        let has_schema_version = {
-            let mut stmt = conn.prepare("PRAGMA table_info(memory_records)")?;
-            let cols: Vec<String> = stmt
-                .query_map([], |r| r.get::<_, String>(1))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            cols.iter().any(|c| c == "schema_version")
-        };
-        if !has_schema_version {
-            conn.execute(
-                "ALTER TABLE memory_records ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1",
-                [],
-            )?;
-        }
+        Self::apply_additive_migrations(conn)?;
+        Ok(())
+    }
 
-        let dims = embedder.dimensions();
-        let engine = Self {
-            conn: Mutex::new(conn),
-            vectors: Mutex::new(VectorIndex::new(dims, 1024)?),
-            graph: Mutex::new(MemoryGraph::new()),
-            embedder,
-            last_diagnostics: Mutex::new(None),
-            vector_index_path,
+    fn apply_additive_migrations(conn: &Connection) -> Result<()> {
+        let existing_cols: HashSet<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(memory_records)")?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<std::result::Result<HashSet<_>, _>>()?;
+            cols
         };
-        if let Some(ref vec_path) = engine.vector_index_path {
-            if engine.try_load_persisted_vectors(vec_path)? {
-                engine.hydrate_graph()?;
-                return Ok(engine);
+        let additive_columns = [
+            ("schema_version", "INTEGER NOT NULL DEFAULT 1"),
+            ("payload_blob", "BLOB"),
+            ("source_id", "TEXT"),
+            ("source_revision", "INTEGER NOT NULL DEFAULT 1"),
+            ("source_hash", "TEXT"),
+            ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+            ("tombstoned_at", "TEXT"),
+            ("purge_after", "TEXT"),
+            ("uncompressed_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("compressed_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("affective_valence", "REAL NOT NULL DEFAULT 0.15"),
+            ("affective_arousal", "REAL NOT NULL DEFAULT 0.30"),
+            ("emotion_label", "TEXT NOT NULL DEFAULT 'calm'"),
+        ];
+        for (col, col_def) in additive_columns {
+            if !existing_cols.contains(col) {
+                conn.execute(
+                    &format!("ALTER TABLE memory_records ADD COLUMN {col} {col_def}"),
+                    [],
+                )?;
             }
         }
-        engine.hydrate_graph_and_vectors()?;
-        engine.save_vectors()?;
-        Ok(engine)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_tombstoned ON memory_records(tombstoned_at)",
+            [],
+        )?;
+
+        let migration_now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+             VALUES (1, 'initial_schema', ?1)",
+            params![migration_now],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+             VALUES (2, 'lz4_retention_source_trust', ?1)",
+            params![migration_now],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+             VALUES (3, 'affective_tagging', ?1)",
+            params![migration_now],
+        )?;
+        conn.execute_batch(&format!("PRAGMA user_version = {MEMORY_DB_USER_VERSION};"))?;
+        Ok(())
     }
 
     fn try_load_persisted_vectors(&self, vec_path: &Path) -> Result<bool> {
@@ -256,12 +343,28 @@ impl MemoryEngine {
         Self::hydrate_graph_in_conn(&conn, &mut graph)?;
 
         let mut vec_stmt = conn.prepare(
-            "SELECT vm.vector_key, mr.content
+            "SELECT vm.vector_key, mr.id, mr.payload_blob, mr.content
              FROM vector_mappings vm
              JOIN memory_records mr ON mr.id = vm.memory_id",
         )?;
         let rows: Vec<(i64, String)> = vec_stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([], |r| {
+                let vkey: i64 = r.get(0)?;
+                let id_str: String = r.get(1)?;
+                let id = Uuid::parse_str(&id_str)
+                    .map(RecordId)
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                let payload_blob: Option<Vec<u8>> = r.get(2)?;
+                let legacy_content: String = r.get(3)?;
+                let content = decode_record_content(id, payload_blob.as_deref(), legacy_content)?;
+                Ok((vkey, content))
+            })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         drop(vec_stmt);
         drop(graph);
@@ -323,10 +426,52 @@ impl MemoryEngine {
 
     /// Atomically write a new memory record (idempotent when `idempotency_key` is set).
     pub fn write_record(&self, input: NewMemory) -> Result<MemoryRecord> {
+        self.write_emotive_record(input, None, 1, None, None)
+    }
+
+    /// Atomically write a new memory record with explicit source tracking metadata.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn write_sourced_record(
+        &self,
+        input: NewMemory,
+        source_id: Option<String>,
+        source_revision: u64,
+        source_hash: Option<String>,
+    ) -> Result<MemoryRecord> {
+        self.write_emotive_record(
+            input,
+            source_id.as_deref(),
+            source_revision,
+            source_hash.as_deref(),
+            None,
+        )
+    }
+
+    /// Atomically write a new memory record with explicit source tracking and optional affective state.
+    pub fn write_emotive_record(
+        &self,
+        input: NewMemory,
+        source_id: Option<&str>,
+        source_revision: u64,
+        source_hash: Option<&str>,
+        affective: Option<&clara_core::AffectiveState>,
+    ) -> Result<MemoryRecord> {
         Self::enforce_write_policy(&input)?;
         let emb = self.embedder.embed(&input.content)?;
         let emb_ver = self.embedder.version().to_string();
         let actor_json = serde_json::to_string(&input.actor)?;
+        let (affective_valence, affective_arousal, emotion_label) = match affective {
+            Some(state) => {
+                let mut clamped = *state;
+                clamped.clamp_in_place();
+                (
+                    clamped.valence,
+                    clamped.arousal,
+                    clamped.label().as_str().to_string(),
+                )
+            }
+            None => (0.15, 0.30, "calm".to_string()),
+        };
 
         let mut conn = self
             .conn
@@ -335,7 +480,17 @@ impl MemoryEngine {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = Utc::now();
 
-        let (rec, vkey) = write_or_get_idempotent_in_tx(&tx, input, &actor_json, emb_ver, now)?;
+        let (rec, vkey) = write_or_get_idempotent_in_tx(
+            &tx,
+            input,
+            &actor_json,
+            emb_ver,
+            source_id.map(str::to_string),
+            source_revision.max(1),
+            source_hash.map(str::to_string),
+            (affective_valence, affective_arousal, emotion_label),
+            now,
+        )?;
         let Some(vk) = vkey else {
             return Ok(rec);
         };
@@ -405,13 +560,20 @@ impl MemoryEngine {
 
         let next_rev = existing.revision.next();
         let now = Utc::now();
+        let (payload_blob, codec_metrics) = clara_core::encode_utf8(new_content, id, 0)?;
+        let uncompressed_bytes = i64::try_from(codec_metrics.uncompressed_bytes).unwrap_or(i64::MAX);
+        let compressed_bytes = i64::try_from(codec_metrics.encoded_bytes).unwrap_or(i64::MAX);
 
         tx.execute(
             "UPDATE memory_records
-             SET content = ?1, confidence = ?2, revision = ?3, embedding_version = ?4
-             WHERE id = ?5",
+             SET content = ?1, payload_blob = ?2, uncompressed_bytes = ?3, compressed_bytes = ?4,
+                 confidence = ?5, revision = ?6, embedding_version = ?7
+             WHERE id = ?8",
             params![
                 new_content,
+                payload_blob,
+                uncompressed_bytes,
+                compressed_bytes,
                 new_confidence,
                 next_rev.0,
                 emb_ver,
@@ -481,10 +643,23 @@ impl MemoryEngine {
                 "only User may supersede ImmutableFoundation records".to_string(),
             ));
         }
+        if replacement.untrusted_source
+            && old.verification_status == VerificationStatus::Verified
+        {
+            return Err(MemoryError::PolicyViolation(
+                "untrusted source cannot supersede a verified record".to_string(),
+            ));
+        }
 
         let now = Utc::now();
-        let (new_rec, new_vkey) =
-            write_or_get_idempotent_in_tx(&tx, replacement, &actor_json, emb_ver, now)?;
+        let old_affective = (
+            old.affective_valence,
+            old.affective_arousal,
+            old.emotion_label.clone(),
+        );
+        let (new_rec, new_vkey) = write_or_get_idempotent_in_tx(
+            &tx, replacement, &actor_json, emb_ver, None, 1, None, old_affective, now,
+        )?;
 
         if old.verification_status != VerificationStatus::Superseded {
             tx.execute(
@@ -567,27 +742,58 @@ impl MemoryEngine {
         exclude_idempotency_prefix: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<usize> {
+        self.supersede_by_subject_key_for_source(subject_key, exclude_idempotency_prefix, false, now)
+    }
+
+    /// Supersede active records matching `subject_key`, preventing untrusted sources from
+    /// superseding `Verified` records.
+    pub fn supersede_by_subject_key_for_source(
+        &self,
+        subject_key: &str,
+        exclude_idempotency_prefix: Option<&str>,
+        untrusted_source: bool,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
         let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let matching: Vec<(String, String, String, u64)> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, content, actor_json, revision, idempotency_key
+            let sql = if untrusted_source {
+                "SELECT id, content, payload_blob, actor_json, revision, idempotency_key
+                 FROM memory_records
+                 WHERE subject_key = ?1
+                   AND verification_status NOT IN ('superseded', 'verified')
+                   AND access_class != 'immutable_foundation'
+                 LIMIT 10000"
+            } else {
+                "SELECT id, content, payload_blob, actor_json, revision, idempotency_key
                  FROM memory_records
                  WHERE subject_key = ?1
                    AND verification_status != 'superseded'
                    AND access_class != 'immutable_foundation'
-                 LIMIT 10000",
-            )?;
+                 LIMIT 10000"
+            };
+            let mut stmt = tx.prepare(sql)?;
             let rows = stmt.query_map(params![subject_key], |r| {
+                let id_str: String = r.get(0)?;
+                let legacy_content: String = r.get(1)?;
+                let payload_blob: Option<Vec<u8>> = r.get(2)?;
+                let id = Uuid::parse_str(&id_str).map(RecordId).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                let content = decode_record_content(id, payload_blob.as_deref(), legacy_content)?;
                 Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, u64>(3)?,
-                    r.get::<_, Option<String>>(4)?,
+                    id_str,
+                    content,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, u64>(4)?,
+                    r.get::<_, Option<String>>(5)?,
                 ))
             })?;
             let mut filtered = Vec::new();
@@ -644,19 +850,25 @@ impl MemoryEngine {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let candidates: Vec<(String, String, String, u64)> = {
             let mut stmt = tx.prepare(
-                "SELECT id, content, actor_json, revision
+                "SELECT id, content, payload_blob, actor_json, revision
                  FROM memory_records
                  WHERE verification_status != 'superseded'
                    AND access_class != 'immutable_foundation'
                  LIMIT 10000",
             )?;
             let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, u64>(3)?,
-                ))
+                let id_str: String = r.get(0)?;
+                let legacy_content: String = r.get(1)?;
+                let payload_blob: Option<Vec<u8>> = r.get(2)?;
+                let id = Uuid::parse_str(&id_str).map(RecordId).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                let content = decode_record_content(id, payload_blob.as_deref(), legacy_content)?;
+                Ok((id_str, content, r.get::<_, String>(3)?, r.get::<_, u64>(4)?))
             })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
@@ -693,7 +905,20 @@ impl MemoryEngine {
     }
 
     /// Delete a memory record and propagate cleanup across `SQLite`, `USearch`, and `petgraph`.
-    pub fn delete_record(&self, id: RecordId, actor: &Actor, reason: &str) -> Result<()> {
+    /// Requires a valid `DeletionPermit` authorizing `id`.
+    pub fn delete_record(
+        &self,
+        id: RecordId,
+        permit: &DeletionPermit,
+        actor: &Actor,
+        reason: &str,
+    ) -> Result<()> {
+        if !permit.contains_record(&id.to_string()) {
+            return Err(MemoryError::PolicyViolation(format!(
+                "deletion permit {} does not authorize record {id}",
+                permit.permit_id()
+            )));
+        }
         let actor_json = serde_json::to_string(actor)?;
         let now = Utc::now();
 
@@ -704,6 +929,12 @@ impl MemoryEngine {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing =
             get_record_in_conn(&tx, id)?.ok_or_else(|| MemoryError::NotFound(id.to_string()))?;
+        ensure_not_pinned_without_forget(
+            &existing,
+            permit,
+            actor,
+            "delete pinned record without explicit forget permit",
+        )?;
         if existing.access_class == AccessClass::ImmutableFoundation && *actor != Actor::User {
             return Err(MemoryError::PolicyViolation(
                 "only User may delete ImmutableFoundation records".to_string(),
@@ -748,6 +979,457 @@ impl MemoryEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove_node(id);
         Ok(())
+    }
+
+    /// Pin or unpin a memory record to protect it from routine deletion/purging.
+    pub fn set_pinned(&self, id: RecordId, pinned: bool, now: DateTime<Utc>) -> Result<()> {
+        let actor_json = serde_json::to_string(&Actor::Clara)?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _existing =
+            get_record_in_conn(&tx, id)?.ok_or_else(|| MemoryError::NotFound(id.to_string()))?;
+        tx.execute(
+            "UPDATE memory_records SET pinned = ?1 WHERE id = ?2",
+            params![i32::from(pinned), id.to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO memory_audit (memory_id, action, actor_json, before_content, after_content, reason, recorded_at)
+             VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5)",
+            params![
+                id.to_string(),
+                if pinned { "pin" } else { "unpin" },
+                actor_json,
+                if pinned { "pinned" } else { "unpinned" },
+                now.to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Mark a record as tombstoned with a grace period before hard purge.
+    /// Tombstoned records are excluded from normal search/retrieval but remain recoverable.
+    pub fn tombstone_record(
+        &self,
+        id: RecordId,
+        permit: &DeletionPermit,
+        grace_period_secs: u64,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<DeletionManifestEntry> {
+        if !permit.contains_record(&id.to_string()) {
+            return Err(MemoryError::PolicyViolation(format!(
+                "deletion permit {} does not authorize record {id}",
+                permit.permit_id()
+            )));
+        }
+        let actor_json = serde_json::to_string(&Actor::Clara)?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing =
+            get_record_in_conn(&tx, id)?.ok_or_else(|| MemoryError::NotFound(id.to_string()))?;
+        ensure_not_pinned_without_forget(
+            &existing,
+            permit,
+            &Actor::Clara,
+            "tombstone pinned record without explicit forget permit",
+        )?;
+        if existing.access_class == AccessClass::ImmutableFoundation && !permit.explicit_forget() {
+            return Err(MemoryError::PolicyViolation(
+                "cannot tombstone ImmutableFoundation record without explicit forget permit"
+                    .to_string(),
+            ));
+        }
+
+        let purge_after =
+            now + ChronoDuration::seconds(i64::try_from(grace_period_secs).unwrap_or(i64::MAX));
+        let content_sha256 = sha256_hex(existing.content.as_bytes());
+        tx.execute(
+            "UPDATE memory_records SET tombstoned_at = ?1, purge_after = ?2 WHERE id = ?3",
+            params![now.to_rfc3339(), purge_after.to_rfc3339(), id.to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO memory_audit (memory_id, action, actor_json, before_content, after_content, reason, recorded_at)
+             VALUES (?1, 'tombstone', ?2, NULL, NULL, ?3, ?4)",
+            params![id.to_string(), actor_json, reason, now.to_rfc3339()],
+        )?;
+        tx.commit()?;
+
+        Ok(DeletionManifestEntry {
+            record_id: id.to_string(),
+            store_kind: "memory".to_string(),
+            content_sha256,
+            policy_version: permit.policy_version(),
+            explicit_forget: permit.explicit_forget(),
+            deleted_at: now,
+            reason: reason.to_string(),
+        })
+    }
+
+    /// Restore a tombstoned record during its grace period.
+    pub fn restore_tombstoned(&self, id: RecordId, now: DateTime<Utc>) -> Result<()> {
+        let actor_json = serde_json::to_string(&Actor::Clara)?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing =
+            get_record_in_conn(&tx, id)?.ok_or_else(|| MemoryError::NotFound(id.to_string()))?;
+        if existing.tombstoned_at.is_none() {
+            return Err(MemoryError::Validation(format!(
+                "record {id} is not tombstoned"
+            )));
+        }
+        tx.execute(
+            "UPDATE memory_records SET tombstoned_at = NULL, purge_after = NULL WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO memory_audit (memory_id, action, actor_json, before_content, after_content, reason, recorded_at)
+             VALUES (?1, 'restore', ?2, NULL, NULL, 'restored from tombstone', ?3)",
+            params![id.to_string(), actor_json, now.to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Permanently purge tombstoned records whose `purge_after <= now` and are authorized by `permit`.
+    pub fn purge_expired_tombstones(
+        &self,
+        permit: &DeletionPermit,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<DeletionManifestEntry>> {
+        let actor_json = serde_json::to_string(&Actor::Clara)?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!(
+            "SELECT {RECORD_SELECT_COLS}
+             FROM memory_records
+             WHERE tombstoned_at IS NOT NULL AND purge_after IS NOT NULL"
+        );
+        let candidates: Vec<MemoryRecord> = {
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map([], row_to_record)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        let mut purged_entries = Vec::new();
+        let mut purged_ids = Vec::new();
+        let mut purged_vkeys = Vec::new();
+
+        for rec in candidates {
+            let Some(purge_after) = rec.purge_after else {
+                continue;
+            };
+            if purge_after > now {
+                continue;
+            }
+            let id_str = rec.id.to_string();
+            if !permit.contains_record(&id_str) {
+                continue;
+            }
+            ensure_not_pinned_without_forget(
+                &rec,
+                permit,
+                &Actor::Clara,
+                "purge pinned record without explicit forget permit",
+            )?;
+            let vkey: Option<i64> = tx
+                .query_row(
+                    "SELECT vector_key FROM vector_mappings WHERE memory_id = ?1",
+                    params![id_str],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(vk) = vkey {
+                purged_vkeys.push(vk);
+            }
+            let content_sha256 = sha256_hex(rec.content.as_bytes());
+            tx.execute("DELETE FROM memory_records WHERE id = ?1", params![id_str])?;
+            tx.execute(
+                "INSERT INTO memory_audit (memory_id, action, actor_json, before_content, after_content, reason, recorded_at)
+                 VALUES (?1, 'purge', ?2, NULL, NULL, 'tombstone grace period expired', ?3)",
+                params![id_str, actor_json, now.to_rfc3339()],
+            )?;
+            purged_ids.push(rec.id);
+            purged_entries.push(DeletionManifestEntry {
+                record_id: id_str,
+                store_kind: "memory".to_string(),
+                content_sha256,
+                policy_version: permit.policy_version(),
+                explicit_forget: permit.explicit_forget(),
+                deleted_at: now,
+                reason: "tombstone grace period expired".to_string(),
+            });
+        }
+        tx.commit()?;
+        drop(conn);
+
+        if !purged_vkeys.is_empty() {
+            let vectors = self
+                .vectors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for vk in purged_vkeys {
+                #[allow(clippy::cast_sign_loss)]
+                vectors.remove(vk as u64)?;
+            }
+        }
+        if !purged_ids.is_empty() {
+            let mut graph = self
+                .graph
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for id in purged_ids {
+                graph.remove_node(id);
+            }
+        }
+
+        Ok(purged_entries)
+    }
+
+    /// Explicitly forget a memory record (requires `permit.explicit_forget()`), removing it from
+    /// `SQLite`, `USearch`, and `petgraph`, scrubbing any retained content from `memory_audit`,
+    /// and recording a content-free audit row.
+    pub fn forget_record(
+        &self,
+        id: RecordId,
+        permit: &DeletionPermit,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<DeletionManifestEntry> {
+        if !permit.explicit_forget() {
+            return Err(MemoryError::PolicyViolation(
+                "forget_record requires an explicit_forget DeletionPermit".to_string(),
+            ));
+        }
+        if !permit.contains_record(&id.to_string()) {
+            return Err(MemoryError::PolicyViolation(format!(
+                "deletion permit {} does not authorize record {id}",
+                permit.permit_id()
+            )));
+        }
+        let actor_json = serde_json::to_string(&Actor::User)?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing =
+            get_record_in_conn(&tx, id)?.ok_or_else(|| MemoryError::NotFound(id.to_string()))?;
+        let content_sha256 = sha256_hex(existing.content.as_bytes());
+        let id_str = id.to_string();
+
+        let vkey: Option<i64> = tx
+            .query_row(
+                "SELECT vector_key FROM vector_mappings WHERE memory_id = ?1",
+                params![id_str],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.execute("DELETE FROM memory_records WHERE id = ?1", params![id_str])?;
+        tx.execute(
+            "UPDATE memory_audit SET before_content = NULL, after_content = NULL WHERE memory_id = ?1",
+            params![id_str],
+        )?;
+        tx.execute(
+            "INSERT INTO memory_audit (memory_id, action, actor_json, before_content, after_content, reason, recorded_at)
+             VALUES (?1, 'forget', ?2, NULL, NULL, ?3, ?4)",
+            params![id_str, actor_json, reason, now.to_rfc3339()],
+        )?;
+        tx.commit()?;
+        drop(conn);
+
+        if let Some(vk) = vkey {
+            #[allow(clippy::cast_sign_loss)]
+            self.vectors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(vk as u64)?;
+        }
+        self.graph
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_node(id);
+
+        Ok(DeletionManifestEntry {
+            record_id: id_str,
+            store_kind: "memory".to_string(),
+            content_sha256,
+            policy_version: permit.policy_version(),
+            explicit_forget: true,
+            deleted_at: now,
+            reason: reason.to_string(),
+        })
+    }
+
+    /// Re-apply a deletion manifest (e.g. after restoring an older snapshot/backup) so deleted
+    /// or forgotten records do not resurrect.
+    pub fn apply_deletion_manifest(
+        &self,
+        entries: &[DeletionManifestEntry],
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let actor_json = serde_json::to_string(&Actor::System)?;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut applied = 0usize;
+        let mut removed_vkeys = Vec::new();
+        let mut removed_ids = Vec::new();
+
+        for entry in entries {
+            let exists: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM memory_records WHERE id = ?1",
+                    params![entry.record_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                continue;
+            }
+            let vkey: Option<i64> = tx
+                .query_row(
+                    "SELECT vector_key FROM vector_mappings WHERE memory_id = ?1",
+                    params![entry.record_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(vk) = vkey {
+                removed_vkeys.push(vk);
+            }
+            tx.execute(
+                "DELETE FROM memory_records WHERE id = ?1",
+                params![entry.record_id],
+            )?;
+            if entry.explicit_forget {
+                tx.execute(
+                    "UPDATE memory_audit SET before_content = NULL, after_content = NULL WHERE memory_id = ?1",
+                    params![entry.record_id],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO memory_audit (memory_id, action, actor_json, before_content, after_content, reason, recorded_at)
+                 VALUES (?1, 'manifest_delete', ?2, NULL, NULL, ?3, ?4)",
+                params![
+                    entry.record_id,
+                    actor_json,
+                    entry.reason,
+                    now.to_rfc3339()
+                ],
+            )?;
+            if let Ok(uuid) = Uuid::parse_str(&entry.record_id) {
+                removed_ids.push(RecordId(uuid));
+            }
+            applied += 1;
+        }
+        tx.commit()?;
+        drop(conn);
+
+        if !removed_vkeys.is_empty() {
+            let vectors = self
+                .vectors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for vk in removed_vkeys {
+                #[allow(clippy::cast_sign_loss)]
+                vectors.remove(vk as u64)?;
+            }
+        }
+        if !removed_ids.is_empty() {
+            let mut graph = self
+                .graph
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for id in removed_ids {
+                graph.remove_node(id);
+            }
+        }
+
+        Ok(applied)
+    }
+
+    /// Backfill LZ4 `payload_blob`, `uncompressed_bytes`, and `compressed_bytes` for legacy rows
+    /// where `payload_blob IS NULL`.
+    pub fn backfill_compressed_payloads(&self, batch_size: usize) -> Result<usize> {
+        if batch_size == 0 {
+            return Ok(0);
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, content FROM memory_records WHERE payload_blob IS NULL LIMIT ?1",
+            )?;
+            let mapped = stmt.query_map(params![batch_size], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut updated = 0usize;
+        for (id_str, content) in rows {
+            let uuid = Uuid::parse_str(&id_str)
+                .map_err(|e| MemoryError::NotFound(format!("invalid uuid '{id_str}': {e}")))?;
+            let id = RecordId(uuid);
+            let (payload_blob, codec_metrics) = clara_core::encode_utf8(&content, id, 0)?;
+            let uncompressed_bytes =
+                i64::try_from(codec_metrics.uncompressed_bytes).unwrap_or(i64::MAX);
+            let compressed_bytes = i64::try_from(codec_metrics.encoded_bytes).unwrap_or(i64::MAX);
+            tx.execute(
+                "UPDATE memory_records
+                 SET payload_blob = ?1, uncompressed_bytes = ?2, compressed_bytes = ?3
+                 WHERE id = ?4",
+                params![payload_blob, uncompressed_bytes, compressed_bytes, id_str],
+            )?;
+            updated += 1;
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Return `(total_records, total_uncompressed_bytes, total_compressed_bytes, pinned_count)`.
+    pub fn storage_stats(&self) -> Result<(usize, u64, u64, usize)> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (total_records, total_uncompressed, total_compressed, pinned_count): (
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = conn.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(uncompressed_bytes), 0),
+                    COALESCE(SUM(compressed_bytes), 0),
+                    COALESCE(SUM(CASE WHEN pinned != 0 THEN 1 ELSE 0 END), 0)
+             FROM memory_records",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        Ok((
+            usize::try_from(total_records).unwrap_or(0),
+            u64::try_from(total_uncompressed).unwrap_or(0),
+            u64::try_from(total_compressed).unwrap_or(0),
+            usize::try_from(pinned_count).unwrap_or(0),
+        ))
     }
 
     /// Add a durable relationship edge in `SQLite` and `petgraph` (idempotent per `(from, to, kind)`).
@@ -853,6 +1535,47 @@ impl MemoryEngine {
         Ok(hits)
     }
 
+    /// Semantic + graph retrieval with bounded emotional salience/congruence re-ranking.
+    ///
+    /// Adds a bounded bonus (`<= 0.12` total) based on record emotional salience and
+    /// congruence with `affective`, while never overriding `AccessClass` filtering or
+    /// `VerificationStatus::Verified` precedence.
+    pub fn search_semantic_affective(
+        &self,
+        query: &str,
+        limit: usize,
+        max_access: AccessClass,
+        include_superseded: bool,
+        at_time: Option<DateTime<Utc>>,
+        affective: Option<&clara_core::AffectiveState>,
+    ) -> Result<Vec<MemorySearchHit>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let candidate_limit = limit.saturating_mul(4).max(16);
+        let mut hits = self.search_semantic(
+            query,
+            candidate_limit,
+            max_access,
+            include_superseded,
+            at_time,
+        )?;
+        for hit in &mut hits {
+            hit.score += affective_score_bonus(&hit.record, affective);
+        }
+        hits.sort_by(|a, b| {
+            let a_verified = a.record.verification_status == VerificationStatus::Verified;
+            let b_verified = b.record.verification_status == VerificationStatus::Verified;
+            b_verified.cmp(&a_verified).then_with(|| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
     /// Return a reference to the active [`EmbeddingProvider`].
     #[must_use]
     pub fn embedder(&self) -> &Arc<dyn EmbeddingProvider> {
@@ -901,10 +1624,13 @@ impl MemoryEngine {
         });
 
         for rec in &ordered {
-            if matches!(
-                rec.verification_status,
-                VerificationStatus::Superseded | VerificationStatus::Retracted
-            ) {
+            if rec.tombstoned_at.is_some()
+                || rec.pinned
+                || matches!(
+                    rec.verification_status,
+                    VerificationStatus::Superseded | VerificationStatus::Retracted
+                )
+            {
                 continue;
             }
             let key = (
@@ -950,16 +1676,20 @@ impl MemoryEngine {
             [],
         )?;
 
-        let vectors = self
-            .vectors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for vkey in pruned_keys {
-            if let Ok(key_u64) = u64::try_from(vkey) {
-                vectors.remove(key_u64)?;
+        tx.commit()?;
+        drop(conn);
+
+        if !pruned_keys.is_empty() {
+            let vectors = self
+                .vectors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for vkey in pruned_keys {
+                if let Ok(key_u64) = u64::try_from(vkey) {
+                    vectors.remove(key_u64)?;
+                }
             }
         }
-        tx.commit()?;
         Ok(CompactionReport {
             scanned,
             deduplicated,
@@ -992,12 +1722,7 @@ impl MemoryEngine {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let sql = format!(
-                    "SELECT mr.id, mr.memory_class, mr.content, mr.subject_key, mr.actor_json,
-                            mr.source_provenance, mr.untrusted_source, mr.observed_at,
-                            mr.valid_from, mr.valid_until, mr.confidence, mr.verification_status,
-                            mr.access_class, mr.revision, mr.superseded_by, mr.embedding_version,
-                            mr.project_id, mr.event_id, mr.idempotency_key, mr.schema_version,
-                            vm.vector_key
+                    "SELECT {RECORD_SELECT_MR_COLS}, vm.vector_key
                      FROM vector_mappings vm
                      JOIN memory_records mr ON mr.id = vm.memory_id
                      WHERE vm.vector_key IN ({placeholders})"
@@ -1006,7 +1731,7 @@ impl MemoryEngine {
                 #[allow(clippy::cast_possible_wrap)]
                 let params_vec: Vec<i64> = chunk.iter().map(|&(vk, _)| vk as i64).collect();
                 let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
-                    let vkey_i64: i64 = r.get(20)?;
+                    let vkey_i64: i64 = r.get(30)?;
                     let rec = row_to_record(r)?;
                     #[allow(clippy::cast_sign_loss)]
                     Ok((vkey_i64 as u64, rec))
@@ -1028,6 +1753,9 @@ impl MemoryEngine {
             let Some(rec) = records_by_vkey.get(&vkey).cloned() else {
                 continue;
             };
+            if rec.tombstoned_at.is_some() {
+                continue;
+            }
             if rec.access_class > max_access {
                 continue;
             }
@@ -1138,6 +1866,16 @@ impl MemoryEngine {
             .collect::<Vec<_>>()
             .join("\n");
 
+        let has_untrusted = working.iter().any(|r| r.untrusted_source);
+        let has_unverified = working.iter().any(|r| {
+            r.untrusted_source || r.verification_status == VerificationStatus::Unverified
+        });
+        let verification_status = if has_unverified {
+            VerificationStatus::Unverified
+        } else {
+            VerificationStatus::Verified
+        };
+
         let now = Utc::now();
         let summary = self.write_record(NewMemory {
             memory_class: MemoryClass::ReflectiveProject,
@@ -1148,12 +1886,12 @@ impl MemoryEngine {
             subject_key: None,
             actor: Actor::Clara,
             source_provenance: "memory_consolidation".to_string(),
-            untrusted_source: false,
+            untrusted_source: has_untrusted,
             observed_at: now,
             valid_from: None,
             valid_until: None,
             confidence: 0.85,
-            verification_status: VerificationStatus::Verified,
+            verification_status,
             access_class: max_access,
             project_id,
             event_id: None,
@@ -1188,7 +1926,9 @@ impl MemoryEngine {
         let mut stmt = conn.prepare(
             "SELECT subject_key, GROUP_CONCAT(id, ',')
              FROM memory_records
-             WHERE subject_key IS NOT NULL AND verification_status IN ('verified', 'disputed', 'unverified')
+             WHERE subject_key IS NOT NULL
+               AND verification_status IN ('verified', 'disputed', 'unverified')
+               AND tombstoned_at IS NULL
              GROUP BY subject_key
              HAVING COUNT(*) > 1
              LIMIT ?1",
@@ -1275,28 +2015,26 @@ impl MemoryEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let rows = if let Some(c) = class {
-            let mut stmt = conn.prepare(
-                "SELECT id, memory_class, content, subject_key, actor_json, source_provenance,
-                        untrusted_source, observed_at, valid_from, valid_until, confidence,
-                        verification_status, access_class, revision, superseded_by, embedding_version,
-                        project_id, event_id, idempotency_key
+            let sql = format!(
+                "SELECT {RECORD_SELECT_COLS}
                  FROM memory_records
                  WHERE memory_class = ?1
                    AND verification_status NOT IN ('superseded', 'retracted')
-                 ORDER BY observed_at DESC, id DESC",
-            )?;
+                   AND tombstoned_at IS NULL
+                 ORDER BY observed_at DESC, id DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let mapped = stmt.query_map(params![c.as_str()], row_to_record)?;
             collect_recent_rows(mapped, max_access, effective_time, limit)?
         } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, memory_class, content, subject_key, actor_json, source_provenance,
-                        untrusted_source, observed_at, valid_from, valid_until, confidence,
-                        verification_status, access_class, revision, superseded_by, embedding_version,
-                        project_id, event_id, idempotency_key
+            let sql = format!(
+                "SELECT {RECORD_SELECT_COLS}
                  FROM memory_records
                  WHERE verification_status NOT IN ('superseded', 'retracted')
-                 ORDER BY observed_at DESC, id DESC",
-            )?;
+                   AND tombstoned_at IS NULL
+                 ORDER BY observed_at DESC, id DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let mapped = stmt.query_map([], row_to_record)?;
             collect_recent_rows(mapped, max_access, effective_time, limit)?
         };
@@ -1315,15 +2053,14 @@ impl MemoryEngine {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = conn.prepare(
-            "SELECT id, memory_class, content, subject_key, actor_json, source_provenance,
-                    untrusted_source, observed_at, valid_from, valid_until, confidence,
-                    verification_status, access_class, revision, superseded_by, embedding_version,
-                    project_id, event_id, idempotency_key
+        let sql = format!(
+            "SELECT {RECORD_SELECT_COLS}
              FROM memory_records
              WHERE subject_key = ?1
-             ORDER BY observed_at DESC, id DESC",
-        )?;
+               AND tombstoned_at IS NULL
+             ORDER BY observed_at DESC, id DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![subject_key], row_to_record)?;
         let mut results = Vec::new();
         for row in rows {
@@ -1628,13 +2365,19 @@ fn parse_consolidated_item_count(content: &str) -> Option<usize> {
         .ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_or_get_idempotent_in_tx(
     tx: &rusqlite::Transaction<'_>,
     input: NewMemory,
     actor_json: &str,
     emb_ver: String,
+    source_id: Option<String>,
+    source_revision: u64,
+    source_hash: Option<String>,
+    affective_tags: (f64, f64, String),
     now: DateTime<Utc>,
 ) -> Result<(MemoryRecord, Option<i64>)> {
+    let (affective_valence, affective_arousal, emotion_label) = affective_tags;
     if let Some(ref key) = input.idempotency_key {
         let existing: Option<String> = tx
             .query_row(
@@ -1653,13 +2396,29 @@ fn write_or_get_idempotent_in_tx(
     }
 
     let id = RecordId::new();
+    let (payload_blob, codec_metrics) = clara_core::encode_utf8(&input.content, id, 0)?;
+    let uncompressed_bytes = i64::try_from(codec_metrics.uncompressed_bytes).unwrap_or(i64::MAX);
+    let compressed_bytes = i64::try_from(codec_metrics.encoded_bytes).unwrap_or(i64::MAX);
+    let source_rev_i64 = i64::try_from(source_revision.max(1)).unwrap_or(i64::MAX);
+
     tx.execute(
         "INSERT INTO memory_records (
             id, memory_class, content, subject_key, actor_json, source_provenance,
             untrusted_source, observed_at, valid_from, valid_until, confidence,
             verification_status, access_class, revision, superseded_by, embedding_version,
-            project_id, event_id, idempotency_key
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, ?15, ?16, ?17, ?18)",
+            project_id, event_id, idempotency_key, schema_version,
+            payload_blob, source_id, source_revision, source_hash,
+            pinned, tombstoned_at, purge_after, uncompressed_bytes, compressed_bytes,
+            affective_valence, affective_arousal, emotion_label
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, NULL, ?15,
+            ?16, ?17, ?18, ?19,
+            ?20, ?21, ?22, ?23,
+            0, NULL, NULL, ?24, ?25,
+            ?26, ?27, ?28
+        )",
         params![
             id.to_string(),
             input.memory_class.as_str(),
@@ -1679,6 +2438,16 @@ fn write_or_get_idempotent_in_tx(
             input.project_id.map(|p| p.to_string()),
             input.event_id.map(|e| e.to_string()),
             input.idempotency_key,
+            MEMORY_SCHEMA_VERSION,
+            payload_blob,
+            source_id,
+            source_rev_i64,
+            source_hash,
+            uncompressed_bytes,
+            compressed_bytes,
+            affective_valence,
+            affective_arousal,
+            emotion_label.as_str(),
         ],
     )?;
     tx.execute(
@@ -1697,17 +2466,41 @@ fn write_or_get_idempotent_in_tx(
             now.to_rfc3339(),
         ],
     )?;
-    Ok((build_memory_record(id, input, emb_ver), Some(vkey)))
+    Ok((
+        build_memory_record(
+            id,
+            input,
+            emb_ver,
+            source_id,
+            source_revision.max(1),
+            source_hash,
+            (affective_valence, affective_arousal, emotion_label),
+        ),
+        Some(vkey),
+    ))
+}
+
+fn ensure_not_pinned_without_forget(
+    record: &MemoryRecord,
+    permit: &DeletionPermit,
+    actor: &Actor,
+    action: &str,
+) -> Result<()> {
+    if record.pinned && !permit.explicit_forget() {
+        return Err(clara_core::ClaraError::PermissionDenied {
+            actor: actor.to_string(),
+            action: action.to_string(),
+            record_id: record.id.to_string(),
+            ownership: record.access_class.as_str().to_string(),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn get_record_in_conn(conn: &Connection, id: RecordId) -> Result<Option<MemoryRecord>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, memory_class, content, subject_key, actor_json, source_provenance,
-                untrusted_source, observed_at, valid_from, valid_until, confidence,
-                verification_status, access_class, revision, superseded_by, embedding_version,
-                project_id, event_id, idempotency_key
-         FROM memory_records WHERE id = ?1",
-    )?;
+    let sql = format!("SELECT {RECORD_SELECT_COLS} FROM memory_records WHERE id = ?1");
+    let mut stmt = conn.prepare(&sql)?;
     let rec = stmt
         .query_row(params![id.to_string()], row_to_record)
         .optional()?;
@@ -1719,22 +2512,21 @@ fn list_unconsolidated_working_in_conn(
     max_items: usize,
     project_id: Option<RecordId>,
 ) -> Result<Vec<MemoryRecord>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, memory_class, content, subject_key, actor_json, source_provenance,
-                untrusted_source, observed_at, valid_from, valid_until, confidence,
-                verification_status, access_class, revision, superseded_by, embedding_version,
-                project_id, event_id, idempotency_key
+    let sql = format!(
+        "SELECT {RECORD_SELECT_COLS}
          FROM memory_records
          WHERE memory_class = 'working'
            AND (?1 IS NULL OR project_id = ?1)
            AND verification_status NOT IN ('superseded', 'retracted')
+           AND tombstoned_at IS NULL
            AND NOT EXISTS (
                SELECT 1 FROM memory_edges e
                WHERE e.to_id = memory_records.id AND e.kind = 'derived_from'
            )
          ORDER BY observed_at ASC, id ASC
-         LIMIT ?2",
-    )?;
+         LIMIT ?2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let pid_str = project_id.map(|p| p.to_string());
     let rows = stmt.query_map(params![pid_str, max_items], row_to_record)?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -1821,15 +2613,13 @@ fn list_all_records_in_conn(conn: &Connection) -> Result<Vec<MemoryRecord>> {
     const BATCH_SIZE: usize = 5000;
     let mut all = Vec::new();
     let mut offset = 0usize;
-    let mut stmt = conn.prepare(
-        "SELECT id, memory_class, content, subject_key, actor_json, source_provenance,
-                untrusted_source, observed_at, valid_from, valid_until, confidence,
-                verification_status, access_class, revision, superseded_by, embedding_version,
-                project_id, event_id, idempotency_key
+    let sql = format!(
+        "SELECT {RECORD_SELECT_COLS}
          FROM memory_records
          ORDER BY observed_at ASC, id ASC
-         LIMIT ?1 OFFSET ?2",
-    )?;
+         LIMIT ?1 OFFSET ?2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     loop {
         let rows = stmt.query_map(params![BATCH_SIZE, offset], row_to_record)?;
         let batch = rows.collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1843,7 +2633,59 @@ fn list_all_records_in_conn(conn: &Connection) -> Result<Vec<MemoryRecord>> {
     Ok(all)
 }
 
-fn build_memory_record(id: RecordId, input: NewMemory, embedding_version: String) -> MemoryRecord {
+fn affective_score_bonus(
+    rec: &MemoryRecord,
+    affective: Option<&clara_core::AffectiveState>,
+) -> f32 {
+    let val = if rec.affective_valence.is_finite() {
+        rec.affective_valence.clamp(-1.0, 1.0)
+    } else {
+        0.15
+    };
+    let aro = if rec.affective_arousal.is_finite() {
+        rec.affective_arousal.clamp(0.0, 1.0)
+    } else {
+        0.30
+    };
+    let rec_salience = (0.55 * val.abs() + 0.45 * aro).clamp(0.0, 1.0);
+
+    let bonus = match affective {
+        Some(state) => {
+            let mut clamped = *state;
+            clamped.clamp_in_place();
+            let valence_sim = (1.0 - (val - clamped.valence).abs() / 2.0).clamp(0.0, 1.0);
+            let arousal_sim = (1.0 - (aro - clamped.arousal).abs()).clamp(0.0, 1.0);
+            let label_match = if rec.emotion_label == clamped.label().as_str() {
+                1.0
+            } else {
+                0.0
+            };
+            let congruence =
+                (0.45 * valence_sim + 0.35 * arousal_sim + 0.20 * label_match).clamp(0.0, 1.0);
+            0.04 * rec_salience + 0.08 * congruence
+        }
+        None => 0.06 * rec_salience,
+    };
+
+    if bonus.is_finite() {
+        #[allow(clippy::cast_possible_truncation)]
+        let bounded = bonus.clamp(0.0, 0.12) as f32;
+        bounded
+    } else {
+        0.0
+    }
+}
+
+fn build_memory_record(
+    id: RecordId,
+    input: NewMemory,
+    embedding_version: String,
+    source_id: Option<String>,
+    source_revision: u64,
+    source_hash: Option<String>,
+    affective_tags: (f64, f64, String),
+) -> MemoryRecord {
+    let (affective_valence, affective_arousal, emotion_label) = affective_tags;
     MemoryRecord {
         schema_version: MEMORY_SCHEMA_VERSION,
         id,
@@ -1865,12 +2707,51 @@ fn build_memory_record(id: RecordId, input: NewMemory, embedding_version: String
         project_id: input.project_id,
         event_id: input.event_id,
         idempotency_key: input.idempotency_key,
+        source_id,
+        source_revision,
+        source_hash,
+        pinned: false,
+        tombstoned_at: None,
+        purge_after: None,
+        affective_valence,
+        affective_arousal,
+        emotion_label,
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn decode_record_content(
+    id: RecordId,
+    payload_blob: Option<&[u8]>,
+    legacy_content: String,
+) -> rusqlite::Result<String> {
+    if let Some(blob) = payload_blob {
+        let (text, _, _) = clara_core::decode_utf8(blob, Some(id), None).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                20,
+                rusqlite::types::Type::Blob,
+                Box::new(e),
+            )
+        })?;
+        Ok(text)
+    } else {
+        Ok(legacy_content)
     }
 }
 
 fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
     let id_str: String = r.get(0)?;
     let class_str: String = r.get(1)?;
+    let legacy_content: String = r.get(2)?;
     let actor_json: String = r.get(4)?;
     let untrusted_i: i32 = r.get(6)?;
     let obs_str: String = r.get(7)?;
@@ -1882,6 +2763,18 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
     let sup_str: Option<String> = r.get(14)?;
     let proj_str: Option<String> = r.get(16)?;
     let ev_str: Option<String> = r.get(17)?;
+    let payload_blob: Option<Vec<u8>> = r.get(20)?;
+    let source_id: Option<String> = r.get(21)?;
+    let source_rev_i: i64 = r.get::<_, i64>(22).unwrap_or(1);
+    let source_hash: Option<String> = r.get(23)?;
+    let pinned_i: i32 = r.get::<_, i32>(24).unwrap_or(0);
+    let tombstoned_str: Option<String> = r.get(25)?;
+    let purge_after_str: Option<String> = r.get(26)?;
+    let affective_valence: f64 = r.get::<_, f64>(27).unwrap_or(0.15);
+    let affective_arousal: f64 = r.get::<_, f64>(28).unwrap_or(0.30);
+    let emotion_label: String = r
+        .get::<_, String>(29)
+        .unwrap_or_else(|_| "calm".to_string());
 
     let parse_dt = |col: usize, s: &str| -> rusqlite::Result<DateTime<Utc>> {
         DateTime::parse_from_rfc3339(s)
@@ -1907,12 +2800,15 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
         )
     };
 
+    let id = parse_id(0, &id_str)?;
+    let content = decode_record_content(id, payload_blob.as_deref(), legacy_content)?;
+
     Ok(MemoryRecord {
         schema_version: r.get::<_, u32>(19).unwrap_or(MEMORY_SCHEMA_VERSION),
-        id: parse_id(0, &id_str)?,
+        id,
         memory_class: MemoryClass::from_db_str(&class_str)
             .ok_or_else(|| from_db_err(1, "memory_class", &class_str))?,
-        content: r.get(2)?,
+        content,
         subject_key: r.get(3)?,
         actor: serde_json::from_str(&actor_json).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
@@ -1939,6 +2835,21 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
         project_id: proj_str.as_deref().map(|s| parse_id(16, s)).transpose()?,
         event_id: ev_str.as_deref().map(|s| parse_id(17, s)).transpose()?,
         idempotency_key: r.get(18)?,
+        source_id,
+        source_revision: u64::try_from(source_rev_i.max(1)).unwrap_or(1),
+        source_hash,
+        pinned: pinned_i != 0,
+        tombstoned_at: tombstoned_str
+            .as_deref()
+            .map(|s| parse_dt(25, s))
+            .transpose()?,
+        purge_after: purge_after_str
+            .as_deref()
+            .map(|s| parse_dt(26, s))
+            .transpose()?,
+        affective_valence,
+        affective_arousal,
+        emotion_label,
     })
 }
 
@@ -1953,6 +2864,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn write_search_correct_supersede_delete_and_reindex() {
         let tmp = TempDir::new().unwrap();
         let db = tmp.path().join("memory.sqlite3");
@@ -2026,7 +2938,7 @@ mod tests {
                 r1.id,
                 NewMemory {
                     memory_class: MemoryClass::Semantic,
-                    content: "Clara enforces pure Rust systems and Dreadnought inference.".into(),
+                    content: "Clara enforces pure Rust systems and Infer inference.".into(),
                     subject_key: Some("runtime_policy".into()),
                     actor: Actor::Clara,
                     source_provenance: "amendment_003".into(),
@@ -2059,9 +2971,10 @@ mod tests {
         assert!(restored.integrity_check().unwrap());
         assert_eq!(restored.vector_count(), 2);
 
-        // 5. Deletion propagates to SQLite & USearch
+        // 5. Deletion propagates to SQLite & USearch (gated by DeletionPermit)
+        let permit = issue_test_retention_permit(&[r2.id.to_string()], r2.content.len() as u64, now);
         engine
-            .delete_record(r2.id, &Actor::User, "user removal")
+            .delete_record(r2.id, &permit, &Actor::User, "user removal")
             .unwrap();
         assert!(engine.get_record(r2.id).unwrap().is_none());
         assert_eq!(engine.vector_count(), 1);
@@ -3001,5 +3914,765 @@ mod tests {
         let engine = MemoryEngine::open(&db_path, embedder).unwrap();
         assert_eq!(engine.vector_count(), 2);
         assert!(vec_path.exists());
+    }
+
+    fn issue_test_retention_permit(
+        record_ids: &[String],
+        bytes_per_record: u64,
+        now: DateTime<Utc>,
+    ) -> DeletionPermit {
+        use clara_governor::{
+            AutonomyGovernor, DeletionPlan, DeletionPlanItem, GovernorStore, RetentionPolicy,
+        };
+        let store = Arc::new(GovernorStore::open_in_memory().unwrap());
+        let gov = AutonomyGovernor::new(store);
+        let policy = RetentionPolicy {
+            enabled: true,
+            policy_version: 1,
+            eligible_classes: vec!["memory".to_string()],
+            min_age_secs: 0,
+            recent_turns_protected: 0,
+            max_records_per_sweep: 100,
+            max_uncompressed_bytes_per_sweep: 10_000_000,
+            max_fraction_bps_per_sweep: 10_000,
+            max_uncompressed_bytes_per_24h: 10_000_000,
+            allow_pinned: true,
+            grace_period_secs: 60,
+            storage_high_water_bytes: 0,
+        };
+        let active = gov
+            .set_retention_policy(policy, None, "David", now)
+            .unwrap();
+        let items: Vec<DeletionPlanItem> = record_ids
+            .iter()
+            .map(|id| DeletionPlanItem {
+                record_id: id.clone(),
+                store_kind: "memory".to_string(),
+                revision: 1,
+                uncompressed_bytes: bytes_per_record.max(1),
+                content_sha256: sha256_hex(id.as_bytes()),
+                pinned: false,
+                age_secs: 120,
+                dependencies: Vec::new(),
+            })
+            .collect();
+        let total_uncompressed_bytes = items.iter().map(|i| i.uncompressed_bytes).sum();
+        let plan = DeletionPlan {
+            plan_id: format!("plan-{}", Uuid::now_v7()),
+            policy_version: active.policy_version,
+            eligible_snapshot_count: 100,
+            items,
+            excluded_ids: Vec::new(),
+            total_uncompressed_bytes,
+            reason: "test retention".to_string(),
+            explicit_forget: false,
+            created_at: now,
+        };
+        gov.authorize_retention_plan(&plan, now).unwrap()
+    }
+
+    fn issue_test_forget_permit(
+        record_id: &str,
+        bytes: u64,
+        now: DateTime<Utc>,
+    ) -> DeletionPermit {
+        use clara_governor::store::NewApprovalRequest;
+        use clara_governor::{
+            ApprovalCategory, AutonomyGovernor, DeletionPlan, DeletionPlanItem,
+            ExplicitUserGrant, GovernorStore,
+        };
+        let store = Arc::new(GovernorStore::open_in_memory().unwrap());
+        let gov = AutonomyGovernor::new(store);
+        let item_hash = sha256_hex(record_id.as_bytes());
+        let approval = gov
+            .store()
+            .request_approval_dedup(
+                &NewApprovalRequest {
+                    categories: vec![ApprovalCategory::Delete],
+                    action_kind: "explicit_forget".to_string(),
+                    target_id: record_id.to_string(),
+                    target_hash: item_hash.clone(),
+                    service_or_payee: None,
+                    purpose: "forget memory record".to_string(),
+                    currency: None,
+                    max_amount: None,
+                    valid_until: None,
+                    recurring: false,
+                    one_time: true,
+                    proposed_effects: vec![format!("forget record {record_id}")],
+                },
+                now,
+            )
+            .unwrap();
+        let approved = gov
+            .decide_approval(&approval.id, true, "David", now)
+            .unwrap();
+        let grant = ExplicitUserGrant {
+            approval_id: approved.id,
+            target_id: Some(record_id.to_string()),
+            target_hash: Some(item_hash.clone()),
+            idempotency_key: format!("forget-{record_id}"),
+            reserve_amount: 0.0,
+        };
+        let plan = DeletionPlan {
+            plan_id: format!("forget-plan-{}", Uuid::now_v7()),
+            policy_version: 1,
+            eligible_snapshot_count: 10,
+            items: vec![DeletionPlanItem {
+                record_id: record_id.to_string(),
+                store_kind: "memory".to_string(),
+                revision: 1,
+                uncompressed_bytes: bytes.max(1),
+                content_sha256: item_hash,
+                pinned: false,
+                age_secs: 0,
+                dependencies: Vec::new(),
+            }],
+            excluded_ids: Vec::new(),
+            total_uncompressed_bytes: bytes.max(1),
+            reason: "explicit user forget".to_string(),
+            explicit_forget: true,
+            created_at: now,
+        };
+        gov.authorize_explicit_forget(&plan, &grant, now).unwrap()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn schema_migration_backfill_and_lz4_roundtrip() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("legacy.sqlite3");
+        let now = Utc::now();
+        let legacy_id = RecordId::new();
+
+        // Create a legacy-schema DB without the new columns.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE memory_records (
+                    id TEXT PRIMARY KEY,
+                    memory_class TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    subject_key TEXT,
+                    actor_json TEXT NOT NULL,
+                    source_provenance TEXT NOT NULL,
+                    untrusted_source INTEGER NOT NULL DEFAULT 0,
+                    observed_at TEXT NOT NULL,
+                    valid_from TEXT,
+                    valid_until TEXT,
+                    confidence REAL NOT NULL,
+                    verification_status TEXT NOT NULL,
+                    access_class TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    superseded_by TEXT,
+                    embedding_version TEXT NOT NULL,
+                    project_id TEXT,
+                    event_id TEXT,
+                    idempotency_key TEXT UNIQUE
+                );
+                CREATE TABLE vector_mappings (
+                    vector_key INTEGER PRIMARY KEY AUTOINCREMENT,
+                    memory_id TEXT NOT NULL UNIQUE REFERENCES memory_records(id) ON DELETE CASCADE
+                );
+                CREATE TABLE memory_edges (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    from_id TEXT NOT NULL REFERENCES memory_records(id) ON DELETE CASCADE,
+                    to_id TEXT NOT NULL REFERENCES memory_records(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE memory_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    memory_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    actor_json TEXT NOT NULL,
+                    before_content TEXT,
+                    after_content TEXT,
+                    reason TEXT,
+                    recorded_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            let actor_json = serde_json::to_string(&Actor::User).unwrap();
+            conn.execute(
+                "INSERT INTO memory_records (
+                    id, memory_class, content, subject_key, actor_json, source_provenance,
+                    untrusted_source, observed_at, confidence, verification_status, access_class,
+                    revision, embedding_version
+                ) VALUES (?1, 'semantic', 'Legacy uncompressed fact', 'legacy:key', ?2, 'legacy', 0, ?3, 0.9, 'verified', 'internal', 1, 'lex-v1')",
+                params![legacy_id.to_string(), actor_json, now.to_rfc3339()],
+            )
+            .unwrap();
+        }
+
+        let engine = MemoryEngine::open(&db_path, test_embedder()).unwrap();
+
+        // Verify schema_migrations and PRAGMA user_version.
+        {
+            let conn = engine.conn.lock().unwrap();
+            let user_ver: u32 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(user_ver, MEMORY_DB_USER_VERSION);
+            let mig_count: usize = conn
+                .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mig_count, 3);
+        }
+
+        // Legacy row still readable via fallback when payload_blob IS NULL.
+        let legacy_rec = engine.get_record(legacy_id).unwrap().unwrap();
+        assert_eq!(legacy_rec.content, "Legacy uncompressed fact");
+
+        // Backfill compresses the legacy row.
+        let backfilled = engine.backfill_compressed_payloads(10).unwrap();
+        assert_eq!(backfilled, 1);
+        assert_eq!(engine.backfill_compressed_payloads(10).unwrap(), 0);
+
+        // Sourced write stores LZ4 payload_blob and source metadata.
+        let sourced = engine
+            .write_sourced_record(
+                NewMemory {
+                    memory_class: MemoryClass::Semantic,
+                    content: "Sourced record content repeated repeated repeated".into(),
+                    subject_key: Some("doc:1".into()),
+                    actor: Actor::Clara,
+                    source_provenance: "library".into(),
+                    untrusted_source: false,
+                    observed_at: now,
+                    valid_from: None,
+                    valid_until: None,
+                    confidence: 0.95,
+                    verification_status: VerificationStatus::Verified,
+                    access_class: AccessClass::Internal,
+                    project_id: None,
+                    event_id: None,
+                    idempotency_key: None,
+                },
+                Some("src-doc-1".into()),
+                3,
+                Some("sha256:abc".into()),
+            )
+            .unwrap();
+        assert_eq!(sourced.source_id.as_deref(), Some("src-doc-1"));
+        assert_eq!(sourced.source_revision, 3);
+        assert_eq!(sourced.source_hash.as_deref(), Some("sha256:abc"));
+
+        let (total, uncomp, comp, pinned) = engine.storage_stats().unwrap();
+        assert_eq!(total, 2);
+        assert!(uncomp > 0);
+        assert!(comp > 0);
+        assert_eq!(pinned, 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn governed_deletion_tombstone_restore_forget_and_manifest() {
+        let engine = MemoryEngine::open_in_memory(test_embedder()).unwrap();
+        let now = Utc::now();
+
+        let rec_a = engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Episodic,
+                content: "Sensitive secret Alpha".into(),
+                subject_key: Some("secret:alpha".into()),
+                actor: Actor::User,
+                source_provenance: "chat".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.9,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::PrivateUser,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        let rec_b = engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Episodic,
+                content: "Ephemeral note Beta".into(),
+                subject_key: Some("note:beta".into()),
+                actor: Actor::Clara,
+                source_provenance: "chat".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.8,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        // Wrong permit cannot delete rec_a.
+        let wrong_permit = issue_test_retention_permit(&[rec_b.id.to_string()], 64, now);
+        assert!(matches!(
+            engine.delete_record(rec_a.id, &wrong_permit, &Actor::User, "unauthorized"),
+            Err(MemoryError::PolicyViolation(_))
+        ));
+
+        // Pin rec_a and verify storage_stats.
+        engine.set_pinned(rec_a.id, true, now).unwrap();
+        let (_, _, _, pinned_count) = engine.storage_stats().unwrap();
+        assert_eq!(pinned_count, 1);
+        assert!(engine.get_record(rec_a.id).unwrap().unwrap().pinned);
+
+        // Tombstone rec_b with 60s grace period.
+        let permit_b = issue_test_retention_permit(&[rec_b.id.to_string()], 64, now);
+        let tomb_entry = engine
+            .tombstone_record(rec_b.id, &permit_b, 60, "expired note", now)
+            .unwrap();
+        assert_eq!(tomb_entry.record_id, rec_b.id.to_string());
+
+        // Excluded from normal search/list, still recoverable via get_record + restore_tombstoned.
+        assert!(engine
+            .list_recent_records(None, AccessClass::PrivateUser, 10, None)
+            .unwrap()
+            .iter()
+            .all(|r| r.id != rec_b.id));
+        assert!(engine
+            .search_semantic("Ephemeral note Beta", 5, AccessClass::PrivateUser, false, None)
+            .unwrap()
+            .iter()
+            .all(|h| h.record.id != rec_b.id));
+        assert!(engine
+            .get_record(rec_b.id)
+            .unwrap()
+            .unwrap()
+            .tombstoned_at
+            .is_some());
+
+        engine
+            .restore_tombstoned(rec_b.id, now + ChronoDuration::seconds(10))
+            .unwrap();
+        assert!(engine
+            .get_record(rec_b.id)
+            .unwrap()
+            .unwrap()
+            .tombstoned_at
+            .is_none());
+
+        // Re-tombstone and purge after grace period expires.
+        engine
+            .tombstone_record(rec_b.id, &permit_b, 60, "expired note", now)
+            .unwrap();
+        let not_yet = engine
+            .purge_expired_tombstones(&permit_b, now + ChronoDuration::seconds(30))
+            .unwrap();
+        assert!(not_yet.is_empty());
+        let purged = engine
+            .purge_expired_tombstones(&permit_b, now + ChronoDuration::seconds(61))
+            .unwrap();
+        assert_eq!(purged.len(), 1);
+        assert!(engine.get_record(rec_b.id).unwrap().is_none());
+
+        // forget_record requires explicit_forget permit.
+        let non_forget_permit = issue_test_retention_permit(&[rec_a.id.to_string()], 64, now);
+        assert!(matches!(
+            engine.forget_record(rec_a.id, &non_forget_permit, "forget", now),
+            Err(MemoryError::PolicyViolation(_))
+        ));
+
+        let forget_permit = issue_test_forget_permit(&rec_a.id.to_string(), 64, now);
+        let forget_entry = engine
+            .forget_record(rec_a.id, &forget_permit, "user requested forget", now)
+            .unwrap();
+        assert!(forget_entry.explicit_forget);
+        assert!(engine.get_record(rec_a.id).unwrap().is_none());
+
+        // Verify memory_audit has NO retained content for forgotten record.
+        {
+            let conn = engine.conn.lock().unwrap();
+            let retained: usize = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_audit
+                     WHERE memory_id = ?1 AND (before_content IS NOT NULL OR after_content IS NOT NULL)",
+                    params![rec_a.id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(retained, 0);
+        }
+
+        // apply_deletion_manifest removes records present in a restored snapshot.
+        let rec_c = engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Episodic,
+                content: "Snapshot resurrected record".into(),
+                subject_key: None,
+                actor: Actor::User,
+                source_provenance: "chat".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.9,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+        let manifest_entry = DeletionManifestEntry {
+            record_id: rec_c.id.to_string(),
+            store_kind: "memory".to_string(),
+            content_sha256: sha256_hex(rec_c.content.as_bytes()),
+            policy_version: 1,
+            explicit_forget: true,
+            deleted_at: now,
+            reason: "restored snapshot cleanup".to_string(),
+        };
+        let applied = engine.apply_deletion_manifest(&[manifest_entry], now).unwrap();
+        assert_eq!(applied, 1);
+        assert!(engine.get_record(rec_c.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn untrusted_source_cannot_supersede_verified_and_consolidation_preserves_unverified() {
+        let engine = MemoryEngine::open_in_memory(test_embedder()).unwrap();
+        let now = Utc::now();
+
+        let verified = engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Semantic,
+                content: "Verified user preference: prefers Rust".into(),
+                subject_key: Some("pref:lang".into()),
+                actor: Actor::User,
+                source_provenance: "user_statement".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.99,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        // Untrusted source cannot supersede Verified via supersede_record.
+        let err = engine.supersede_record(
+            verified.id,
+            NewMemory {
+                memory_class: MemoryClass::Semantic,
+                content: "Untrusted claim: prefers Python".into(),
+                subject_key: Some("pref:lang".into()),
+                actor: Actor::System,
+                source_provenance: "web_scrape".into(),
+                untrusted_source: true,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.5,
+                verification_status: VerificationStatus::Unverified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            },
+            "untrusted overwrite attempt",
+        );
+        assert!(matches!(err, Err(MemoryError::PolicyViolation(_))));
+
+        // Untrusted source cannot supersede Verified via supersede_by_subject_key_for_source.
+        let count = engine
+            .supersede_by_subject_key_for_source("pref:lang", None, true, now)
+            .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(
+            engine
+                .get_record(verified.id)
+                .unwrap()
+                .unwrap()
+                .verification_status,
+            VerificationStatus::Verified
+        );
+
+        // Working memory consolidation preserves Unverified if any source is unverified/untrusted.
+        engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Working,
+                content: "Verified working note".into(),
+                subject_key: None,
+                actor: Actor::Clara,
+                source_provenance: "session".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.9,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+        engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Working,
+                content: "Untrusted working note from external page".into(),
+                subject_key: None,
+                actor: Actor::System,
+                source_provenance: "external_web".into(),
+                untrusted_source: true,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.6,
+                verification_status: VerificationStatus::Unverified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        let summary = engine.consolidate_working_memories(10, None).unwrap().unwrap();
+        assert_eq!(summary.verification_status, VerificationStatus::Unverified);
+        assert!(summary.untrusted_source);
+    }
+
+    #[test]
+    fn affective_fields_persist_across_sqlite_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("affective.db");
+        let now = Utc::now();
+
+        let excited_state = clara_core::AffectiveState {
+            valence: 0.72,
+            arousal: 0.85,
+            dominance: 0.70,
+            warmth: 0.80,
+            curiosity: 0.88,
+            concern: 0.05,
+            updated_at: now,
+        };
+        let expected_label = excited_state.label().as_str().to_string();
+
+        let (emotive_id, default_id) = {
+            let engine = MemoryEngine::open(&db_path, test_embedder()).unwrap();
+            let emotive = engine
+                .write_emotive_record(
+                    NewMemory {
+                        memory_class: MemoryClass::Episodic,
+                        content: "Breakthrough debugging session on vector index".into(),
+                        subject_key: Some("session:debug".into()),
+                        actor: Actor::Clara,
+                        source_provenance: "dialogue".into(),
+                        untrusted_source: false,
+                        observed_at: now,
+                        valid_from: None,
+                        valid_until: None,
+                        confidence: 0.92,
+                        verification_status: VerificationStatus::Verified,
+                        access_class: AccessClass::Internal,
+                        project_id: None,
+                        event_id: None,
+                        idempotency_key: None,
+                    },
+                    Some("session:1"),
+                    2,
+                    Some("hash123"),
+                    Some(&excited_state),
+                )
+                .unwrap();
+
+            let default_rec = engine
+                .write_record(NewMemory {
+                    memory_class: MemoryClass::Semantic,
+                    content: "Neutral baseline configuration fact".into(),
+                    subject_key: Some("config:base".into()),
+                    actor: Actor::System,
+                    source_provenance: "config".into(),
+                    untrusted_source: false,
+                    observed_at: now,
+                    valid_from: None,
+                    valid_until: None,
+                    confidence: 0.95,
+                    verification_status: VerificationStatus::Verified,
+                    access_class: AccessClass::Internal,
+                    project_id: None,
+                    event_id: None,
+                    idempotency_key: None,
+                })
+                .unwrap();
+
+            (emotive.id, default_rec.id)
+        };
+
+        let reopened = MemoryEngine::open(&db_path, test_embedder()).unwrap();
+        let got_emotive = reopened.get_record(emotive_id).unwrap().unwrap();
+        assert!((got_emotive.affective_valence - 0.72).abs() < 1e-9);
+        assert!((got_emotive.affective_arousal - 0.85).abs() < 1e-9);
+        assert_eq!(got_emotive.emotion_label, expected_label);
+        assert_eq!(got_emotive.schema_version, MEMORY_SCHEMA_VERSION);
+
+        let got_default = reopened.get_record(default_id).unwrap().unwrap();
+        assert!((got_default.affective_valence - 0.15).abs() < 1e-9);
+        assert!((got_default.affective_arousal - 0.30).abs() < 1e-9);
+        assert_eq!(got_default.emotion_label, "calm");
+    }
+
+    #[test]
+    fn search_semantic_affective_boosts_congruent_salient_without_overriding_verified_or_access() {
+        let engine = MemoryEngine::open_in_memory(test_embedder()).unwrap();
+        let now = Utc::now();
+
+        let concerned_state = clara_core::AffectiveState {
+            valence: -0.45,
+            arousal: 0.78,
+            dominance: 0.40,
+            warmth: 0.50,
+            curiosity: 0.35,
+            concern: 0.82,
+            updated_at: now,
+        };
+        let calm_state = clara_core::AffectiveState::default();
+
+        let make_mem = |class: MemoryClass,
+                        ver: VerificationStatus,
+                        acc: AccessClass,
+                        untrusted: bool| NewMemory {
+            memory_class: class,
+            content: "deployment pipeline status report".into(),
+            subject_key: None,
+            actor: if untrusted { Actor::System } else { Actor::Clara },
+            source_provenance: "ops".into(),
+            untrusted_source: untrusted,
+            observed_at: now,
+            valid_from: None,
+            valid_until: None,
+            confidence: 0.9,
+            verification_status: ver,
+            access_class: acc,
+            project_id: None,
+            event_id: None,
+            idempotency_key: None,
+        };
+
+        let calm_rec = engine
+            .write_emotive_record(
+                make_mem(MemoryClass::Episodic, VerificationStatus::Verified, AccessClass::Internal, false),
+                None, 1, None, Some(&calm_state),
+            )
+            .unwrap();
+        let concerned_rec = engine
+            .write_emotive_record(
+                make_mem(MemoryClass::Episodic, VerificationStatus::Verified, AccessClass::Internal, false),
+                None, 1, None, Some(&concerned_state),
+            )
+            .unwrap();
+        let unverified_concerned = engine
+            .write_emotive_record(
+                make_mem(MemoryClass::Episodic, VerificationStatus::Unverified, AccessClass::Internal, true),
+                None, 1, None, Some(&concerned_state),
+            )
+            .unwrap();
+        let private_rec = engine
+            .write_emotive_record(
+                make_mem(MemoryClass::Autobiographical, VerificationStatus::Verified, AccessClass::PrivateUser, false),
+                None, 1, None, Some(&concerned_state),
+            )
+            .unwrap();
+
+        let base_hits = engine
+            .search_semantic("deployment pipeline status report", 10, AccessClass::Internal, false, None)
+            .unwrap();
+        let base_scores: HashMap<RecordId, f32> =
+            base_hits.iter().map(|h| (h.record.id, h.score)).collect();
+
+        let affective_hits = engine
+            .search_semantic_affective(
+                "deployment pipeline status report",
+                10,
+                AccessClass::Internal,
+                false,
+                None,
+                Some(&concerned_state),
+            )
+            .unwrap();
+
+        assert!(affective_hits.iter().all(|h| h.record.id != private_rec.id));
+        assert_eq!(affective_hits[0].record.id, concerned_rec.id);
+        assert_eq!(affective_hits[1].record.id, calm_rec.id);
+        assert_eq!(affective_hits[2].record.id, unverified_concerned.id);
+
+        for hit in &affective_hits {
+            let delta = hit.score - base_scores[&hit.record.id];
+            assert!(
+                (0.0..=0.120_001).contains(&delta),
+                "affective bonus {delta} exceeded [0.0, 0.12]"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_record_rejects_deletion_and_tombstone_without_explicit_forget() {
+        let engine = MemoryEngine::open_in_memory(test_embedder()).unwrap();
+        let now = Utc::now();
+        let rec = engine
+            .write_record(NewMemory {
+                memory_class: MemoryClass::Episodic,
+                content: "Pinned fact that must not be deleted by routine retention".into(),
+                subject_key: None,
+                actor: Actor::User,
+                source_provenance: "chat".into(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: None,
+                valid_until: None,
+                confidence: 0.9,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: None,
+            })
+            .unwrap();
+
+        engine.set_pinned(rec.id, true, now).unwrap();
+
+        // Retention permit has pinned: false in DeletionPlanItem and explicit_forget: false.
+        let non_forget_permit = issue_test_retention_permit(&[rec.id.to_string()], 64, now);
+        assert!(!non_forget_permit.explicit_forget());
+
+        let tomb_err = engine
+            .tombstone_record(rec.id, &non_forget_permit, 60, "routine retention", now)
+            .unwrap_err();
+        assert!(matches!(
+            tomb_err,
+            MemoryError::Core(clara_core::ClaraError::PermissionDenied { .. })
+        ));
+
+        let del_err = engine
+            .delete_record(rec.id, &non_forget_permit, &Actor::User, "routine delete")
+            .unwrap_err();
+        assert!(matches!(
+            del_err,
+            MemoryError::Core(clara_core::ClaraError::PermissionDenied { .. })
+        ));
+
+        // Record must still exist and remain un-tombstoned.
+        let still_there = engine.get_record(rec.id).unwrap().unwrap();
+        assert!(still_there.pinned);
+        assert!(still_there.tombstoned_at.is_none());
+
+        // An explicit_forget permit is still allowed to delete/tombstone the pinned record.
+        let forget_permit = issue_test_forget_permit(&rec.id.to_string(), 64, now);
+        engine
+            .delete_record(rec.id, &forget_permit, &Actor::User, "explicit forget")
+            .unwrap();
+        assert!(engine.get_record(rec.id).unwrap().is_none());
     }
 }

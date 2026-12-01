@@ -10,8 +10,9 @@ use crate::policy::{inspect_shell_command, is_untrusted_authorization_attempt, s
 use crate::store::{GovernorStore, NewApprovalRequest, VersionedWriteOutcome};
 use crate::types::{
     ActionOperation, ApprovalCategory, ApprovalRecord, AutonomyControlState, CostClassification,
-    DeletionEffect, EffectfulAction, ExecutionEvidence, ExplicitUserGrant, GovernorDecision,
-    ProvenanceKind, UntrustedSource, WorkRecord, WorkStatus,
+    DeletionEffect, DeletionManifestEntry, DeletionPermit, DeletionPlan, EffectfulAction,
+    ExecutionEvidence, ExplicitUserGrant, GovernorDecision, ProvenanceKind, RetentionPolicy,
+    RetentionQuotaStatus, UntrustedSource, WorkRecord, WorkStatus,
 };
 
 /// Trusted execution-boundary governor enforcing the three rules outside the LLM.
@@ -350,6 +351,86 @@ impl AutonomyGovernor {
     ) -> Result<ApprovalRecord> {
         self.store
             .decide_approval(approval_id, approve, decided_by, now)
+    }
+
+    /// Read the active persisted retention policy.
+    pub fn retention_policy(&self) -> Result<RetentionPolicy> {
+        self.store.retention_policy()
+    }
+
+    /// Update and persist the retention policy (rejects untrusted/non-user actors, validates, bumps version).
+    pub fn set_retention_policy(
+        &self,
+        policy: RetentionPolicy,
+        grant: Option<&ExplicitUserGrant>,
+        actor: &str,
+        now: DateTime<Utc>,
+    ) -> Result<RetentionPolicy> {
+        self.store.set_retention_policy(policy, grant, actor, now)
+    }
+
+    /// Disable the retention policy and zero all deletion quotas.
+    pub fn revoke_retention_policy(&self, now: DateTime<Utc>) -> Result<RetentionPolicy> {
+        self.store.revoke_retention_policy(now)
+    }
+
+    /// Inspect rolling 24-hour retention quota usage and remaining allowance.
+    pub fn retention_quota_status(&self, now: DateTime<Utc>) -> Result<RetentionQuotaStatus> {
+        self.store.retention_quota_status(now)
+    }
+
+    /// Authorize a retention deletion plan against policy caps and atomically reserve 24h quota.
+    pub fn authorize_retention_plan(
+        &self,
+        plan: &DeletionPlan,
+        now: DateTime<Utc>,
+    ) -> Result<DeletionPermit> {
+        self.store.authorize_retention_plan(plan, now)
+    }
+
+    /// Authorize an explicit user forget plan backed by a valid `ExplicitUserGrant`.
+    pub fn authorize_explicit_forget(
+        &self,
+        plan: &DeletionPlan,
+        grant: &ExplicitUserGrant,
+        now: DateTime<Utc>,
+    ) -> Result<DeletionPermit> {
+        self.store.authorize_explicit_forget(plan, grant, now)
+    }
+
+    /// Commit a reserved deletion permit and record content-free manifest entries.
+    pub fn complete_deletion_permit(
+        &self,
+        permit: &DeletionPermit,
+        manifest_entries: &[DeletionManifestEntry],
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.store
+            .complete_deletion_permit(permit, manifest_entries, now)
+    }
+
+    /// Release an unused or failed deletion permit reservation.
+    pub fn release_deletion_permit(
+        &self,
+        permit: &DeletionPermit,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.store.release_deletion_permit(permit, now)
+    }
+
+    /// List recent content-free deletion manifest entries.
+    pub fn list_deletion_manifest(&self, limit: usize) -> Result<Vec<DeletionManifestEntry>> {
+        self.store.list_deletion_manifest(limit)
+    }
+
+    /// Check whether `record_id` has been recorded as deleted in the manifest.
+    pub fn is_deleted_in_manifest(&self, record_id: &str) -> Result<bool> {
+        self.store.is_deleted_in_manifest(record_id)
+    }
+
+    /// Create a hot `SQLite` backup of the governor store at `dest_path`.
+    pub fn backup_to(&self, dest_path: &std::path::Path) -> Result<()> {
+        self.store.backup_to(dest_path)
     }
 }
 
@@ -933,5 +1014,441 @@ mod tests {
         assert_eq!(v9.version, 9);
         assert!(v9.backup_path.is_some_and(|b| b.exists()));
         assert_eq!(std::fs::read(&path).unwrap(), b"content-final");
+    }
+
+    fn make_plan_item(id: &str, bytes: u64, pinned: bool, age_secs: u64) -> crate::types::DeletionPlanItem {
+        crate::types::DeletionPlanItem {
+            record_id: id.to_string(),
+            store_kind: "context_turn".to_string(),
+            revision: 1,
+            uncompressed_bytes: bytes,
+            content_sha256: sha256_hex(id.as_bytes()),
+            pinned,
+            age_secs,
+            dependencies: Vec::new(),
+        }
+    }
+
+    fn make_plan(
+        policy_version: u64,
+        eligible_snapshot_count: u64,
+        items: Vec<crate::types::DeletionPlanItem>,
+        explicit_forget: bool,
+        now: DateTime<Utc>,
+    ) -> DeletionPlan {
+        let total_uncompressed_bytes = items.iter().map(|i| i.uncompressed_bytes).sum();
+        DeletionPlan {
+            plan_id: format!("plan-{}", uuid::Uuid::now_v7()),
+            policy_version,
+            eligible_snapshot_count,
+            items,
+            excluded_ids: Vec::new(),
+            total_uncompressed_bytes,
+            reason: "test retention sweep".to_string(),
+            explicit_forget,
+            created_at: now,
+        }
+    }
+
+    fn permissive_policy() -> RetentionPolicy {
+        RetentionPolicy {
+            enabled: true,
+            policy_version: 1,
+            eligible_classes: vec!["context_turn".to_string()],
+            min_age_secs: 60,
+            recent_turns_protected: 50,
+            max_records_per_sweep: 5,
+            max_uncompressed_bytes_per_sweep: 1_000,
+            max_fraction_bps_per_sweep: 5_000,
+            max_uncompressed_bytes_per_24h: 2_000,
+            allow_pinned: false,
+            grace_period_secs: 7 * 86_400,
+            storage_high_water_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn retention_default_policy_denies_all_deletions() {
+        let gov = test_gov();
+        let now = Utc::now();
+        let default_policy = gov.retention_policy().unwrap();
+        assert!(!default_policy.enabled);
+        assert_eq!(default_policy.policy_version, 1);
+        assert_eq!(default_policy.recent_turns_protected, 50);
+        assert_eq!(default_policy.max_records_per_sweep, 0);
+        assert_eq!(default_policy.max_uncompressed_bytes_per_sweep, 0);
+        assert_eq!(default_policy.max_fraction_bps_per_sweep, 0);
+        assert_eq!(default_policy.max_uncompressed_bytes_per_24h, 0);
+        assert!(!default_policy.allow_pinned);
+        assert_eq!(default_policy.grace_period_secs, 7 * 86_400);
+
+        let plan = make_plan(
+            default_policy.policy_version,
+            100,
+            vec![make_plan_item("r1", 100, false, 3600)],
+            false,
+            now,
+        );
+        assert!(matches!(
+            gov.authorize_retention_plan(&plan, now),
+            Err(crate::error::GovernorError::RetentionDenied(_))
+        ));
+
+        // Even with enabled=true, zero in any cap denies deletion.
+        let mut zero_cap = permissive_policy();
+        zero_cap.max_records_per_sweep = 0;
+        let active = gov
+            .set_retention_policy(zero_cap, None, "David", now)
+            .unwrap();
+        let plan_v2 = make_plan(
+            active.policy_version,
+            100,
+            vec![make_plan_item("r1", 100, false, 3600)],
+            false,
+            now,
+        );
+        assert!(matches!(
+            gov.authorize_retention_plan(&plan_v2, now),
+            Err(crate::error::GovernorError::RetentionDenied(_))
+        ));
+    }
+
+    #[test]
+    fn retention_rejects_untrusted_actor_and_invalid_policy() {
+        let gov = test_gov();
+        let now = Utc::now();
+
+        for bad_actor in ["agent", "background_worker", "child_agent", "llm", ""] {
+            assert!(matches!(
+                gov.set_retention_policy(permissive_policy(), None, bad_actor, now),
+                Err(crate::error::GovernorError::RetentionDenied(_))
+            ));
+        }
+
+        let mut bad_bps = permissive_policy();
+        bad_bps.max_fraction_bps_per_sweep = 10_001;
+        assert!(matches!(
+            gov.set_retention_policy(bad_bps, None, "David", now),
+            Err(crate::error::GovernorError::InvalidRetentionPolicy(_))
+        ));
+    }
+
+    #[test]
+    fn retention_enforces_exact_quota_boundaries() {
+        let gov = test_gov();
+        let now = Utc::now();
+        let mut pol = permissive_policy();
+        pol.max_records_per_sweep = 3;
+        pol.max_uncompressed_bytes_per_sweep = 500;
+        pol.max_fraction_bps_per_sweep = 2_500; // 25% of 9 eligible = floor(2.25) = 2
+        pol.max_uncompressed_bytes_per_24h = 600;
+
+        let active = gov.set_retention_policy(pol, None, "David", now).unwrap();
+        assert_eq!(active.policy_version, 2);
+
+        // Fraction cap: 3 records out of 9 at 2500 bps -> floor(2.25) = 2, so 3 is denied.
+        let over_fraction = make_plan(
+            active.policy_version,
+            9,
+            vec![
+                make_plan_item("r1", 100, false, 120),
+                make_plan_item("r2", 100, false, 120),
+                make_plan_item("r3", 100, false, 120),
+            ],
+            false,
+            now,
+        );
+        assert!(gov.authorize_retention_plan(&over_fraction, now).is_err());
+
+        // Bytes per sweep cap: 501 > 500 denied, 500 allowed.
+        let over_sweep_bytes = make_plan(
+            active.policy_version,
+            100,
+            vec![make_plan_item("r1", 501, false, 120)],
+            false,
+            now,
+        );
+        assert!(gov.authorize_retention_plan(&over_sweep_bytes, now).is_err());
+
+        let exact_sweep = make_plan(
+            active.policy_version,
+            100,
+            vec![
+                make_plan_item("r1", 250, false, 120),
+                make_plan_item("r2", 250, false, 120),
+            ],
+            false,
+            now,
+        );
+        let permit1 = gov.authorize_retention_plan(&exact_sweep, now).unwrap();
+        assert_eq!(permit1.authorized_uncompressed_bytes(), 500);
+        assert!(permit1.contains_record("r1"));
+        assert!(permit1.contains_record("r2"));
+
+        // Remaining 24h quota is 600 - 500 = 100 bytes: 101 denied, 100 allowed.
+        let over_24h = make_plan(
+            active.policy_version,
+            100,
+            vec![make_plan_item("r3", 101, false, 120)],
+            false,
+            now,
+        );
+        assert!(gov.authorize_retention_plan(&over_24h, now).is_err());
+
+        let exact_24h = make_plan(
+            active.policy_version,
+            100,
+            vec![make_plan_item("r3", 100, false, 120)],
+            false,
+            now,
+        );
+        let permit2 = gov.authorize_retention_plan(&exact_24h, now).unwrap();
+        let status = gov.retention_quota_status(now).unwrap();
+        assert_eq!(status.reserved_bytes_24h, 600);
+        assert_eq!(status.remaining_bytes_24h, 0);
+
+        // Releasing permit2 restores 100 bytes.
+        gov.release_deletion_permit(&permit2, now).unwrap();
+        let status_after_release = gov.retention_quota_status(now).unwrap();
+        assert_eq!(status_after_release.reserved_bytes_24h, 500);
+        assert_eq!(status_after_release.remaining_bytes_24h, 100);
+    }
+
+    #[test]
+    fn retention_rolling_24h_persists_across_reopen_and_expires() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("retention.sqlite3");
+        let t0 = Utc::now();
+
+        {
+            let store = Arc::new(GovernorStore::open(&db).unwrap());
+            let gov = AutonomyGovernor::new(store);
+            let active = gov
+                .set_retention_policy(permissive_policy(), None, "David", t0)
+                .unwrap();
+            let plan = make_plan(
+                active.policy_version,
+                100,
+                vec![make_plan_item("rec-1", 800, false, 120)],
+                false,
+                t0,
+            );
+            let permit = gov.authorize_retention_plan(&plan, t0).unwrap();
+            gov.complete_deletion_permit(
+                &permit,
+                &[DeletionManifestEntry {
+                    record_id: "rec-1".to_string(),
+                    store_kind: "context_turn".to_string(),
+                    content_sha256: sha256_hex(b"rec-1"),
+                    policy_version: permit.policy_version(),
+                    explicit_forget: false,
+                    deleted_at: t0,
+                    reason: "age expired".to_string(),
+                }],
+                t0,
+            )
+            .unwrap();
+        }
+
+        // Reopen store and verify quota + manifest persisted.
+        let reopened = Arc::new(GovernorStore::open(&db).unwrap());
+        let gov2 = AutonomyGovernor::new(reopened);
+        let status = gov2.retention_quota_status(t0 + Duration::hours(12)).unwrap();
+        assert_eq!(status.used_bytes_24h, 800);
+        assert_eq!(status.remaining_bytes_24h, 1_200);
+        assert!(gov2.is_deleted_in_manifest("rec-1").unwrap());
+        assert!(!gov2.is_deleted_in_manifest("rec-2").unwrap());
+        assert_eq!(gov2.list_deletion_manifest(10).unwrap().len(), 1);
+
+        // After 24h, the old charge drops out of the rolling 24h window.
+        let status_after_24h = gov2.retention_quota_status(t0 + Duration::hours(24)).unwrap();
+        assert_eq!(status_after_24h.used_bytes_24h, 0);
+        assert_eq!(status_after_24h.remaining_bytes_24h, 2_000);
+    }
+
+    #[test]
+    fn retention_concurrent_reservations_cannot_exceed_24h_quota() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("concurrent_retention.sqlite3");
+        let store = Arc::new(GovernorStore::open(&db).unwrap());
+        let gov = Arc::new(AutonomyGovernor::new(store));
+        let now = Utc::now();
+
+        let mut pol = permissive_policy();
+        pol.max_uncompressed_bytes_per_24h = 1_000;
+        let active = gov.set_retention_policy(pol, None, "David", now).unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let g = Arc::clone(&gov);
+            let pv = active.policy_version;
+            handles.push(std::thread::spawn(move || {
+                let plan = make_plan(
+                    pv,
+                    100,
+                    vec![make_plan_item(&format!("conc-{i}"), 300, false, 120)],
+                    false,
+                    now,
+                );
+                g.authorize_retention_plan(&plan, now)
+            }));
+        }
+
+        let successes: Vec<DeletionPermit> = handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap().ok())
+            .collect();
+        // 3 * 300 = 900 <= 1000, 4 * 300 = 1200 > 1000.
+        assert_eq!(successes.len(), 3);
+        let status = gov.retention_quota_status(now).unwrap();
+        assert_eq!(status.reserved_bytes_24h, 900);
+        assert_eq!(status.remaining_bytes_24h, 100);
+    }
+
+    #[test]
+    fn retention_stale_plan_and_policy_revocation_rejected() {
+        let gov = test_gov();
+        let now = Utc::now();
+        let v2 = gov
+            .set_retention_policy(permissive_policy(), None, "David", now)
+            .unwrap();
+        let v3 = gov
+            .set_retention_policy(permissive_policy(), None, "David", now)
+            .unwrap();
+        assert_eq!(v3.policy_version, v2.policy_version + 1);
+
+        let stale_plan = make_plan(
+            v2.policy_version,
+            100,
+            vec![make_plan_item("r1", 100, false, 120)],
+            false,
+            now,
+        );
+        assert!(gov.authorize_retention_plan(&stale_plan, now).is_err());
+
+        let revoked = gov.revoke_retention_policy(now).unwrap();
+        assert!(!revoked.enabled);
+        assert_eq!(revoked.max_records_per_sweep, 0);
+        assert_eq!(revoked.max_uncompressed_bytes_per_24h, 0);
+        assert_eq!(revoked.policy_version, v3.policy_version + 1);
+
+        let plan_after_revoke = make_plan(
+            revoked.policy_version,
+            100,
+            vec![make_plan_item("r1", 100, false, 120)],
+            false,
+            now,
+        );
+        assert!(gov.authorize_retention_plan(&plan_after_revoke, now).is_err());
+    }
+
+    #[test]
+    fn retention_rejects_pinned_young_and_ineligible_records() {
+        let gov = test_gov();
+        let now = Utc::now();
+        let active = gov
+            .set_retention_policy(permissive_policy(), None, "David", now)
+            .unwrap();
+
+        let pinned_plan = make_plan(
+            active.policy_version,
+            100,
+            vec![make_plan_item("pinned-1", 100, true, 120)],
+            false,
+            now,
+        );
+        assert!(gov.authorize_retention_plan(&pinned_plan, now).is_err());
+
+        let young_plan = make_plan(
+            active.policy_version,
+            100,
+            vec![make_plan_item("young-1", 100, false, 10)],
+            false,
+            now,
+        );
+        assert!(gov.authorize_retention_plan(&young_plan, now).is_err());
+
+        let mut wrong_class = make_plan_item("other-1", 100, false, 120);
+        wrong_class.store_kind = "audit_log".to_string();
+        let wrong_class_plan = make_plan(active.policy_version, 100, vec![wrong_class], false, now);
+        assert!(gov.authorize_retention_plan(&wrong_class_plan, now).is_err());
+    }
+
+    #[test]
+    fn retention_explicit_forget_requires_valid_grant_and_respects_pinned() {
+        let gov = test_gov();
+        let now = Utc::now();
+        let item_hash = sha256_hex(b"forget-1");
+
+        // Create and approve a Delete approval for forget-1.
+        let app = gov
+            .store()
+            .request_approval_dedup(
+                &crate::store::NewApprovalRequest {
+                    categories: vec![ApprovalCategory::Delete],
+                    action_kind: "explicit_forget".to_string(),
+                    target_id: "forget-1".to_string(),
+                    target_hash: item_hash.clone(),
+                    service_or_payee: None,
+                    purpose: "user requested forget".to_string(),
+                    currency: None,
+                    max_amount: None,
+                    valid_until: None,
+                    recurring: false,
+                    one_time: true,
+                    proposed_effects: vec!["forget record forget-1".to_string()],
+                },
+                now,
+            )
+            .unwrap();
+        gov.decide_approval(&app.id, true, "David", now).unwrap();
+
+        let grant = ExplicitUserGrant {
+            approval_id: app.id,
+            target_id: Some("forget-1".to_string()),
+            target_hash: Some(item_hash.clone()),
+            idempotency_key: "forget-idem-1".to_string(),
+            reserve_amount: 0.0,
+        };
+
+        // Pinned item is still rejected when allow_pinned is false.
+        let pinned_plan = make_plan(
+            1,
+            1,
+            vec![make_plan_item("forget-1", 250, true, 10)],
+            true,
+            now,
+        );
+        assert!(gov
+            .authorize_explicit_forget(&pinned_plan, &grant, now)
+            .is_err());
+
+        // Non-pinned item succeeds even while automated retention is disabled.
+        let forget_plan = make_plan(
+            1,
+            1,
+            vec![make_plan_item("forget-1", 250, false, 10)],
+            true,
+            now,
+        );
+        let permit = gov
+            .authorize_explicit_forget(&forget_plan, &grant, now)
+            .unwrap();
+        assert!(permit.explicit_forget());
+        gov.complete_deletion_permit(
+            &permit,
+            &[DeletionManifestEntry {
+                record_id: "forget-1".to_string(),
+                store_kind: "context_turn".to_string(),
+                content_sha256: item_hash,
+                policy_version: permit.policy_version(),
+                explicit_forget: true,
+                deleted_at: now,
+                reason: "explicit forget".to_string(),
+            }],
+            now,
+        )
+        .unwrap();
+        assert!(gov.is_deleted_in_manifest("forget-1").unwrap());
     }
 }

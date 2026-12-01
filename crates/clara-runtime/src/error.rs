@@ -13,6 +13,10 @@ pub enum RuntimeError {
     #[error("IPC protocol error: {0}")]
     Protocol(String),
 
+    /// Invalid or oversized request rejected before dispatch.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+
     /// Filesystem or socket I/O failure.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -52,6 +56,10 @@ pub enum RuntimeError {
     /// Observatory store failure.
     #[error("observatory error: {0}")]
     Observatory(#[from] clara_observatory::ObservatoryError),
+
+    /// Emotion store persistence failure.
+    #[error("emotion store error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
 
     /// Required subsystem or backend is unavailable.
     #[error("subsystem unavailable: {0}")]

@@ -1,7 +1,6 @@
 //! Unified `ClaraRuntime` owning lock, stores, scheduler, projects, and session orchestration.
 
 use std::collections::{HashMap, VecDeque};
-use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
@@ -10,12 +9,18 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use clara_bureau::{AgentResult, BureauExecutor, BureauRuntime, BureauStore, StoredBureauTask};
 use clara_conversation::{
-    assemble_prompt_with_budget, SessionRecord, SessionStore, TurnRecord, TurnStatus,
+    SessionRecord, SessionStore, StreamingCheckpointer, TurnRecord, TurnStatus,
 };
 use clara_core::temporal::{Actor, RecordId};
-use clara_core::{ClaraConfig, ClaraPaths};
+use clara_core::{
+    classify_user_message_trigger, AffectiveState, AffectiveTrigger, ClaraConfig, ClaraPaths,
+    EmotionLabel, EmotionTransition,
+};
 use clara_curiosity::{CuriosityEngine, CuriosityPolicy};
-use clara_governor::{AutonomyControlState, AutonomyGovernor, GovernorStore};
+use clara_governor::{
+    sha256_hex, ActionInitiator, AutonomyControlState, AutonomyGovernor, DeletionManifestEntry,
+    DeletionPlan, DeletionPlanItem, ExplicitUserGrant, GovernorStore, RetentionPolicy,
+};
 use clara_inference::{
     ChatMessage, EvictionAction, GenerateRequest, InferenceBackend, InferenceError,
     InferencePriority, InferenceQueueGate, InferenceScheduler, LlamaCppBackend, ModelCategory,
@@ -23,10 +28,13 @@ use clara_inference::{
 };
 use clara_memory::{
     default_library_dir, AccessClass, LexicalHashEmbedder, LibraryAutoChecker, MemoryClass,
-    MemoryEngine, NewMemory, VerificationStatus,
+    MemoryEngine, MemoryRecord, NewMemory, VerificationStatus,
 };
 use clara_observatory::{BehaviorOrigin, NewObservation, ObservationCategory, ObservatoryStore};
 use clara_projects::{GoalGenerator, GoalPolicy, ManagedProject, ProjectManager, ProjectStatus};
+use clara_sandbox::{
+    SandboxCapabilities, SandboxError, SandboxOutput, SandboxPolicy, SandboxRunner,
+};
 use clara_supervisor::{QuotaTracker, ResourceQuota, Supervisor, SupervisorStore};
 use clara_uto::TemporalStore;
 use clara_voice::{build_tts_engine, SubprocessAudioBackend, TtsStreamSink};
@@ -34,15 +42,20 @@ use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::context::{ContextBuilder, ContextSelectionTrace};
+use crate::emotion_store::EmotionStore;
 use crate::error::{Result, RuntimeError};
+use crate::learning::process_learning_outbox_batch;
 use crate::lock::NamespaceLock;
-use crate::protocol::{RuntimeEvent, RuntimeEventEnvelope, RuntimeStatus};
+use crate::protocol::{
+    ContextStatusSnapshot, RuntimeEvent, RuntimeEventEnvelope, RuntimeStatus,
+};
 
 const DEFAULT_LLAMA_SERVER_URL: &str = "http://127.0.0.1:8080";
 const LLAMA_PROBE_TIMEOUT_MS: u64 = 500;
 const EVENT_RING_CAPACITY: usize = 1024;
 const EVENT_BROADCAST_CAPACITY: usize = 256;
-const CHECKPOINT_DELTA_INTERVAL: usize = 16;
+const LEARNING_WORKER_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Registry of active cancellation senders for chats and projects.
 #[derive(Debug, Default)]
@@ -356,6 +369,8 @@ pub struct ClaraRuntime {
     projects: Arc<ProjectManager>,
     goals: Arc<GoalGenerator>,
     sessions: Arc<SessionStore>,
+    emotion: Arc<EmotionStore>,
+    sandbox: Arc<SandboxRunner>,
     scheduler: Option<Arc<InferenceScheduler>>,
     vram_tracker: Arc<VramBudgetTracker>,
     eviction_handler: Arc<RuntimeVramEvictionHandler>,
@@ -364,10 +379,14 @@ pub struct ClaraRuntime {
     cancellations: Arc<CancellationRegistry>,
     shutdown_tx: watch::Sender<bool>,
     worker_handle: AsyncMutex<Option<JoinHandle<()>>>,
+    learning_worker_handle: AsyncMutex<Option<JoinHandle<()>>>,
     chat_handles: StdMutex<Vec<JoinHandle<()>>>,
     events: StdMutex<EventLog>,
     event_tx: broadcast::Sender<RuntimeEventEnvelope>,
     degraded_subsystems: Vec<String>,
+    last_context_trace: StdMutex<Option<ContextSelectionTrace>>,
+    last_committed_save: StdMutex<Option<DateTime<Utc>>>,
+    restore_status: StdMutex<String>,
 }
 
 impl ClaraRuntime {
@@ -516,9 +535,23 @@ impl ClaraRuntime {
         let sessions = Arc::new(SessionStore::open(
             &paths.data_dir.join("sessions.sqlite3"),
         )?);
+        let emotion = Arc::new(EmotionStore::open(&paths.data_dir.join("emotion.sqlite3"))?);
+        let _ = emotion.load_and_decay(Utc::now())?;
+        let sandbox = Arc::new(SandboxRunner::new(SandboxPolicy::strict(
+            paths.data_dir.join("workspace"),
+        )));
 
         let (event_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
+        let sessions_schema = sessions.schema_version()?;
+        let memory_ok = memory.integrity_check()?;
+        let initial_restore_status = if memory_ok {
+            format!("ok (sessions_schema=v{sessions_schema}, memory_integrity=ok)")
+        } else {
+            degraded_subsystems.push("memory_integrity".to_string());
+            format!("degraded (sessions_schema=v{sessions_schema}, memory_integrity=failed)")
+        };
 
+        let learning_shutdown_rx = shutdown_tx.subscribe();
         let runtime = Arc::new(Self {
             lock: StdMutex::new(Some(lock)),
             paths,
@@ -534,6 +567,8 @@ impl ClaraRuntime {
             projects,
             goals,
             sessions,
+            emotion,
+            sandbox,
             scheduler,
             vram_tracker,
             eviction_handler,
@@ -542,11 +577,45 @@ impl ClaraRuntime {
             cancellations: Arc::new(CancellationRegistry::new()),
             shutdown_tx,
             worker_handle: AsyncMutex::new(worker_handle),
+            learning_worker_handle: AsyncMutex::new(None),
             chat_handles: StdMutex::new(Vec::new()),
             events: StdMutex::new(EventLog::new()),
             event_tx,
             degraded_subsystems,
+            last_context_trace: StdMutex::new(None),
+            last_committed_save: StdMutex::new(None),
+            restore_status: StdMutex::new(initial_restore_status),
         });
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let rt_learning = Arc::clone(&runtime);
+            let mut rx = learning_shutdown_rx;
+            let jh = handle.spawn(async move {
+                let start = tokio::time::Instant::now() + LEARNING_WORKER_INTERVAL;
+                let mut ticker = tokio::time::interval_at(start, LEARNING_WORKER_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                            if let Err(err) = rt_learning.process_learning_outbox_once(8).await {
+                                debug!(error = %err, "background learning outbox tick failed");
+                            }
+                        }
+                        res = rx.changed() => {
+                            if res.is_err() || *rx.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            if let Ok(mut guard) = runtime.learning_worker_handle.try_lock() {
+                *guard = Some(jh);
+            }
+        }
 
         let _ = runtime.observatory.record(NewObservation {
             origin: BehaviorOrigin::Scripted,
@@ -724,11 +793,16 @@ impl ClaraRuntime {
     /// Emit internal drive signals from [`CuriosityEngine`] and ingest them into
     /// [`GoalGenerator`] so autonomous cognition pulls ranked goals.
     pub fn sync_drives_to_goals(&self, now: DateTime<Utc>) -> Result<usize> {
-        let signals = self.curiosity.emit_drive_signals(now)?;
+        let affect = self.emotion.current_state()?;
+        let signals = self
+            .curiosity
+            .emit_drive_signals_with_affect(Some(&affect), now)?;
         if signals.is_empty() {
             return Ok(0);
         }
-        let ingested = self.goals.ingest_drive_signals(&signals, now)?;
+        let ingested = self
+            .goals
+            .ingest_drive_signals_with_affect(&signals, Some(&affect), now)?;
         Ok(ingested.len())
     }
 
@@ -741,6 +815,18 @@ impl ClaraRuntime {
         let (_summary, feedback) = self.memory.consolidate_and_promote(16, 2, now)?;
         self.curiosity.apply_consolidation_feedback(&feedback)?;
         self.goals.apply_consolidation_feedback(&feedback)?;
+        let transition = self.emotion.apply_trigger(
+            &AffectiveTrigger::MemoryConsolidation {
+                consolidated_count: feedback.consolidated_count,
+                promoted_patterns: feedback.promoted_patterns.len(),
+                contradictions: 0,
+            },
+            now,
+        )?;
+        self.emit_event(RuntimeEvent::AffectiveStateChanged {
+            state: transition.state,
+            label: transition.new_label,
+        });
         Ok(feedback)
     }
 
@@ -748,6 +834,63 @@ impl ClaraRuntime {
     #[must_use]
     pub const fn sessions(&self) -> &Arc<SessionStore> {
         &self.sessions
+    }
+
+    /// Access the durable affective state store.
+    #[must_use]
+    pub const fn emotion(&self) -> &Arc<EmotionStore> {
+        &self.emotion
+    }
+
+    /// Access the capability-based command sandbox runner.
+    #[must_use]
+    pub const fn sandbox(&self) -> &Arc<SandboxRunner> {
+        &self.sandbox
+    }
+
+    /// Inspect host availability of `bwrap` and `prlimit`.
+    #[must_use]
+    pub fn sandbox_capabilities(&self) -> SandboxCapabilities {
+        self.sandbox.check_capabilities()
+    }
+
+    /// Execute a command inside the governed capability-based sandbox.
+    pub async fn run_sandboxed_command(
+        &self,
+        program: &str,
+        args: &[String],
+    ) -> Result<SandboxOutput> {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.sandbox
+            .run_governed(
+                &self.governor,
+                program,
+                &arg_refs,
+                ActionInitiator::UiAction,
+                None,
+                self.shutdown_rx(),
+            )
+            .await
+            .map_err(|err| match err {
+                SandboxError::PolicyDenied(_) | SandboxError::PathEscape(_) => {
+                    RuntimeError::InvalidRequest(err.to_string())
+                }
+                SandboxError::Core(_)
+                | SandboxError::Timeout(_)
+                | SandboxError::Cancelled
+                | SandboxError::Execution(_) => RuntimeError::Unavailable(err.to_string()),
+            })
+    }
+
+    /// Read the current affective state, label, and recent emotion transitions.
+    pub fn emotion_state(
+        &self,
+        recent_limit: usize,
+    ) -> Result<(AffectiveState, EmotionLabel, Vec<EmotionTransition>)> {
+        let state = self.emotion.current_state()?;
+        let label = state.label();
+        let recent = self.emotion.recent_transitions(recent_limit)?;
+        Ok((state, label, recent))
     }
 
     /// Access the shared inference scheduler if an inference backend is configured.
@@ -886,12 +1029,35 @@ impl ClaraRuntime {
             ));
         };
 
+        let cfg = self.config();
+        let effective_max_tokens = max_tokens.max(1);
+        let system_prompt = cfg.persona.assemble_chat_system_prompt(&cfg.persona_name);
+        let budget_tokens = cfg
+            .inference
+            .max_context_tokens
+            .saturating_sub(effective_max_tokens.saturating_add(128));
+        let mandatory_est = (system_prompt.chars().count().div_ceil(3) + 8)
+            .saturating_add(content.chars().count().div_ceil(3) + 8);
+        if mandatory_est > budget_tokens {
+            return Err(RuntimeError::InvalidRequest(format!(
+                "mandatory system prompt and user message ({mandatory_est} estimated tokens) exceed available prompt budget ({budget_tokens} tokens)"
+            )));
+        }
+
         // Always persist the user turn before dispatching inference.
         let user_turn = self
             .sessions
             .submit_user_turn(session.id, &request_id, content, now)?;
+        self.mark_committed_save(now);
 
-        let cfg = self.config();
+        let trigger = classify_user_message_trigger(content);
+        let transition = self.emotion.apply_trigger(&trigger, now)?;
+        let affect = transition.state;
+        self.emit_event(RuntimeEvent::AffectiveStateChanged {
+            state: transition.state,
+            label: transition.new_label,
+        });
+
         let model_name = cfg
             .inference
             .default_model
@@ -901,40 +1067,6 @@ impl ClaraRuntime {
             self.sessions
                 .begin_assistant_turn(session.id, &request_id, Some(&model_name), now)?;
 
-        let current_turns = self.sessions.list_turns(session.id, usize::MAX, 0)?;
-        let continuity_turns = if session.fresh_context {
-            None
-        } else {
-            self.sessions
-                .latest_completed_continuity(Some(session.id), 8)?
-                .map(|(_, turns)| turns)
-        };
-        let memory_hits = self
-            .memory
-            .search_semantic(content, 5, AccessClass::PrivateUser, false, Some(now))
-            .unwrap_or_default();
-
-        let mut system_prompt = cfg.persona.assemble_chat_system_prompt(&cfg.persona_name);
-        if let Ok(summaries) = self.sessions.list_active_summaries(session.id) {
-            if !summaries.is_empty() {
-                system_prompt.push_str("\n\nActive session summaries:\n");
-                for summary in summaries {
-                    let _ = writeln!(system_prompt, "- {}", summary.summary);
-                }
-            }
-        }
-        let messages = assemble_prompt_with_budget(
-            &system_prompt,
-            Some(&session),
-            &current_turns,
-            continuity_turns.as_deref(),
-            &memory_hits,
-            content,
-            Some(&request_id),
-            cfg.inference.max_context_tokens,
-            None,
-        );
-
         let cancel_rx = self.cancellations.register_chat(&request_id);
         let scheduler = Arc::clone(scheduler);
         let runtime = Arc::clone(self);
@@ -943,13 +1075,58 @@ impl ClaraRuntime {
         let session_id_val = session.id;
         let user_turn_id = user_turn.id;
         let assistant_turn_id = assistant_turn.id;
+        let max_context_tokens = cfg.inference.max_context_tokens;
+        let session_for_task = session;
 
         let chat_handle = tokio::spawn(async move {
+            let mut checkpointer =
+                StreamingCheckpointer::new(Arc::clone(&runtime.sessions), assistant_turn_id);
+
+            let (messages, trace) = match ContextBuilder::build_chat_context_with_affect(
+                &runtime.sessions,
+                &runtime.memory,
+                Some(&scheduler),
+                &session_for_task,
+                &system_prompt,
+                &user_content,
+                &req_id_clone,
+                max_context_tokens,
+                effective_max_tokens,
+                24,
+                5,
+                fresh_context,
+                Utc::now(),
+                Some(&affect),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    runtime.cancellations.remove_chat(&req_id_clone);
+                    let _ = checkpointer.finalize(
+                        TurnStatus::Failed,
+                        0,
+                        0,
+                        0,
+                        None,
+                        0.0,
+                        Utc::now(),
+                    );
+                    runtime.emit_event(RuntimeEvent::ChatFailed {
+                        request_id: req_id_clone,
+                        error: err.to_string(),
+                        partial_content: String::new(),
+                    });
+                    return;
+                }
+            };
+            runtime.set_last_context_trace(trace);
+
             let (delta_tx, mut delta_rx) = mpsc::channel::<String>(64);
             let req = GenerateRequest {
                 model: model_name,
                 messages,
-                max_tokens: max_tokens.max(1),
+                max_tokens: effective_max_tokens,
                 temperature,
                 stop_token_ids: Vec::new(),
                 priority: InferencePriority::UserInterrupt,
@@ -959,8 +1136,6 @@ impl ClaraRuntime {
             let submit_fut = scheduler.submit_stream(req, cancel_rx, delta_tx);
             tokio::pin!(submit_fut);
 
-            let mut partial = String::new();
-            let mut delta_count: usize = 0;
             let mut rx_open = true;
 
             let outcome = loop {
@@ -968,19 +1143,17 @@ impl ClaraRuntime {
                     tokio::select! {
                         maybe_delta = delta_rx.recv() => {
                             if let Some(delta) = maybe_delta {
-                                partial.push_str(&delta);
-                                delta_count = delta_count.saturating_add(1);
+                                if let Ok(true) = checkpointer.push_delta(
+                                    &delta,
+                                    std::time::Instant::now(),
+                                    Utc::now(),
+                                ) {
+                                    runtime.mark_committed_save(Utc::now());
+                                }
                                 runtime.emit_event(RuntimeEvent::ChatDelta {
                                     request_id: req_id_clone.clone(),
                                     delta,
                                 });
-                                if delta_count % CHECKPOINT_DELTA_INTERVAL == 0 {
-                                    let _ = runtime.sessions.checkpoint_assistant_turn(
-                                        assistant_turn_id,
-                                        &partial,
-                                        Utc::now(),
-                                    );
-                                }
                             } else {
                                 rx_open = false;
                             }
@@ -996,7 +1169,7 @@ impl ClaraRuntime {
 
             // Drain any remaining buffered deltas after submit_stream resolves.
             while let Ok(delta) = delta_rx.try_recv() {
-                partial.push_str(&delta);
+                let _ = checkpointer.push_delta(&delta, std::time::Instant::now(), Utc::now());
                 runtime.emit_event(RuntimeEvent::ChatDelta {
                     request_id: req_id_clone.clone(),
                     delta,
@@ -1007,8 +1180,9 @@ impl ClaraRuntime {
 
             match outcome {
                 Ok(resp) => {
+                    let streamed = checkpointer.content().to_string();
                     let final_content = if resp.content.is_empty() {
-                        partial
+                        streamed.clone()
                     } else {
                         resp.content
                     };
@@ -1018,62 +1192,99 @@ impl ClaraRuntime {
                     let reasoning_tokens = resp.reasoning_tokens;
                     let ttft_ms = Some(resp.ttft_ms);
                     let total_ms = resp.total_ms;
+                    let finished_at = Utc::now();
 
-                    if let Err(err) = runtime.sessions.finish_assistant_turn(
-                        assistant_turn_id,
-                        TurnStatus::Completed,
-                        &final_content,
-                        prompt_tokens,
-                        completion_tokens,
-                        reasoning_tokens,
-                        ttft_ms,
-                        total_ms,
-                        Utc::now(),
-                    ) {
+                    let finalize_res = if final_content == streamed {
+                        checkpointer
+                            .finalize(
+                                TurnStatus::Completed,
+                                prompt_tokens,
+                                completion_tokens,
+                                reasoning_tokens,
+                                ttft_ms,
+                                total_ms,
+                                finished_at,
+                            )
+                            .map(|_| ())
+                    } else {
+                        let _ = checkpointer.flush(finished_at);
+                        runtime
+                            .sessions
+                            .finish_assistant_turn(
+                                assistant_turn_id,
+                                TurnStatus::Completed,
+                                &final_content,
+                                prompt_tokens,
+                                completion_tokens,
+                                reasoning_tokens,
+                                ttft_ms,
+                                total_ms,
+                                finished_at,
+                            )
+                            .map(|_| ())
+                    };
+                    if let Err(err) = finalize_res {
                         warn!(error = %err, "failed to finalize completed assistant turn");
+                    } else {
+                        runtime.mark_committed_save(finished_at);
                     }
 
                     let completed_at = Utc::now();
-                    if let Err(err) = runtime.memory.write_record(NewMemory {
-                        memory_class: MemoryClass::Episodic,
-                        content: format!("User: {user_content}"),
-                        subject_key: None,
-                        actor: Actor::User,
-                        source_provenance: "live_chat".to_string(),
-                        untrusted_source: false,
-                        observed_at: completed_at,
-                        valid_from: Some(completed_at),
-                        valid_until: None,
-                        confidence: 1.0,
-                        verification_status: VerificationStatus::Verified,
-                        access_class: AccessClass::Internal,
-                        project_id: None,
-                        event_id: None,
-                        idempotency_key: Some(format!("chat:{session_id_val}:{req_id_clone}:user")),
-                    }) {
+                    if let Err(err) = runtime.memory.write_emotive_record(
+                        NewMemory {
+                            memory_class: MemoryClass::Episodic,
+                            content: format!("User: {user_content}"),
+                            subject_key: None,
+                            actor: Actor::User,
+                            source_provenance: "live_chat".to_string(),
+                            untrusted_source: false,
+                            observed_at: completed_at,
+                            valid_from: Some(completed_at),
+                            valid_until: None,
+                            confidence: 1.0,
+                            verification_status: VerificationStatus::Verified,
+                            access_class: AccessClass::Internal,
+                            project_id: None,
+                            event_id: None,
+                            idempotency_key: Some(format!(
+                                "chat:{session_id_val}:{req_id_clone}:user"
+                            )),
+                        },
+                        Some("live_chat"),
+                        1,
+                        None,
+                        Some(&affect),
+                    ) {
                         warn!(error = %err, "failed to persist user episodic memory");
                     }
-                    if let Err(err) = runtime.memory.write_record(NewMemory {
-                        memory_class: MemoryClass::Episodic,
-                        content: format!("Clara: {final_content}"),
-                        subject_key: None,
-                        actor: Actor::Clara,
-                        source_provenance: "live_chat".to_string(),
-                        untrusted_source: false,
-                        observed_at: completed_at,
-                        valid_from: Some(completed_at),
-                        valid_until: None,
-                        confidence: 1.0,
-                        verification_status: VerificationStatus::Verified,
-                        access_class: AccessClass::Internal,
-                        project_id: None,
-                        event_id: None,
-                        idempotency_key: Some(format!(
-                            "chat:{session_id_val}:{req_id_clone}:assistant"
-                        )),
-                    }) {
+                    if let Err(err) = runtime.memory.write_emotive_record(
+                        NewMemory {
+                            memory_class: MemoryClass::Episodic,
+                            content: format!("Clara: {final_content}"),
+                            subject_key: None,
+                            actor: Actor::Clara,
+                            source_provenance: "live_chat".to_string(),
+                            untrusted_source: false,
+                            observed_at: completed_at,
+                            valid_from: Some(completed_at),
+                            valid_until: None,
+                            confidence: 1.0,
+                            verification_status: VerificationStatus::Verified,
+                            access_class: AccessClass::Internal,
+                            project_id: None,
+                            event_id: None,
+                            idempotency_key: Some(format!(
+                                "chat:{session_id_val}:{req_id_clone}:assistant"
+                            )),
+                        },
+                        Some("live_chat"),
+                        1,
+                        None,
+                        Some(&affect),
+                    ) {
                         warn!(error = %err, "failed to persist assistant episodic memory");
                     }
+                    runtime.mark_committed_save(completed_at);
 
                     runtime.emit_event(RuntimeEvent::ChatCompleted {
                         request_id: req_id_clone,
@@ -1089,18 +1300,20 @@ impl ClaraRuntime {
                     });
                 }
                 Err(InferenceError::Cancelled) => {
-                    if let Err(err) = runtime.sessions.finish_assistant_turn(
-                        assistant_turn_id,
+                    let partial = checkpointer.content().to_string();
+                    let finished_at = Utc::now();
+                    if let Err(err) = checkpointer.finalize(
                         TurnStatus::Cancelled,
-                        &partial,
                         0,
                         0,
                         0,
                         None,
                         0.0,
-                        Utc::now(),
+                        finished_at,
                     ) {
                         warn!(error = %err, "failed to finalize cancelled assistant turn");
+                    } else {
+                        runtime.mark_committed_save(finished_at);
                     }
                     runtime.emit_event(RuntimeEvent::ChatCancelled {
                         request_id: req_id_clone,
@@ -1108,18 +1321,20 @@ impl ClaraRuntime {
                     });
                 }
                 Err(err) => {
-                    if let Err(finish_err) = runtime.sessions.finish_assistant_turn(
-                        assistant_turn_id,
+                    let partial = checkpointer.content().to_string();
+                    let finished_at = Utc::now();
+                    if let Err(finish_err) = checkpointer.finalize(
                         TurnStatus::Failed,
-                        &partial,
                         0,
                         0,
                         0,
                         None,
                         0.0,
-                        Utc::now(),
+                        finished_at,
                     ) {
                         warn!(error = %finish_err, "failed to finalize failed assistant turn");
+                    } else {
+                        runtime.mark_committed_save(finished_at);
                     }
                     runtime.emit_event(RuntimeEvent::ChatFailed {
                         request_id: req_id_clone,
@@ -1140,7 +1355,7 @@ impl ClaraRuntime {
         }
 
         Ok(ChatDispatch {
-            session_id: session.id,
+            session_id: session_id_val,
             user_turn_id: user_turn.id,
             request_id,
         })
@@ -1149,6 +1364,334 @@ impl ClaraRuntime {
     /// Cancel an active chat request by `request_id`.
     pub fn cancel_chat(&self, request_id: &str) -> bool {
         self.cancellations.cancel_chat(request_id)
+    }
+
+    fn set_last_context_trace(&self, trace: ContextSelectionTrace) {
+        let mut guard = self
+            .last_context_trace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(trace);
+    }
+
+    fn mark_committed_save(&self, at: DateTime<Utc>) {
+        let mut guard = self
+            .last_committed_save
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(at);
+    }
+
+    /// Return the most recent [`ContextSelectionTrace`] recorded by `send_chat`.
+    #[must_use]
+    pub fn last_context_trace(&self) -> Option<ContextSelectionTrace> {
+        self.last_context_trace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Process up to `batch_size` pending items from the durable learning outbox.
+    pub async fn process_learning_outbox_once(&self, batch_size: usize) -> Result<usize> {
+        process_learning_outbox_batch(
+            &self.sessions,
+            &self.memory,
+            self.scheduler.as_ref(),
+            batch_size,
+            Utc::now(),
+        )
+        .await
+    }
+
+    /// Compute the current [`ContextStatusSnapshot`].
+    pub fn context_status(&self) -> Result<ContextStatusSnapshot> {
+        let now = Utc::now();
+        let mem_ok = self.memory.integrity_check()?;
+        let sess_ver = self.sessions.schema_version()?;
+        let persistence_health = if mem_ok && sess_ver > 0 {
+            "ok".to_string()
+        } else {
+            format!("degraded (memory_ok={mem_ok}, sessions_schema=v{sess_ver})")
+        };
+
+        let restore_status = self
+            .restore_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let last_committed_save = *self
+            .last_committed_save
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let last_context_trace = self.last_context_trace();
+
+        let (learning_pending, learning_cursor_seq) = self.sessions.outbox_stats()?;
+        let (_, turn_uncompressed, turn_compressed, turn_pinned) = self.sessions.storage_stats()?;
+        let (_, mem_uncompressed, mem_compressed, mem_pinned) = self.memory.storage_stats()?;
+
+        let logical_bytes = turn_uncompressed.saturating_add(mem_uncompressed);
+        let physical_bytes = turn_compressed.saturating_add(mem_compressed);
+        #[allow(clippy::cast_precision_loss)]
+        let compression_ratio = if physical_bytes > 0 {
+            logical_bytes as f64 / physical_bytes as f64
+        } else {
+            1.0
+        };
+        let protected_count = turn_pinned.saturating_add(mem_pinned);
+
+        let retention_policy = self.governor.retention_policy()?;
+        let quota_status = self.governor.retention_quota_status(now)?;
+        let affective_state = self.emotion.current_state()?;
+        let emotion_label = affective_state.label();
+
+        Ok(ContextStatusSnapshot {
+            persistence_health,
+            restore_status,
+            last_committed_save,
+            learning_pending,
+            learning_cursor_seq,
+            logical_bytes,
+            physical_bytes,
+            compression_ratio,
+            last_context_trace,
+            retention_policy,
+            quota_status,
+            protected_count,
+            affective_state,
+            emotion_label,
+        })
+    }
+
+    /// Inspect memory records with optional query filtering.
+    pub fn inspect_memory_sources(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>> {
+        let bounded = limit.clamp(1, 200);
+        if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
+            let hits = self.memory.search_semantic(
+                q,
+                bounded,
+                AccessClass::PrivateUser,
+                true,
+                None,
+            )?;
+            if !hits.is_empty() {
+                return Ok(hits.into_iter().map(|h| h.record).collect());
+            }
+            let q_lower = q.to_lowercase();
+            let recent = self
+                .memory
+                .list_recent_records(None, AccessClass::PrivateUser, bounded.max(50), None)?;
+            return Ok(recent
+                .into_iter()
+                .filter(|r| r.content.to_lowercase().contains(&q_lower))
+                .take(bounded)
+                .collect());
+        }
+        Ok(self
+            .memory
+            .list_recent_records(None, AccessClass::PrivateUser, bounded, None)?)
+    }
+
+    /// Pin or unpin a memory record to protect it from non-explicit retention deletion.
+    pub fn pin_memory(&self, memory_id: RecordId, pinned: bool) -> Result<()> {
+        self.memory.set_pinned(memory_id, pinned, Utc::now())?;
+        Ok(())
+    }
+
+    /// Correct a memory record's content with full audit history.
+    pub fn correct_memory(
+        &self,
+        target_id: RecordId,
+        corrected_content: &str,
+        reason: &str,
+    ) -> Result<MemoryRecord> {
+        let updated =
+            self.memory
+                .correct_record(target_id, corrected_content, 1.0, &Actor::User, reason)?;
+        self.mark_committed_save(Utc::now());
+        Ok(updated)
+    }
+
+    /// Read the active retention policy.
+    pub fn retention_policy(&self) -> Result<RetentionPolicy> {
+        Ok(self.governor.retention_policy()?)
+    }
+
+    /// Update the active retention policy.
+    pub fn set_retention_policy(
+        &self,
+        policy: RetentionPolicy,
+        grant: Option<&ExplicitUserGrant>,
+    ) -> Result<RetentionPolicy> {
+        Ok(self
+            .governor
+            .set_retention_policy(policy, grant, "user", Utc::now())?)
+    }
+
+    /// Revoke/disable the active retention policy.
+    pub fn revoke_retention_policy(&self) -> Result<RetentionPolicy> {
+        Ok(self.governor.revoke_retention_policy(Utc::now())?)
+    }
+
+    /// Build a [`DeletionPlan`] preview for the specified `target_ids`.
+    pub fn preview_retention_sweep(
+        &self,
+        reason: &str,
+        explicit_forget: bool,
+        target_ids: &[RecordId],
+    ) -> Result<DeletionPlan> {
+        let now = Utc::now();
+        let policy = self.governor.retention_policy()?;
+        let mut items = Vec::new();
+        let mut excluded_ids = Vec::new();
+        let mut total_uncompressed_bytes = 0u64;
+
+        for &id in target_ids {
+            let Some(rec) = self.memory.get_record(id)? else {
+                excluded_ids.push(id.to_string());
+                continue;
+            };
+            if !explicit_forget && rec.pinned && !policy.allow_pinned {
+                excluded_ids.push(id.to_string());
+                continue;
+            }
+            let age_secs = u64::try_from(
+                now.signed_duration_since(rec.observed_at)
+                    .num_seconds()
+                    .max(0),
+            )
+            .unwrap_or(0);
+            let uncompressed_bytes = u64::try_from(rec.content.len()).unwrap_or(u64::MAX);
+            total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(uncompressed_bytes);
+            items.push(DeletionPlanItem {
+                record_id: id.to_string(),
+                store_kind: "memory".to_string(),
+                revision: rec.revision.0,
+                uncompressed_bytes,
+                content_sha256: sha256_hex(rec.content.as_bytes()),
+                pinned: rec.pinned,
+                age_secs,
+                dependencies: Vec::new(),
+            });
+        }
+
+        Ok(DeletionPlan {
+            plan_id: RecordId::new().to_string(),
+            policy_version: policy.policy_version,
+            eligible_snapshot_count: u64::try_from(items.len()).unwrap_or(u64::MAX),
+            items,
+            excluded_ids,
+            total_uncompressed_bytes,
+            reason: reason.to_string(),
+            explicit_forget,
+            created_at: now,
+        })
+    }
+
+    /// Execute a [`DeletionPlan`] through [`AutonomyGovernor`] permit authorization.
+    pub fn execute_retention_sweep(
+        &self,
+        plan: &DeletionPlan,
+        explicit_grant: Option<&ExplicitUserGrant>,
+    ) -> Result<usize> {
+        let now = Utc::now();
+        let policy = self.governor.retention_policy()?;
+        let permit = if plan.explicit_forget {
+            let grant = explicit_grant.ok_or_else(|| {
+                RuntimeError::InvalidRequest(
+                    "explicit_forget retention sweep requires an ExplicitUserGrant".to_string(),
+                )
+            })?;
+            self.governor.authorize_explicit_forget(plan, grant, now)?
+        } else {
+            self.governor.authorize_retention_plan(plan, now)?
+        };
+
+        let mut manifest_entries: Vec<DeletionManifestEntry> = Vec::with_capacity(plan.items.len());
+        for item in &plan.items {
+            let res: Result<DeletionManifestEntry> = if item.store_kind.as_str() == "session_turn" {
+                let id = item.record_id.parse::<RecordId>().map_err(|e| {
+                    RuntimeError::InvalidRequest(format!("invalid turn id {}: {e}", item.record_id))
+                })?;
+                if plan.explicit_forget {
+                    Ok(self.sessions.forget_turn(id, &permit, now)?)
+                } else {
+                    Ok(self
+                        .sessions
+                        .tombstone_turn(id, &permit, policy.grace_period_secs, now)?)
+                }
+            } else {
+                let id = item.record_id.parse::<RecordId>().map_err(|e| {
+                    RuntimeError::InvalidRequest(format!(
+                        "invalid memory id {}: {e}",
+                        item.record_id
+                    ))
+                })?;
+                if plan.explicit_forget {
+                    Ok(self
+                        .memory
+                        .forget_record(id, &permit, &plan.reason, now)?)
+                } else {
+                    Ok(self.memory.tombstone_record(
+                        id,
+                        &permit,
+                        policy.grace_period_secs,
+                        &plan.reason,
+                        now,
+                    )?)
+                }
+            };
+            match res {
+                Ok(entry) => manifest_entries.push(entry),
+                Err(err) => {
+                    let _ = self.governor.release_deletion_permit(&permit, now);
+                    return Err(err);
+                }
+            }
+        }
+
+        self.governor
+            .complete_deletion_permit(&permit, &manifest_entries, now)?;
+        self.mark_committed_save(now);
+        Ok(manifest_entries.len())
+    }
+
+    /// Restore a tombstoned memory record before its grace period expires.
+    pub fn restore_tombstoned_memory(&self, memory_id: RecordId) -> Result<()> {
+        self.memory.restore_tombstoned(memory_id, Utc::now())?;
+        Ok(())
+    }
+
+    /// Create consistent hot `SQLite` backups of `sessions`, `memory`, `governor`, and `emotion`.
+    pub fn create_context_checkpoint(&self) -> Result<(String, Vec<String>)> {
+        let now = Utc::now();
+        let checkpoint_dir = self
+            .paths
+            .data_dir
+            .join("checkpoints")
+            .join(format!("ckpt-{}", now.format("%Y%m%dT%H%M%S%.3fZ")));
+        std::fs::create_dir_all(&checkpoint_dir)?;
+        self.sessions
+            .backup_to(&checkpoint_dir.join("sessions.sqlite3"))?;
+        self.memory
+            .backup_to(&checkpoint_dir.join("memory.sqlite3"))?;
+        self.governor
+            .backup_to(&checkpoint_dir.join("governor.sqlite3"))?;
+        self.emotion
+            .backup_to(&checkpoint_dir.join("emotion.sqlite3"))?;
+        self.mark_committed_save(now);
+        Ok((
+            checkpoint_dir.display().to_string(),
+            vec![
+                "sessions.sqlite3".to_string(),
+                "memory.sqlite3".to_string(),
+                "governor.sqlite3".to_string(),
+                "emotion.sqlite3".to_string(),
+            ],
+        ))
     }
 
     /// Evaluate active projects under governor and emergency-stop gates.
@@ -1300,6 +1843,25 @@ impl ClaraRuntime {
             }
         }
 
+        let learning_handle = {
+            let mut guard = self.learning_worker_handle.lock().await;
+            guard.take()
+        };
+        if let Some(mut h) = learning_handle {
+            match tokio::time::timeout(Duration::from_secs(5), &mut h).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if !err.is_cancelled() {
+                        warn!(error = %err, "learning worker join error");
+                    }
+                }
+                Err(_) => {
+                    warn!("learning worker did not exit within 5s; aborting");
+                    h.abort();
+                }
+            }
+        }
+
         let chat_handles = {
             let mut guard = self
                 .chat_handles
@@ -1340,7 +1902,7 @@ impl ClaraRuntime {
 }
 
 fn resolve_llama_urls(config: &ClaraConfig) -> (String, String) {
-    let raw = ["LLAMA_SERVER_URL", "DREADNOUGHT_URL"]
+    let raw = ["LLAMA_SERVER_URL", "INFER_URL"]
         .into_iter()
         .find_map(|key| {
             std::env::var(key)

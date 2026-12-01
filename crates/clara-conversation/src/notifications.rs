@@ -52,7 +52,7 @@ impl NotificationDispatcher {
     fn init(conn: Connection, quiet_hours: QuietHours, min_interval_secs: i64) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(
