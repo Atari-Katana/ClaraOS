@@ -184,6 +184,39 @@ fn resolve_model_path(model: &Path) -> PathBuf {
     model.to_path_buf()
 }
 
+/// Draft-model arguments, including the explicit speculative type required by
+/// recent `llama-server` builds to actually use the loaded draft model.
+fn speculative_args(cfg: &LlamaCppConfig) -> Vec<OsString> {
+    let Some(draft) = cfg.draft_model.as_ref().filter(|_| cfg.spec_enabled) else {
+        return Vec::new();
+    };
+    let depth: OsString = cfg.spec_depth.clamp(1, 16).to_string().into();
+    if let Some(hf_draft) = parse_hf_repo(draft) {
+        vec![
+            "--spec-type".into(),
+            "draft-simple".into(),
+            "--hf-repo-draft".into(),
+            hf_draft.into(),
+            "--spec-draft-n-max".into(),
+            depth,
+        ]
+    } else {
+        let resolved_draft = resolve_model_path(draft);
+        if resolved_draft.exists() {
+            vec![
+                "--spec-type".into(),
+                "draft-simple".into(),
+                "--spec-draft-model".into(),
+                resolved_draft.into_os_string(),
+                "--spec-draft-n-max".into(),
+                depth,
+            ]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 fn pick_free_port() -> Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| InferenceError::Process(format!("failed to bind ephemeral port: {e}")))?;
@@ -556,24 +589,7 @@ impl LlamaCppBackend {
                 cmd.arg("--model").arg(resolved);
             }
         }
-        if cfg.spec_enabled {
-            if let Some(ref draft) = cfg.draft_model {
-                if let Some(hf_draft) = parse_hf_repo(draft) {
-                    cmd.arg("--hf-repo-draft")
-                        .arg(hf_draft)
-                        .arg("--spec-draft-n-max")
-                        .arg(cfg.spec_depth.clamp(1, 16).to_string());
-                } else {
-                    let resolved_draft = resolve_model_path(draft);
-                    if resolved_draft.exists() {
-                        cmd.arg("--spec-draft-model")
-                            .arg(resolved_draft)
-                            .arg("--spec-draft-n-max")
-                            .arg(cfg.spec_depth.clamp(1, 16).to_string());
-                    }
-                }
-            }
-        }
+        cmd.args(speculative_args(&cfg));
 
         let started = Instant::now();
         let child = match cmd.spawn() {
@@ -1363,6 +1379,34 @@ mod tests {
             build_ld_library_path(Path::new("llama-server"), Some(OsStr::new("/usr/lib"))),
             None
         );
+    }
+
+    #[test]
+    fn speculative_args_enable_draft_simple_for_existing_draft() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let draft = tmp.path().join("draft.gguf");
+        std::fs::write(&draft, b"").unwrap();
+
+        let mut cfg = LlamaCppConfig::isolated(tmp.path(), None, 512).unwrap();
+        cfg.draft_model = Some(draft.clone());
+        cfg.spec_enabled = true;
+        cfg.spec_depth = 2;
+
+        let args: Vec<String> = speculative_args(&cfg)
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--spec-type" && w[1] == "draft-simple"));
+        let draft_arg = draft.to_string_lossy().into_owned();
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--spec-draft-model" && w[1] == draft_arg));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--spec-draft-n-max" && w[1] == "2"));
     }
 
     #[test]

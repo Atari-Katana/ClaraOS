@@ -372,13 +372,13 @@ if [[ -z "${LLAMA_SERVER_URL:-}" ]]; then
             fi
             if [[ "$SPEC_ENABLED" == "true" && -n "$DRAFT_MODEL" ]]; then
                 if [[ "$DRAFT_MODEL" =~ ^https?://huggingface\.co/(.+)$ ]]; then
-                    ARGS+=(--hf-repo-draft "${BASH_REMATCH[1]%/}" --spec-draft-n-max "${SPEC_DEPTH:-2}")
+                    ARGS+=(--spec-type draft-simple --hf-repo-draft "${BASH_REMATCH[1]%/}" --spec-draft-n-max "${SPEC_DEPTH:-2}")
                 elif [[ ! -f "$DRAFT_MODEL" && ! "$DRAFT_MODEL" =~ ^(/|\.) && ! "$DRAFT_MODEL" =~ \.gguf$ && "$DRAFT_MODEL" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]]; then
-                    ARGS+=(--hf-repo-draft "$DRAFT_MODEL" --spec-draft-n-max "${SPEC_DEPTH:-2}")
+                    ARGS+=(--spec-type draft-simple --hf-repo-draft "$DRAFT_MODEL" --spec-draft-n-max "${SPEC_DEPTH:-2}")
                 else
                     DRAFT_MODEL="$(resolve_model_path "$DRAFT_MODEL")"
                     if [[ -f "$DRAFT_MODEL" ]]; then
-                        ARGS+=(--spec-draft-model "$DRAFT_MODEL" --spec-draft-n-max "${SPEC_DEPTH:-2}")
+                        ARGS+=(--spec-type draft-simple --spec-draft-model "$DRAFT_MODEL" --spec-draft-n-max "${SPEC_DEPTH:-2}")
                     fi
                 fi
             fi

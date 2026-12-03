@@ -643,7 +643,7 @@ if [[ -z "${LLAMA_SERVER_URL:-}" ]]; then
             -ngl "${LLAMA_SERVER_NGL:-99}"
         )
         if [[ "$CFG_SPEC_ENABLED" == "true" && -n "${DRAFT_MODEL_PATH:-}" && -f "${DRAFT_MODEL_PATH:-}" ]]; then
-            LLAMA_ARGS+=(-md "$DRAFT_MODEL_PATH" --draft-max "${CFG_SPEC_DEPTH:-2}")
+            LLAMA_ARGS+=(--spec-draft-model "$DRAFT_MODEL_PATH" --spec-type draft-simple --spec-draft-n-max "${CFG_SPEC_DEPTH:-2}")
         fi
         "$LLAMA_SERVER_BIN" "${LLAMA_ARGS[@]}" >"$LLAMA_SERVER_LOG" 2>&1 &
         LLAMA_SERVER_PID=$!
