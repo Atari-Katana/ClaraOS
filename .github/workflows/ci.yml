@@ -53,5 +53,3 @@ jobs:
         run: cargo run --offline -p clara-daemon --bin clara-os -- --check-config
       - name: Headless check clara-gpui
         run: cargo +nightly run --offline -p clara-gpui --bin clara-gpui -- --headless-check
-      - name: Compile clara-bench benchmarks
-        run: cargo bench -p clara-bench --no-run --offline

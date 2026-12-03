@@ -117,17 +117,34 @@ impl AudioCapture for SubprocessAudioBackend {
                 return Err(VoiceError::Cancelled);
             }
 
-            let name = bin
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
+            let name = bin.file_name().and_then(|n| n.to_str()).unwrap_or_default();
             let mut cmd = Command::new(bin);
             if name == "arecord" {
-                cmd.args(["-q", "-f", "S16_LE", "-c", "1", "-r", &sample_rate_hz.to_string(), "-t", "raw", "-"]);
+                cmd.args([
+                    "-q",
+                    "-f",
+                    "S16_LE",
+                    "-c",
+                    "1",
+                    "-r",
+                    &sample_rate_hz.to_string(),
+                    "-t",
+                    "raw",
+                    "-",
+                ]);
             } else if name == "parec" {
-                cmd.args(["--format=s16le", "--channels=1", &format!("--rate={sample_rate_hz}")]);
+                cmd.args([
+                    "--format=s16le",
+                    "--channels=1",
+                    &format!("--rate={sample_rate_hz}"),
+                ]);
             } else {
-                cmd.args(["--format=s16", "--channels=1", &format!("--rate={sample_rate_hz}"), "-"]);
+                cmd.args([
+                    "--format=s16",
+                    "--channels=1",
+                    &format!("--rate={sample_rate_hz}"),
+                    "-",
+                ]);
             }
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -198,10 +215,7 @@ impl AudioPlayback for SubprocessAudioBackend {
                 return Err(VoiceError::Cancelled);
             }
 
-            let name = bin
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
+            let name = bin.file_name().and_then(|n| n.to_str()).unwrap_or_default();
             let mut cmd = Command::new(bin);
             if name == "aplay" {
                 cmd.args([

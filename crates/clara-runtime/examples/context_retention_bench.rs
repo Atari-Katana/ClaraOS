@@ -77,7 +77,11 @@ fn percentile_ms(sorted_ns: &[u64], pct: f64) -> f64 {
     if sorted_ns.is_empty() {
         return 0.0;
     }
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
     let idx = ((sorted_ns.len() - 1) as f64 * pct).round() as usize;
     sorted_ns[idx.min(sorted_ns.len() - 1)] as f64 / 1_000_000.0
 }
@@ -145,8 +149,15 @@ fn bench_codec_throughput() -> DynResult<()> {
     black_box(last_enc);
 
     let total_mb = (buf_bytes * iterations) as f64 / (1024.0 * 1024.0);
-    println!("  Buffer size:         {:.2} MiB ({iterations} iterations)", buf_bytes as f64 / (1024.0 * 1024.0));
-    println!("  Encoded size:        {:.2} KiB (ratio {:.2}x)", sample_blob.len() as f64 / 1024.0, ratio);
+    println!(
+        "  Buffer size:         {:.2} MiB ({iterations} iterations)",
+        buf_bytes as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "  Encoded size:        {:.2} KiB (ratio {:.2}x)",
+        sample_blob.len() as f64 / 1024.0,
+        ratio
+    );
     println!("  Encode throughput:   {:.2} MB/s", total_mb / enc_secs);
     println!("  Decode throughput:   {:.2} MB/s", total_mb / dec_secs);
     Ok(())
@@ -192,13 +203,8 @@ fn bench_raw_vs_lz4_storage() -> DynResult<()> {
             let seq = (i + 1) as u64;
             logical_total += text.len();
 
-            let (raw_blob, _) = encode_bytes_with_policy(
-                text.as_bytes(),
-                SerializationKind::Utf8,
-                id,
-                seq,
-                true,
-            )?;
+            let (raw_blob, _) =
+                encode_bytes_with_policy(text.as_bytes(), SerializationKind::Utf8, id, seq, true)?;
             let (lz4_blob, _) = encode_utf8(&text, id, seq)?;
             raw_blob_total += raw_blob.len();
             lz4_blob_total += lz4_blob.len();
@@ -219,13 +225,38 @@ fn bench_raw_vs_lz4_storage() -> DynResult<()> {
     let raw_disk = sqlite_bundle_bytes(&raw_db_path);
     let lz4_disk = sqlite_bundle_bytes(&lz4_db_path);
 
-    println!("  Records:             {turn_count} x {turn_size} B ({:.2} MiB logical)", logical_total as f64 / (1024.0 * 1024.0));
-    println!("  Raw envelope bytes:  {} B ({:.2} MiB)", raw_blob_total, raw_blob_total as f64 / (1024.0 * 1024.0));
-    println!("  LZ4 envelope bytes:  {} B ({:.2} KiB)", lz4_blob_total, lz4_blob_total as f64 / 1024.0);
-    println!("  Envelope ratio:      {:.2}x", raw_blob_total as f64 / lz4_blob_total as f64);
-    println!("  Raw SQLite+WAL disk: {} B ({:.2} MiB)", raw_disk, raw_disk as f64 / (1024.0 * 1024.0));
-    println!("  LZ4 SQLite+WAL disk: {} B ({:.2} KiB)", lz4_disk, lz4_disk as f64 / 1024.0);
-    println!("  Disk footprint ratio:{:.2}x", raw_disk as f64 / lz4_disk.max(1) as f64);
+    println!(
+        "  Records:             {turn_count} x {turn_size} B ({:.2} MiB logical)",
+        logical_total as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "  Raw envelope bytes:  {} B ({:.2} MiB)",
+        raw_blob_total,
+        raw_blob_total as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "  LZ4 envelope bytes:  {} B ({:.2} KiB)",
+        lz4_blob_total,
+        lz4_blob_total as f64 / 1024.0
+    );
+    println!(
+        "  Envelope ratio:      {:.2}x",
+        raw_blob_total as f64 / lz4_blob_total as f64
+    );
+    println!(
+        "  Raw SQLite+WAL disk: {} B ({:.2} MiB)",
+        raw_disk,
+        raw_disk as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "  LZ4 SQLite+WAL disk: {} B ({:.2} KiB)",
+        lz4_disk,
+        lz4_disk as f64 / 1024.0
+    );
+    println!(
+        "  Disk footprint ratio:{:.2}x",
+        raw_disk as f64 / lz4_disk.max(1) as f64
+    );
     Ok(())
 }
 
@@ -245,7 +276,12 @@ fn bench_synchronous_full_vs_normal() -> DynResult<()> {
     for i in 0..n_turns {
         let req_id = format!("req-full-{i}");
         let t0 = Instant::now();
-        store.submit_user_turn(session.id, &req_id, &turn_text, now + Duration::milliseconds(i as i64))?;
+        store.submit_user_turn(
+            session.id,
+            &req_id,
+            &turn_text,
+            now + Duration::milliseconds(i as i64),
+        )?;
         full_ns.push(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
     }
     full_ns.sort_unstable();
@@ -504,7 +540,8 @@ fn bench_archive_100mib_retrieval() -> DynResult<()> {
     println!(
         "  Archive logical size:{:.2} MiB (SQLite+WAL: {:.2} MiB)",
         total_logical_bytes as f64 / (1024.0 * 1024.0),
-        (sqlite_bundle_bytes(&sess_path) + sqlite_bundle_bytes(&mem_path)) as f64 / (1024.0 * 1024.0)
+        (sqlite_bundle_bytes(&sess_path) + sqlite_bundle_bytes(&mem_path)) as f64
+            / (1024.0 * 1024.0)
     );
     println!("  Selected window:     {last_trace_turns} turns, {last_trace_mems} memories");
     println!(
@@ -568,8 +605,13 @@ fn bench_learning_backlog_drain() -> DynResult<()> {
     let rate = drained as f64 / elapsed.as_secs_f64();
 
     println!("  Pending before:      {pending_before}");
-    println!("  Drained items:       {drained} (pending after={pending_after}, cursor_seq={cursor_seq})");
-    println!("  Elapsed:             {:.2} ms", elapsed.as_secs_f64() * 1000.0);
+    println!(
+        "  Drained items:       {drained} (pending after={pending_after}, cursor_seq={cursor_seq})"
+    );
+    println!(
+        "  Elapsed:             {:.2} ms",
+        elapsed.as_secs_f64() * 1000.0
+    );
     println!("  Drain rate:          {:.2} items/sec", rate);
     Ok(())
 }

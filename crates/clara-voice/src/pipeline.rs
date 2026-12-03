@@ -118,7 +118,10 @@ impl TtsStreamSink {
 
             full_reply.push_str(&delta);
             for clause in chunker.push_delta(&delta) {
-                let audio = self.tts.synthesize_clause(&clause, cancel_rx.clone()).await?;
+                let audio = self
+                    .tts
+                    .synthesize_clause(&clause, cancel_rx.clone())
+                    .await?;
                 if let Some(ref pb) = self.playback {
                     pb.play_pcm(&audio, cancel_rx.clone()).await?;
                 }
@@ -614,13 +617,13 @@ mod tests {
         drop(delta_tx);
 
         let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let metrics = pipe.stream_tokens_to_tts(delta_rx, cancel_rx).await.unwrap();
+        let metrics = pipe
+            .stream_tokens_to_tts(delta_rx, cancel_rx)
+            .await
+            .unwrap();
 
         assert_eq!(metrics.tts_clauses_spoken, 2);
-        assert_eq!(
-            played_clauses.load(std::sync::atomic::Ordering::SeqCst),
-            2
-        );
+        assert_eq!(played_clauses.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(
             played_samples.load(std::sync::atomic::Ordering::SeqCst),
             metrics.total_samples

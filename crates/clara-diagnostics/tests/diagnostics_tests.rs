@@ -448,3 +448,70 @@ async fn context_retention_diagnostic_check_passes() {
     assert!(res.observed.contains("zero-deletion enforced"));
     assert!(res.observed.contains("synchronous=FULL"));
 }
+
+#[tokio::test]
+async fn truth_guard_diagnostic_check_passes() {
+    for profile in [
+        RunProfile::QuickCheck,
+        RunProfile::OfflineTests,
+        RunProfile::FullTest,
+    ] {
+        let selected = select_checks(profile, None, &[]);
+        assert!(
+            selected.iter().any(|c| c.id == "CORE-TRUTH-GUARD"),
+            "CORE-TRUTH-GUARD missing from {profile:?}"
+        );
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let paths = make_paths(tmp.path());
+    let store = DiagnosticsStore::open(&paths.state_dir.join("diagnostics")).unwrap();
+    let runner = DiagnosticsRunner::new(RunnerConfig::new(paths));
+
+    let record = runner
+        .run(
+            RunProfile::Selected,
+            &["CORE-TRUTH-GUARD".to_string()],
+            &store,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(record.aggregate, RunAggregate::Passed);
+    assert_eq!(record.results.len(), 1);
+    let res = &record.results[0];
+    assert_eq!(res.check_id, "CORE-TRUTH-GUARD");
+    assert_eq!(res.outcome, CheckOutcome::Pass, "{}", res.observed);
+
+    // The manifest and observed text must scope the guarantee: prompt rules are
+    // mitigation, and only structured status channels are guarded.
+    let def = coverage_manifest()
+        .into_iter()
+        .find(|d| d.id == "CORE-TRUTH-GUARD")
+        .expect("CORE-TRUTH-GUARD must be in coverage_manifest");
+    assert_eq!(res.expected, def.expected_assertions.join("; "));
+    assert!(
+        res.expected.contains("prompt-level mitigation"),
+        "expected text must scope TRUTH_RULES to prompt-level mitigation: {}",
+        res.expected
+    );
+    assert!(
+        res.expected
+            .contains("free-form chat prose is not post-filtered"),
+        "expected text must state the non-enforced chat boundary: {}",
+        res.expected
+    );
+    assert!(
+        def.description
+            .contains("free-form chat prose is not post-filtered"),
+        "description must state the non-enforced chat boundary: {}",
+        def.description
+    );
+    assert!(
+        res.observed.contains("prompt-level mitigation only"),
+        "observed text must not overclaim the chat guarantee: {}",
+        res.observed
+    );
+}

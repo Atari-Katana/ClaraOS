@@ -138,9 +138,9 @@ impl NotificationDispatcher {
             return Ok(None);
         };
 
-        let id = uuid::Uuid::parse_str(&id_s)
-            .map(RecordId)
-            .map_err(|e| ClaraError::Validation(format!("invalid notification id '{id_s}': {e}")))?;
+        let id = uuid::Uuid::parse_str(&id_s).map(RecordId).map_err(|e| {
+            ClaraError::Validation(format!("invalid notification id '{id_s}': {e}"))
+        })?;
 
         tx.execute(
             "UPDATE notifications SET delivered_at = ?1 WHERE id = ?2",

@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use clara_cognition::{CognitiveBudget, CognitiveDecision, CognitiveLoop, CycleOutcome, InferReasoner};
+use clara_cognition::{
+    CognitiveBudget, CognitiveDecision, CognitiveLoop, CycleOutcome, InferReasoner,
+};
 use clara_core::temporal::Actor;
 use clara_core::{AffectiveTrigger, ClaraConfig, ClaraPaths, GoalStatus, PersonaIdentity, Result};
 use clara_governor::AutonomyControlState;

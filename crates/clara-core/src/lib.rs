@@ -12,6 +12,7 @@ pub mod identity;
 pub mod license;
 pub mod onboarding;
 pub mod temporal;
+pub mod truth_guard;
 
 pub use autonomy::{
     ActionTelemetry, BehavioralProfile, ConsolidationFeedback, DriveSignal, GoalFeedback,
@@ -20,8 +21,8 @@ pub use autonomy::{
 pub use codec::{
     decode_bytes, decode_json, decode_utf8, encode_bytes, encode_bytes_with_policy, encode_json,
     encode_utf8, parse_header, CodecError, CodecKind, CodecMetrics, EnvelopeHeader,
-    SerializationKind, ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, ENVELOPE_VERSION,
-    MAX_COMPRESSED_BYTES, MAX_DECOMPRESSED_BYTES, RAW_THRESHOLD_BYTES,
+    SerializationKind, ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, ENVELOPE_VERSION, MAX_COMPRESSED_BYTES,
+    MAX_DECOMPRESSED_BYTES, RAW_THRESHOLD_BYTES,
 };
 pub use config::{
     atomic_write_bytes, authoritative_autonomy_policy_section, AutonomyConfig, ClaraConfig,
@@ -40,4 +41,10 @@ pub use license::{
 pub use onboarding::{
     probe_hardware, recommend_model, verify_sha256_file, HardwareProfile, ModelRecommendation,
     ResumableDownloadPlan,
+};
+pub use truth_guard::{
+    guard_status, ApprovedStatusSet, StatusGuardDecision, StatusGuardMetrics,
+    StatusGuardMetricsSnapshot, StatusGuardOutcome, StatusScope, TruthGuardError,
+    MAX_APPROVED_ENTRIES_PER_SCOPE, MAX_APPROVED_TOTAL_BYTES_PER_SCOPE, MAX_STATUS_BYTES,
+    TRUTH_RULES, UNVERIFIED_STATUS,
 };

@@ -200,16 +200,16 @@ impl BehavioralProfile {
         if feedback.novelty_baseline_delta.is_finite() {
             self.curiosity_bias =
                 (self.curiosity_bias + feedback.novelty_baseline_delta).clamp(0.1, 0.95);
-            self.weights.novelty_weight =
-                (self.weights.novelty_weight + feedback.novelty_baseline_delta * 0.25)
-                    .clamp(0.05, 0.70);
+            self.weights.novelty_weight = (self.weights.novelty_weight
+                + feedback.novelty_baseline_delta * 0.25)
+                .clamp(0.05, 0.70);
         }
         if feedback.relevance_baseline_delta.is_finite() {
             self.persistence_bias =
                 (self.persistence_bias + feedback.relevance_baseline_delta).clamp(0.1, 0.95);
-            self.weights.relevance_weight =
-                (self.weights.relevance_weight + feedback.relevance_baseline_delta * 0.25)
-                    .clamp(0.05, 0.70);
+            self.weights.relevance_weight = (self.weights.relevance_weight
+                + feedback.relevance_baseline_delta * 0.25)
+                .clamp(0.05, 0.70);
         }
         if !feedback.promoted_patterns.is_empty() {
             let count =

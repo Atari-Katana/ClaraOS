@@ -252,9 +252,9 @@ mod tests {
     fn resumable_download_verifies_sha256_and_promotes() {
         let tmp = TempDir::new().expect("tempdir");
         let dest = tmp.path().join("model.gguf");
-        let expected_sha256 =
-            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
-        let plan = ResumableDownloadPlan::new("https://local.invalid/model.gguf", &dest, expected_sha256);
+        let expected_sha256 = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+        let plan =
+            ResumableDownloadPlan::new("https://local.invalid/model.gguf", &dest, expected_sha256);
         fs::write(&plan.part_path, b"hello world").expect("write part");
         assert!(plan.finalize_verified().expect("finalize"));
         assert!(dest.exists());

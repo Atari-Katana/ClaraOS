@@ -1,96 +1,121 @@
-//! Restrained Victorian color palette, circa-1895 serif fonts, and GPUI Kit theme integration.
+//! `ClaraOS` Aged Parchment & Burgundy-Aubergine color palette and GPUI Kit theme integration.
 
-use std::borrow::Cow;
+use std::rc::Rc;
 
 use gpui::{hsla, rgb, App, Hsla};
-use gpui_component::Theme;
+use gpui_component::{Theme, ThemeConfig, ThemeConfigColors, ThemeMode};
 
-/// 1894–1895 Gilded Age editorial serif (Century / URW C059) for body & UI copy.
-pub const GILDED_SERIF_FAMILY: &str = "C059";
-/// 19th-century Victorian display titling serif (Girassol) for headings & masthead.
-pub const VICTORIAN_TITLE_FAMILY: &str = "Girassol";
+/// Aged parchment / cream paper page background `#F3E9D2`.
+pub const CANVAS_HEX: u32 = 0x00F3_E9D2;
+/// Slightly darker parchment for cards and sidebars `#E8DCC3`.
+pub const SURFACE_HEX: u32 = 0x00E8_DCC3;
+/// Elevated warm parchment for inputs and user cards `#EFE4CB`.
+pub const SURFACE_ELEVATED_HEX: u32 = 0x00EF_E4CB;
+/// Accent gold for borders, rules, icons, and decorative details `#B08D57`.
+pub const BORDER_HEX: u32 = 0x00B0_8D57;
+/// Sepia-black ink for body copy `#2A211C`.
+pub const INK_PRIMARY_HEX: u32 = 0x002A_211C;
+/// Muted warm sepia for secondary labels and telemetry `#5E4D42`.
+pub const INK_SECONDARY_HEX: u32 = 0x005E_4D42;
+/// Aged parchment ink for text on dark burgundy or forest-green surfaces `#F3E9D2`.
+pub const INK_ON_DARK_HEX: u32 = 0x00F3_E9D2;
+/// Light golden green for headers, nav, primary buttons, and Clara accent bar `#A3B86C`.
+pub const ACCENT_HEX: u32 = 0x00A3_B86C;
+/// Subtle warm parchment tint for soft highlights `#DFD1B2`.
+pub const ACCENT_SOFT_HEX: u32 = 0x00DF_D1B2;
+/// Victorian forest green for secondary buttons and tags `#1F3A2E`.
+pub const SECONDARY_ACCENT_HEX: u32 = 0x001F_3A2E;
+/// Links and hover states on parchment `#6B2A3A`.
+pub const LINK_HOVER_HEX: u32 = 0x006B_2A3A;
+/// Warm bronze-amber for warnings and interrupted / cancelling states `#9A6324`.
+pub const WARN_AMBER_HEX: u32 = 0x009A_6324;
+/// Deep burgundy for error, danger, and emergency stop indicators `#8C2F39`.
+pub const ERROR_ROSE_HEX: u32 = 0x008C_2F39;
 
-/// Load bundled 1895 / Victorian serif fonts from `assets/fonts/` into GPUI's text system.
-pub fn load_victorian_fonts(cx: &App) {
-    let fonts: Vec<Cow<'static, [u8]>> = vec![
-        Cow::Borrowed(include_bytes!("../../../assets/fonts/C059-Roman.otf")),
-        Cow::Borrowed(include_bytes!("../../../assets/fonts/C059-Bold.otf")),
-        Cow::Borrowed(include_bytes!("../../../assets/fonts/C059-Italic.otf")),
-        Cow::Borrowed(include_bytes!("../../../assets/fonts/C059-BdIta.otf")),
-        Cow::Borrowed(include_bytes!("../../../assets/fonts/Girassol-Regular.ttf")),
-        Cow::Borrowed(include_bytes!("../../../assets/fonts/Ewert-Regular.ttf")),
-    ];
-    if let Err(err) = cx.text_system().add_fonts(fonts) {
-        tracing::warn!(error = %err, "failed to register bundled Victorian fonts");
-    }
-}
-
-/// Deep green `#20352C` — primary ink on cream/parchment, or deep header surface.
-pub const DEEP_GREEN_HEX: u32 = 0x0020_352C;
-/// Muted green `#4E6D5A` — secondary text, borders, and subtle controls.
-pub const MUTED_GREEN_HEX: u32 = 0x004E_6D5A;
-/// Sage `#8FAE93` — focus highlights, active indicators, and soft borders.
-pub const SAGE_HEX: u32 = 0x008F_AE93;
-/// Parchment `#D3C4A6` — cards, sidebar, and user message surface.
-pub const PARCHMENT_HEX: u32 = 0x00D3_C4A6;
-/// Cream `#F4F0E4` — main canvas and Clara message surface.
-pub const CREAM_HEX: u32 = 0x00F4_F0E4;
-
-/// Sealing-wax crimson for genuine errors and emergency stop states (high contrast on cream).
-pub const ERROR_CRIMSON_HEX: u32 = 0x008B_2620;
-/// Warm amber for interrupted / cancelling states (high contrast on cream).
-pub const WARN_AMBER_HEX: u32 = 0x007A_4E10;
-
-/// Restrained Victorian palette tokens.
+/// `ClaraOS` Aged Parchment & Burgundy-Aubergine palette tokens.
 #[derive(Debug, Clone, Copy)]
-pub struct VictorianPalette {
-    pub deep_green: Hsla,
-    pub muted_green: Hsla,
-    pub sage: Hsla,
-    pub parchment: Hsla,
-    pub cream: Hsla,
-    pub error_crimson: Hsla,
+pub struct ClaraPalette {
+    pub canvas: Hsla,
+    pub surface: Hsla,
+    pub surface_elevated: Hsla,
+    pub border: Hsla,
+    pub ink_primary: Hsla,
+    pub ink_secondary: Hsla,
+    pub ink_on_dark: Hsla,
+    pub accent: Hsla,
+    pub accent_soft: Hsla,
+    pub secondary_accent: Hsla,
+    pub link_hover: Hsla,
     pub warn_amber: Hsla,
+    pub error_rose: Hsla,
 }
 
-impl VictorianPalette {
+impl ClaraPalette {
     #[must_use]
-    pub fn light() -> Self {
+    pub fn parchment() -> Self {
         Self {
-            deep_green: rgb(DEEP_GREEN_HEX).into(),
-            muted_green: rgb(MUTED_GREEN_HEX).into(),
-            sage: rgb(SAGE_HEX).into(),
-            parchment: rgb(PARCHMENT_HEX).into(),
-            cream: rgb(CREAM_HEX).into(),
-            error_crimson: rgb(ERROR_CRIMSON_HEX).into(),
+            canvas: rgb(CANVAS_HEX).into(),
+            surface: rgb(SURFACE_HEX).into(),
+            surface_elevated: rgb(SURFACE_ELEVATED_HEX).into(),
+            border: rgb(BORDER_HEX).into(),
+            ink_primary: rgb(INK_PRIMARY_HEX).into(),
+            ink_secondary: rgb(INK_SECONDARY_HEX).into(),
+            ink_on_dark: rgb(INK_ON_DARK_HEX).into(),
+            accent: rgb(ACCENT_HEX).into(),
+            accent_soft: rgb(ACCENT_SOFT_HEX).into(),
+            secondary_accent: rgb(SECONDARY_ACCENT_HEX).into(),
+            link_hover: rgb(LINK_HOVER_HEX).into(),
             warn_amber: rgb(WARN_AMBER_HEX).into(),
+            error_rose: rgb(ERROR_ROSE_HEX).into(),
         }
     }
 }
 
-/// Apply the restrained Victorian palette to `gpui_component::Theme`.
-pub fn apply_victorian_theme(cx: &mut App) {
-    let p = VictorianPalette::light();
+/// Apply the `ClaraOS` Aged Parchment & Burgundy-Aubergine palette to `gpui_component::Theme`.
+pub fn apply_clara_theme(cx: &mut App) {
+    let p = ClaraPalette::parchment();
+    let mut colors = ThemeConfigColors::default();
+    colors.background = Some("#F3E9D2".into());
+    colors.foreground = Some("#2A211C".into());
+    colors.muted = Some("#E8DCC3".into());
+    colors.muted_foreground = Some("#5E4D42".into());
+    colors.border = Some("#B08D57".into());
+    colors.input = Some("#EFE4CB".into());
+    colors.ring = Some("#A3B86C".into());
+    colors.primary = Some("#A3B86C".into());
+    colors.primary_hover = Some("#91A65B".into());
+    colors.primary_active = Some("#7F944B".into());
+    colors.primary_foreground = Some("#2A211C".into());
+    colors.secondary = Some("#E8DCC3".into());
+    colors.secondary_hover = Some("#DFD1B2".into());
+    colors.secondary_active = Some("#D5C4A1".into());
+    // Used by Ghost buttons (such as inactive nav tabs) on parchment surfaces.
+    colors.secondary_foreground = Some("#2A211C".into());
+    colors.button = Some("#E8DCC3".into());
+    colors.button_hover = Some("#DFD1B2".into());
+    colors.button_active = Some("#D5C4A1".into());
+    colors.button_foreground = Some("#2A211C".into());
+    colors.button_secondary = Some("#1F3A2E".into());
+    colors.button_secondary_hover = Some("#294D3D".into());
+    colors.button_secondary_active = Some("#172C23".into());
+    colors.button_secondary_foreground = Some("#F3E9D2".into());
+    colors.accent = Some("#A3B86C".into());
+    colors.accent_foreground = Some("#2A211C".into());
+    colors.danger = Some(format!("#{ERROR_ROSE_HEX:06X}").into());
+    colors.danger_foreground = Some("#F3E9D2".into());
+    colors.warning = Some("#9A6324".into());
+    colors.warning_foreground = Some("#F3E9D2".into());
+    colors.link = Some("#6B2A3A".into());
+    colors.link_hover = Some("#4A1F2B".into());
+
+    let mut config = ThemeConfig::default();
+    config.name = "ClaraOS Parchment".into();
+    config.mode = ThemeMode::Light;
+    config.colors = colors;
+
     let theme = Theme::global_mut(cx);
-    theme.font_family = GILDED_SERIF_FAMILY.into();
-    theme.mono_font_family = GILDED_SERIF_FAMILY.into();
-    theme.background = p.cream;
-    theme.foreground = p.deep_green;
-    theme.muted = p.parchment;
-    theme.muted_foreground = p.muted_green;
-    theme.border = p.muted_green;
-    theme.input = p.cream;
-    theme.ring = p.sage;
-    theme.primary = p.deep_green;
-    theme.primary_foreground = p.cream;
-    theme.secondary = p.parchment;
-    theme.secondary_foreground = p.deep_green;
-    theme.accent = p.sage;
-    theme.accent_foreground = p.deep_green;
-    theme.danger = p.error_crimson;
-    theme.danger_foreground = p.cream;
-    theme.warning = p.warn_amber;
-    theme.warning_foreground = p.cream;
-    theme.scrollbar_thumb = hsla(0.39, 0.16, 0.37, 0.55);
-    theme.scrollbar_thumb_hover = p.muted_green;
+    // Preserve gpui_component's resolved system UI and monospace fonts (e.g. Adwaita Sans / Noto Sans Mono).
+    theme.apply_config(&Rc::new(config));
+    theme.scrollbar_thumb = hsla(0.10, 0.28, 0.52, 0.45);
+    theme.scrollbar_thumb_hover = p.border;
 }

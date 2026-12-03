@@ -101,10 +101,7 @@ impl SandboxPolicy {
             let is_flag = !after_double_dash && arg.starts_with('-');
             if !is_flag {
                 let path = Path::new(arg);
-                if path
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir))
-                {
+                if path.components().any(|c| matches!(c, Component::ParentDir)) {
                     return Err(SandboxError::PathEscape(format!(
                         "path traversal '..' not permitted in argument '{arg}'"
                     )));

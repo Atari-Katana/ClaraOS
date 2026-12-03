@@ -23,8 +23,8 @@ pub use error::{Result, RuntimeError};
 pub use learning::process_learning_outbox_batch;
 pub use lock::NamespaceLock;
 pub use protocol::{
-    ContextStatusSnapshot, IpcRequest, IpcResponse, RuntimeEvent, RuntimeEventEnvelope, RuntimeOp,
-    RuntimePayload, RuntimeStatus, PROTOCOL_VERSION,
+    ContextStatusSnapshot, IpcRequest, IpcResponse, LibraryStatusSnapshot, RuntimeEvent,
+    RuntimeEventEnvelope, RuntimeOp, RuntimePayload, RuntimeStatus, PROTOCOL_VERSION,
 };
 pub use runtime::{CancellationRegistry, ChatDispatch, ClaraRuntime};
 pub use server::RuntimeServer;

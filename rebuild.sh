@@ -34,7 +34,7 @@ Rebuilds the entire Clara OS workspace (stable crates + nightly clara-gpui).
 Options:
   --clean    Run 'cargo clean' before rebuilding
   --debug    Build debug profile instead of release (default: release)
-  --check    Run 'cargo +nightly fmt --check' and workspace clippy (-D warnings)
+  --check    Run 'cargo fmt --check' and workspace clippy (-D warnings)
   --test     Run workspace unit tests after building
   --online   Allow Cargo network access (default: --offline)
   -h, --help Show this help message
@@ -73,10 +73,12 @@ if [[ "$CLEAN" -eq 1 ]]; then
 fi
 
 if [[ "$RUN_CHECKS" -eq 1 ]]; then
-    echo "• Checking formatting (cargo +nightly fmt --all -- --check)..."
-    cargo +nightly fmt --manifest-path "$MANIFEST" --all -- --check
-    echo "• Running workspace clippy (cargo +nightly clippy --workspace --all-targets -- -D warnings)..."
-    cargo +nightly clippy --manifest-path "$MANIFEST" --workspace --all-targets "${CARGO_OFFLINE[@]}" -- -D warnings
+    echo "• Checking formatting (cargo fmt --all -- --check)..."
+    cargo fmt --manifest-path "$MANIFEST" --all -- --check
+    echo "• Running stable workspace clippy (cargo clippy --workspace --exclude clara-gpui --all-targets -- -D warnings)..."
+    cargo clippy --manifest-path "$MANIFEST" --workspace --exclude clara-gpui --all-targets "${CARGO_OFFLINE[@]}" -- -D warnings
+    echo "• Running nightly clippy for clara-gpui (cargo +nightly clippy -p clara-gpui --all-targets -- -D warnings)..."
+    cargo +nightly clippy --manifest-path "$MANIFEST" -p clara-gpui --all-targets "${CARGO_OFFLINE[@]}" -- -D warnings
 fi
 
 echo "• Building stable workspace crates (${PROFILE})..."

@@ -171,12 +171,15 @@ const fn default_spec_depth() -> usize {
 
 impl Default for InferenceConfig {
     fn default() -> Self {
+        // Verified local pair: a Qwen3.8-27B target and its target-trained
+        // Qwen3.5-0.8B draft. Speculative decoding requires a shared tokenizer;
+        // both GGUFs use the qwen35 248,320-token vocabulary.
         Self {
             engine: "llama.cpp".to_string(),
             endpoint: None,
-            default_model: Some("unsloth/Qwen3.5-9B-GGUF".to_string()),
+            default_model: Some("Qwen3.8-27B-IQ3_XXS.gguf".to_string()),
             max_context_tokens: default_max_context_tokens(),
-            draft_model: Some("unsloth/Qwen3.5-2B-GGUF".to_string()),
+            draft_model: Some("Qwen3.5-0.8B-Qwen3.8-27B-Draft-Q8_0.gguf".to_string()),
             spec_enabled: true,
             spec_depth: default_spec_depth(),
             max_queued_requests: 16,
@@ -414,11 +417,12 @@ impl PersonaConfig {
             self.chat_system_prompt.trim()
         };
         let policy = authoritative_autonomy_policy_section(autonomy);
+        let truth = crate::truth_guard::TRUTH_RULES.trim();
         if self.bio.trim().is_empty() {
-            format!("Persona Name: {name}\n\n{chat}\n\n{policy}")
+            format!("Persona Name: {name}\n\n{chat}\n\n{policy}\n\n{truth}")
         } else {
             format!(
-                "Persona Name: {name}\n\nBIOGRAPHY\n{}\n\n{chat}\n\n{policy}",
+                "Persona Name: {name}\n\nBIOGRAPHY\n{}\n\n{chat}\n\n{policy}\n\n{truth}",
                 self.bio.trim()
             )
         }
@@ -466,6 +470,8 @@ impl PersonaConfig {
         };
         out.push_str("\n\n");
         out.push_str(&authoritative_autonomy_policy_section(autonomy));
+        out.push_str("\n\n");
+        out.push_str(crate::truth_guard::TRUTH_RULES.trim());
         if !output_contract.trim().is_empty() {
             out.push_str("\n\nRUNTIME OUTPUT CONTRACT\n");
             out.push_str(output_contract.trim());
@@ -572,7 +578,6 @@ impl ClaraConfig {
         cfg.paths = Some(paths);
         Ok(cfg)
     }
-
 }
 
 /// Atomically write `bytes` to `path` using a sibling temp file, `sync_all`, and rename.
@@ -719,6 +724,21 @@ mod tests {
         let mut cfg = ClaraConfig::default();
         cfg.inference.engine = "unsupported-engine".to_string();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn default_inference_model_is_qwen38_with_compatible_draft() {
+        let cfg = InferenceConfig::default();
+        assert_eq!(
+            cfg.default_model.as_deref(),
+            Some("Qwen3.8-27B-IQ3_XXS.gguf")
+        );
+        assert_eq!(
+            cfg.draft_model.as_deref(),
+            Some("Qwen3.5-0.8B-Qwen3.8-27B-Draft-Q8_0.gguf")
+        );
+        assert!(cfg.spec_enabled);
+        assert_eq!(cfg.spec_depth, 2);
     }
 
     #[test]

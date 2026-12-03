@@ -350,10 +350,10 @@ impl BureauStore {
         )?;
         tx.commit()?;
 
-        let id = RecordId(
-            Uuid::parse_str(&id_s)
-                .map_err(|e| BureauError::PolicyViolation(format!("corrupt task id in DB: {e}")))?,
-        );
+        let id =
+            RecordId(Uuid::parse_str(&id_s).map_err(|e| {
+                BureauError::PolicyViolation(format!("corrupt task id in DB: {e}"))
+            })?);
         let role = BureauRole::from_db_str(&role_s).ok_or_else(|| {
             BureauError::PolicyViolation(format!("corrupt bureau role in DB: {role_s}"))
         })?;

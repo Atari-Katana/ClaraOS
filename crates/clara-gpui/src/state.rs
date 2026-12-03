@@ -18,7 +18,7 @@ use clara_diagnostics::{
 use clara_governor::{AutonomyControlState, DeletionPlan, RetentionPolicy};
 use clara_inference::ChatMessage;
 use clara_memory::MemoryRecord;
-use clara_runtime::ContextStatusSnapshot;
+use clara_runtime::{ContextStatusSnapshot, LibraryStatusSnapshot};
 use clara_supervisor::LifecycleState;
 use serde::{Deserialize, Serialize};
 
@@ -177,6 +177,8 @@ pub enum BackendEvent {
     LibraryIngested {
         summary: String,
     },
+    LibraryStatusUpdated(LibraryStatusSnapshot),
+    LibraryError(String),
     SessionRestored {
         session: Option<SessionRecord>,
         turns: Vec<TurnRecord>,
@@ -238,6 +240,12 @@ pub enum BackendEvent {
         files: Vec<String>,
     },
     ContextGovernanceError(String),
+    OperationalStatus {
+        #[allow(dead_code)]
+        scope: clara_core::StatusScope,
+        status_text: String,
+        verified: bool,
+    },
 }
 
 /// Measured host RAM and GPU VRAM telemetry (never fabricated or inferred).
@@ -548,7 +556,7 @@ impl ContextGovernanceState {
                 true
             }
             BackendEvent::MemorySourcesLoaded(records) => {
-                self.memory_sources = records.clone();
+                self.memory_sources.clone_from(records);
                 self.last_error = None;
                 true
             }
@@ -602,6 +610,56 @@ impl ContextGovernanceState {
             BackendEvent::ContextGovernanceError(err) => {
                 self.last_error = Some(err.clone());
                 self.last_notice = None;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// UI state for the Library tab and drag-and-drop ingestion.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LibraryUiState {
+    pub library_dir: String,
+    pub files: Vec<String>,
+    pub last_ingested_files: usize,
+    pub last_skipped_files: usize,
+    pub last_chunks_created: usize,
+    pub warnings: Vec<String>,
+    pub status_message: Option<String>,
+    pub in_flight: bool,
+}
+
+impl LibraryUiState {
+    /// Apply a `BackendEvent` if it relates to the local document library.
+    pub fn apply_event(&mut self, event: &BackendEvent) -> bool {
+        match event {
+            BackendEvent::LibraryStatusUpdated(snapshot) => {
+                self.library_dir.clone_from(&snapshot.library_dir);
+                self.files.clone_from(&snapshot.files);
+                self.last_ingested_files = snapshot.ingested_files;
+                self.last_skipped_files = snapshot.skipped_files;
+                self.last_chunks_created = snapshot.chunks_created;
+                self.warnings.clone_from(&snapshot.warnings);
+                self.in_flight = false;
+                self.status_message = Some(
+                    if snapshot.ingested_files > 0 || snapshot.skipped_files > 0 {
+                        format!(
+                            "Ingested {} file(s) ({} chunk(s)), skipped {}. {} file(s) in library.",
+                            snapshot.ingested_files,
+                            snapshot.chunks_created,
+                            snapshot.skipped_files,
+                            snapshot.files.len()
+                        )
+                    } else {
+                        format!("{} file(s) in library.", snapshot.files.len())
+                    },
+                );
+                true
+            }
+            BackendEvent::LibraryError(err) => {
+                self.in_flight = false;
+                self.status_message = Some(format!("Library error: {err}"));
                 true
             }
             _ => false,
@@ -1871,5 +1929,47 @@ mod tests {
 
         assert!(gov.apply_event(&BackendEvent::ContextGovernanceError("boom".to_string())));
         assert_eq!(gov.last_error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn library_ui_state_applies_status_and_error_events() {
+        let mut library = LibraryUiState {
+            in_flight: true,
+            ..LibraryUiState::default()
+        };
+
+        assert!(!library.apply_event(&BackendEvent::ContextGovernanceError(
+            "unrelated".to_string()
+        )));
+        assert!(library.in_flight);
+
+        let snapshot = LibraryStatusSnapshot {
+            library_dir: "/tmp/clara-library".to_string(),
+            files: vec!["notes.md".to_string(), "spec.txt".to_string()],
+            ingested_files: 1,
+            skipped_files: 1,
+            chunks_created: 4,
+            warnings: vec!["skipped binary file".to_string()],
+        };
+        assert!(library.apply_event(&BackendEvent::LibraryStatusUpdated(snapshot)));
+        assert!(!library.in_flight);
+        assert_eq!(library.library_dir, "/tmp/clara-library");
+        assert_eq!(library.files, vec!["notes.md", "spec.txt"]);
+        assert_eq!(library.last_ingested_files, 1);
+        assert_eq!(library.last_skipped_files, 1);
+        assert_eq!(library.last_chunks_created, 4);
+        assert_eq!(library.warnings, vec!["skipped binary file"]);
+        assert!(library
+            .status_message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("Ingested 1 file(s)")));
+
+        library.in_flight = true;
+        assert!(library.apply_event(&BackendEvent::LibraryError("disk full".to_string())));
+        assert!(!library.in_flight);
+        assert_eq!(
+            library.status_message.as_deref(),
+            Some("Library error: disk full")
+        );
     }
 }

@@ -1016,7 +1016,12 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"content-final");
     }
 
-    fn make_plan_item(id: &str, bytes: u64, pinned: bool, age_secs: u64) -> crate::types::DeletionPlanItem {
+    fn make_plan_item(
+        id: &str,
+        bytes: u64,
+        pinned: bool,
+        age_secs: u64,
+    ) -> crate::types::DeletionPlanItem {
         crate::types::DeletionPlanItem {
             record_id: id.to_string(),
             store_kind: "context_turn".to_string(),
@@ -1168,7 +1173,9 @@ mod tests {
             false,
             now,
         );
-        assert!(gov.authorize_retention_plan(&over_sweep_bytes, now).is_err());
+        assert!(gov
+            .authorize_retention_plan(&over_sweep_bytes, now)
+            .is_err());
 
         let exact_sweep = make_plan(
             active.policy_version,
@@ -1253,7 +1260,9 @@ mod tests {
         // Reopen store and verify quota + manifest persisted.
         let reopened = Arc::new(GovernorStore::open(&db).unwrap());
         let gov2 = AutonomyGovernor::new(reopened);
-        let status = gov2.retention_quota_status(t0 + Duration::hours(12)).unwrap();
+        let status = gov2
+            .retention_quota_status(t0 + Duration::hours(12))
+            .unwrap();
         assert_eq!(status.used_bytes_24h, 800);
         assert_eq!(status.remaining_bytes_24h, 1_200);
         assert!(gov2.is_deleted_in_manifest("rec-1").unwrap());
@@ -1261,7 +1270,9 @@ mod tests {
         assert_eq!(gov2.list_deletion_manifest(10).unwrap().len(), 1);
 
         // After 24h, the old charge drops out of the rolling 24h window.
-        let status_after_24h = gov2.retention_quota_status(t0 + Duration::hours(24)).unwrap();
+        let status_after_24h = gov2
+            .retention_quota_status(t0 + Duration::hours(24))
+            .unwrap();
         assert_eq!(status_after_24h.used_bytes_24h, 0);
         assert_eq!(status_after_24h.remaining_bytes_24h, 2_000);
     }
@@ -1339,7 +1350,9 @@ mod tests {
             false,
             now,
         );
-        assert!(gov.authorize_retention_plan(&plan_after_revoke, now).is_err());
+        assert!(gov
+            .authorize_retention_plan(&plan_after_revoke, now)
+            .is_err());
     }
 
     #[test]
@@ -1371,7 +1384,9 @@ mod tests {
         let mut wrong_class = make_plan_item("other-1", 100, false, 120);
         wrong_class.store_kind = "audit_log".to_string();
         let wrong_class_plan = make_plan(active.policy_version, 100, vec![wrong_class], false, now);
-        assert!(gov.authorize_retention_plan(&wrong_class_plan, now).is_err());
+        assert!(gov
+            .authorize_retention_plan(&wrong_class_plan, now)
+            .is_err());
     }
 
     #[test]

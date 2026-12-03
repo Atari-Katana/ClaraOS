@@ -259,7 +259,9 @@ fn main() {
     let mut entropy = Vec::with_capacity(512);
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
     for _ in 0..512 {
-        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
         entropy.push(u8::try_from((state >> 24) & 0xFF).unwrap_or(0));
     }
     let (ent_blob, _) =
@@ -393,9 +395,8 @@ async fn scenario_02_completed_turn_persistence_and_transcript_restoration() {
     };
 
     // Reopen fresh ClaraRuntime on the same paths.
-    let runtime2 =
-        ClaraRuntime::start_with_backend(paths.clone(), ClaraConfig::default(), None)
-            .expect("reopen runtime");
+    let runtime2 = ClaraRuntime::start_with_backend(paths.clone(), ClaraConfig::default(), None)
+        .expect("reopen runtime");
     let restored = runtime2
         .restore_session()
         .expect("restore_session")
@@ -469,15 +470,10 @@ async fn scenario_03_crash_interruption_recovery_idempotency() {
     // Stage 2 & 3: Outbox processing & extraction idempotency
     let (pending_before, _) = runtime.sessions().outbox_stats().expect("outbox_stats");
     assert!(pending_before >= 1);
-    let completed = process_learning_outbox_batch(
-        runtime.sessions(),
-        runtime.memory(),
-        None,
-        10,
-        now,
-    )
-    .await
-    .expect("process outbox");
+    let completed =
+        process_learning_outbox_batch(runtime.sessions(), runtime.memory(), None, 10, now)
+            .await
+            .expect("process outbox");
     assert_eq!(completed, pending_before);
 
     // Running again does not duplicate extraction.
@@ -558,8 +554,12 @@ async fn scenario_03_crash_interruption_recovery_idempotency() {
         .create_context_checkpoint()
         .expect("create_context_checkpoint");
     assert_eq!(files.len(), 4);
-    assert!(std::path::Path::new(&ckpt_dir).join("sessions.sqlite3").exists());
-    assert!(std::path::Path::new(&ckpt_dir).join("emotion.sqlite3").exists());
+    assert!(std::path::Path::new(&ckpt_dir)
+        .join("sessions.sqlite3")
+        .exists());
+    assert!(std::path::Path::new(&ckpt_dir)
+        .join("emotion.sqlite3")
+        .exists());
 
     // Stage 6: Deletion stage idempotency (tombstone -> restore, and manifest replay)
     let policy = RetentionPolicy {
@@ -741,9 +741,8 @@ async fn scenario_04_interrupted_streaming_reply_and_no_tool_replay() {
         tool_side_effects: Arc::clone(&side_effects),
         started: Arc::new(Notify::new()),
     });
-    let runtime2 =
-        ClaraRuntime::start_with_backend(paths, ClaraConfig::default(), Some(backend2))
-            .expect("reopen runtime");
+    let runtime2 = ClaraRuntime::start_with_backend(paths, ClaraConfig::default(), Some(backend2))
+        .expect("reopen runtime");
     let (restored_session, turns) = runtime2
         .restore_session()
         .expect("restore")
@@ -766,11 +765,9 @@ async fn scenario_04_interrupted_streaming_reply_and_no_tool_replay() {
 async fn scenario_05_preference_decision_and_correction_preserves_history() {
     let tmp = TempDir::new().unwrap();
     let paths = test_paths(&tmp);
-    let backend: Arc<dyn InferenceBackend> =
-        Arc::new(DeterministicBackend::new(vec!["Noted."]));
-    let runtime =
-        ClaraRuntime::start_with_backend(paths, ClaraConfig::default(), Some(backend))
-            .expect("start runtime");
+    let backend: Arc<dyn InferenceBackend> = Arc::new(DeterministicBackend::new(vec!["Noted."]));
+    let runtime = ClaraRuntime::start_with_backend(paths, ClaraConfig::default(), Some(backend))
+        .expect("start runtime");
     let mut rx = runtime.subscribe();
     let session = runtime
         .new_session(Some("Preferences"), false)
@@ -796,7 +793,11 @@ async fn scenario_05_preference_decision_and_correction_preserves_history() {
 
     let initial_history = runtime
         .memory()
-        .list_by_subject_key("user.preference.dark_mode_for", AccessClass::PrivateUser, true)
+        .list_by_subject_key(
+            "user.preference.dark_mode_for",
+            AccessClass::PrivateUser,
+            true,
+        )
         .expect("list_by_subject_key 1");
     assert_eq!(initial_history.len(), 1);
     let first_mem = &initial_history[0];
@@ -841,7 +842,13 @@ async fn scenario_05_preference_decision_and_correction_preserves_history() {
 
     let active_only = runtime
         .memory()
-        .search_semantic("solarized light IDE", 5, AccessClass::PrivateUser, false, None)
+        .search_semantic(
+            "solarized light IDE",
+            5,
+            AccessClass::PrivateUser,
+            false,
+            None,
+        )
         .expect("search_semantic");
     let semantic_only: Vec<_> = active_only
         .iter()
@@ -898,7 +905,9 @@ async fn scenario_06_long_horizon_retrieval_100_turns_and_context_window() {
             .submit_user_turn(
                 session.id,
                 &req_id,
-                &format!("Intervening discussion turn {i}: routine status check and telemetry log."),
+                &format!(
+                    "Intervening discussion turn {i}: routine status check and telemetry log."
+                ),
                 ts,
             )
             .expect("submit intervening user turn");
@@ -970,9 +979,8 @@ async fn scenario_07_learning_job_retries_no_duplicates_or_speculation_promotion
     let backend: Arc<dyn InferenceBackend> = Arc::new(DeterministicBackend::new(vec![
         "Assistant speculation: user might enjoy functional programming in Haskell.",
     ]));
-    let runtime =
-        ClaraRuntime::start_with_backend(paths, ClaraConfig::default(), Some(backend))
-            .expect("start runtime");
+    let runtime = ClaraRuntime::start_with_backend(paths, ClaraConfig::default(), Some(backend))
+        .expect("start runtime");
     let now = Utc::now();
     let session = runtime
         .new_session(Some("Speculation"), false)
@@ -1023,7 +1031,10 @@ async fn scenario_07_learning_job_retries_no_duplicates_or_speculation_promotion
         .expect("list user.fact");
     assert_eq!(facts.len(), 1);
     assert_eq!(facts[0].verification_status, VerificationStatus::Verified);
-    assert_eq!(facts[0].source_id.as_deref(), Some(u.id.to_string().as_str()));
+    assert_eq!(
+        facts[0].source_id.as_deref(),
+        Some(u.id.to_string().as_str())
+    );
 
     // Retry write_sourced_record with the existing idempotency_key must not duplicate.
     if let Some(ref idem) = facts[0].idempotency_key {
@@ -1128,7 +1139,9 @@ async fn scenario_08_governor_quota_rolling_window_concurrent_revocation_pinned(
         let plan_default = runtime
             .preview_retention_sweep("should fail", false, &[ids[0]])
             .expect("preview");
-        assert!(runtime.execute_retention_sweep(&plan_default, None).is_err());
+        assert!(runtime
+            .execute_retention_sweep(&plan_default, None)
+            .is_err());
 
         // 2. Exact quota boundaries: max 2 records, 100 bytes/sweep, 150 bytes/24h
         let policy = RetentionPolicy {
@@ -1145,7 +1158,9 @@ async fn scenario_08_governor_quota_rolling_window_concurrent_revocation_pinned(
             grace_period_secs: 3600,
             storage_high_water_bytes: 0,
         };
-        runtime.set_retention_policy(policy, None).expect("set policy");
+        runtime
+            .set_retention_policy(policy, None)
+            .expect("set policy");
 
         // Pinned record is excluded by preview when allow_pinned = false.
         let pinned_plan = runtime
@@ -1158,7 +1173,9 @@ async fn scenario_08_governor_quota_rolling_window_concurrent_revocation_pinned(
         let over_records = runtime
             .preview_retention_sweep("over records", false, &ids[0..3])
             .expect("preview 3");
-        assert!(runtime.execute_retention_sweep(&over_records, None).is_err());
+        assert!(runtime
+            .execute_retention_sweep(&over_records, None)
+            .is_err());
 
         // Exact boundary (2 records = 100 bytes) succeeds.
         let exact_plan = runtime
@@ -1177,7 +1194,8 @@ async fn scenario_08_governor_quota_rolling_window_concurrent_revocation_pinned(
     };
 
     // 3. Rolling-window accounting persists across restart (100 used, 50 remaining of 150).
-    let gov_store = GovernorStore::open(&paths.data_dir.join("governor.sqlite3")).expect("open gov");
+    let gov_store =
+        GovernorStore::open(&paths.data_dir.join("governor.sqlite3")).expect("open gov");
     let gov = AutonomyGovernor::new(Arc::new(gov_store));
     let quota = gov.retention_quota_status(now).expect("quota status");
     assert_eq!(quota.used_bytes_24h, 100);
@@ -1261,7 +1279,8 @@ async fn scenario_08_governor_quota_rolling_window_concurrent_revocation_pinned(
     p2.max_uncompressed_bytes_per_sweep = 500;
     p2.max_fraction_bps_per_sweep = 10_000;
     p2.max_uncompressed_bytes_per_24h = 500;
-    gov.set_retention_policy(p2, None, "user", now).expect("set p2");
+    gov.set_retention_policy(p2, None, "user", now)
+        .expect("set p2");
     assert!(matches!(
         gov.authorize_retention_plan(&stale_plan, now),
         Err(GovernorError::RetentionDenied(_))
@@ -1413,7 +1432,9 @@ fn scenario_09_no_deletion_bypass_via_store_or_compaction() {
     let turn = sessions
         .submit_user_turn(sess.id, "req-1", "hello", now)
         .expect("turn");
-    assert!(sessions.tombstone_turn(turn.id, &permit, 3600, now).is_err());
+    assert!(sessions
+        .tombstone_turn(turn.id, &permit, 3600, now)
+        .is_err());
     assert!(sessions.forget_turn(turn.id, &permit, now).is_err());
 }
 
@@ -1546,11 +1567,8 @@ async fn scenario_10_summary_index_invalidation_and_deletion_manifest() {
     assert!(hits.is_empty());
 
     // Restore from the older snapshot (which still has secret_rec) and apply deletion manifest.
-    let restored_mem = MemoryEngine::open(
-        &snapshot_path,
-        Arc::new(LexicalHashEmbedder::default()),
-    )
-    .expect("open snapshot");
+    let restored_mem = MemoryEngine::open(&snapshot_path, Arc::new(LexicalHashEmbedder::default()))
+        .expect("open snapshot");
     assert!(restored_mem.get_record(secret_rec.id).unwrap().is_some());
 
     let manifest = runtime
@@ -1725,13 +1743,14 @@ async fn scenario_12_desktop_client_uds_and_daemon_shared_authoritative_context(
     let paths = test_paths(&tmp);
 
     let session_id = {
-        let backend: Arc<dyn InferenceBackend> =
-            Arc::new(DeterministicBackend::new(vec!["Daemon ", "authoritative reply."]));
+        let backend: Arc<dyn InferenceBackend> = Arc::new(DeterministicBackend::new(vec![
+            "Daemon ",
+            "authoritative reply.",
+        ]));
         let runtime =
             ClaraRuntime::start_with_backend(paths.clone(), ClaraConfig::default(), Some(backend))
                 .expect("start daemon runtime");
-        let server =
-            RuntimeServer::bind(&paths.state_dir, Arc::clone(&runtime)).expect("bind UDS");
+        let server = RuntimeServer::bind(&paths.state_dir, Arc::clone(&runtime)).expect("bind UDS");
         let sock_path = server.sock_path().to_path_buf();
         let server_handle = server.spawn();
 
@@ -1781,11 +1800,9 @@ async fn scenario_12_desktop_client_uds_and_daemon_shared_authoritative_context(
     };
 
     // Restart daemon & server, reconnect desktop client, and restore via production UDS path.
-    let runtime2 =
-        ClaraRuntime::start_with_backend(paths.clone(), ClaraConfig::default(), None)
-            .expect("restart daemon");
-    let server2 =
-        RuntimeServer::bind(&paths.state_dir, Arc::clone(&runtime2)).expect("bind UDS 2");
+    let runtime2 = ClaraRuntime::start_with_backend(paths.clone(), ClaraConfig::default(), None)
+        .expect("restart daemon");
+    let server2 = RuntimeServer::bind(&paths.state_dir, Arc::clone(&runtime2)).expect("bind UDS 2");
     let sock_path2 = server2.sock_path().to_path_buf();
     let server_handle2 = server2.spawn();
 
@@ -2049,10 +2066,7 @@ async fn scenario_14_retention_preserves_active_project_references_and_original_
             "clarification",
         )
         .expect("correct");
-    let _ = runtime
-        .memory()
-        .compact_and_deduplicate()
-        .expect("compact");
+    let _ = runtime.memory().compact_and_deduplicate().expect("compact");
     let orig_after = runtime
         .memory()
         .get_record(evidence.id)

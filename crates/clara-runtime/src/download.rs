@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clara_core::{verify_sha256_file, ClaraError, ResumableDownloadPlan, Result};
+use clara_core::{verify_sha256_file, ClaraError, Result, ResumableDownloadPlan};
 use futures_util::StreamExt;
 use reqwest::header::RANGE;
 use tokio::io::AsyncWriteExt;
@@ -170,13 +170,14 @@ where
                 ))
             })?
         {
-            let chunk = chunk_res.map_err(|e| {
-                ClaraError::InvalidConfig(format!("download stream error: {e}"))
-            })?;
-            file.write_all(&chunk).await.map_err(|source| ClaraError::Io {
-                path: plan.part_path.display().to_string(),
-                source,
-            })?;
+            let chunk = chunk_res
+                .map_err(|e| ClaraError::InvalidConfig(format!("download stream error: {e}")))?;
+            file.write_all(&chunk)
+                .await
+                .map_err(|source| ClaraError::Io {
+                    path: plan.part_path.display().to_string(),
+                    source,
+                })?;
             downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
             on_progress(DownloadProgress {
                 downloaded_bytes,
@@ -237,8 +238,11 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("model.bin");
-        let mut plan =
-            ResumableDownloadPlan::new(format!("http://{addr}/model.bin"), &dest, HELLO_WORLD_SHA256);
+        let mut plan = ResumableDownloadPlan::new(
+            format!("http://{addr}/model.bin"),
+            &dest,
+            HELLO_WORLD_SHA256,
+        );
         tokio::fs::write(&plan.part_path, b"hello ").await.unwrap();
 
         let client = reqwest::Client::new();
@@ -274,8 +278,11 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("stalled.bin");
-        let mut plan =
-            ResumableDownloadPlan::new(format!("http://{addr}/stalled.bin"), &dest, HELLO_WORLD_SHA256);
+        let mut plan = ResumableDownloadPlan::new(
+            format!("http://{addr}/stalled.bin"),
+            &dest,
+            HELLO_WORLD_SHA256,
+        );
 
         let client = reqwest::Client::new();
         let err = execute_resumable_download_with_timeouts(

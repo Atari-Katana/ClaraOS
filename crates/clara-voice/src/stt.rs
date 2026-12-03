@@ -73,8 +73,8 @@ impl SttEngine for WhisperCliSttEngine {
             let started = Instant::now();
             let wav_bytes = encode_pcm16_wav(pcm_16k_mono, 16_000, 1);
             let seq = WAV_SEQ.fetch_add(1, Ordering::Relaxed);
-            let wav_path = std::env::temp_dir()
-                .join(format!("clara-stt-{}-{seq}.wav", std::process::id()));
+            let wav_path =
+                std::env::temp_dir().join(format!("clara-stt-{}-{seq}.wav", std::process::id()));
             std::fs::write(&wav_path, &wav_bytes)
                 .map_err(|e| VoiceError::Engine(format!("write temp WAV failed: {e}")))?;
             let _wav_guard = TempFileGuard(wav_path.clone());
@@ -121,9 +121,9 @@ impl SttEngine for WhisperCliSttEngine {
 
             let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let audio_ms =
-                (f64::from(u32::try_from(pcm_16k_mono.len()).unwrap_or(u32::MAX)) / 16_000.0)
-                    * 1000.0;
+            let audio_ms = (f64::from(u32::try_from(pcm_16k_mono.len()).unwrap_or(u32::MAX))
+                / 16_000.0)
+                * 1000.0;
             let real_time_factor = if audio_ms > 0.0 {
                 latency_ms / audio_ms
             } else {
@@ -146,8 +146,8 @@ mod tests {
     #[tokio::test]
     async fn spawn_failure_removes_temp_wav_file() {
         let seq_before = WAV_SEQ.load(Ordering::Relaxed);
-        let expected_wav = std::env::temp_dir()
-            .join(format!("clara-stt-{}-{seq_before}.wav", std::process::id()));
+        let expected_wav =
+            std::env::temp_dir().join(format!("clara-stt-{}-{seq_before}.wav", std::process::id()));
 
         let engine = WhisperCliSttEngine::new(
             PathBuf::from("/nonexistent-clara-whisper-bin"),

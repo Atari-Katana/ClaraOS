@@ -1,7 +1,7 @@
 //! Diagnostic runner: executes planned checks with dependency blocking, timeouts,
 //! cancellation, isolated fixtures, and strict `libtest` output parsing.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,8 +20,9 @@ use uuid::Uuid;
 use clara_bureau::{AgentResult, BureauExecutor, BureauRuntime, StoredBureauTask};
 use clara_conversation::SessionStore;
 use clara_core::{
-    decode_json, decode_utf8, encode_json, encode_utf8, temporal::RecordId, ClaraConfig,
-    ClaraPaths,
+    config::PersonaConfig, decode_json, decode_utf8, encode_json, encode_utf8, guard_status,
+    temporal::RecordId, ApprovedStatusSet, ClaraConfig, ClaraPaths, StatusGuardOutcome,
+    StatusScope, MAX_STATUS_BYTES, TRUTH_RULES, UNVERIFIED_STATUS,
 };
 use clara_curiosity::{CuriosityEngine, CuriosityPolicy};
 use clara_governor::{
@@ -358,6 +359,7 @@ impl DiagnosticsRunner {
         match def.id.as_str() {
             "CORE-CONFIG" => self.check_core_config(def, expected, timer),
             "CORE-PATHS" => self.check_core_paths(def, expected, timer),
+            "CORE-TRUTH-GUARD" => check_truth_guard(def, expected, timer),
             "MEM-STORES" => self.check_mem_stores(def, expected, timer),
             "MEM-CONTEXT-RETENTION" => {
                 run_isolated_check(def, expected, timer, check_context_retention_isolated)
@@ -1680,6 +1682,143 @@ fn check_voice_status(def: &CheckDefinition, expected: String, timer: Instant) -
         redacted_output: String::new(),
         artifact_hashes: BTreeMap::new(),
         next_action: None,
+    }
+}
+
+fn verify_truth_guard() -> std::result::Result<(), String> {
+    let persona = PersonaConfig::default();
+    let truth_rules = TRUTH_RULES.trim();
+
+    let chat_prompt = persona.assemble_chat_system_prompt("Clara");
+    let chat_count = chat_prompt.matches(truth_rules).count();
+    if chat_count != 1 {
+        return Err(format!(
+            "TRUTH_RULES appeared {chat_count} times in chat system prompt (expected 1)"
+        ));
+    }
+
+    let cog_prompt = persona.assemble_cognitive_system_prompt("Clara", "OUTPUT JSON");
+    let cog_count = cog_prompt.matches(truth_rules).count();
+    if cog_count != 1 {
+        return Err(format!(
+            "TRUTH_RULES appeared {cog_count} times in cognitive system prompt (expected 1)"
+        ));
+    }
+
+    let canonical = "File written to /workspace/out.txt (12 bytes).";
+    let mutated = "File written to /workspace/out.txt (13 bytes).";
+    let unknown = "Unknown operational status.";
+    let oversized = "x".repeat(MAX_STATUS_BYTES + 1);
+
+    let mut allowed = HashSet::new();
+    allowed.insert(canonical.to_string());
+
+    if guard_status(canonical, &allowed) != canonical {
+        return Err("guard_status rejected exact canonical match".to_string());
+    }
+    if guard_status("", &allowed) != UNVERIFIED_STATUS {
+        return Err("guard_status did not reject empty candidate".to_string());
+    }
+    if guard_status(mutated, &allowed) != UNVERIFIED_STATUS {
+        return Err("guard_status did not reject mutated candidate".to_string());
+    }
+    if guard_status(&oversized, &allowed) != UNVERIFIED_STATUS {
+        return Err("guard_status did not reject oversized (4097-byte) candidate".to_string());
+    }
+    if guard_status(unknown, &allowed) != UNVERIFIED_STATUS {
+        return Err("guard_status did not reject unknown candidate".to_string());
+    }
+
+    let scope = StatusScope {
+        session_id: Some("diag-session".to_string()),
+        request_id: "req-1".to_string(),
+        operation: "file:write".to_string(),
+        target: "/workspace/out.txt".to_string(),
+        attempt: 1,
+    };
+    let mut scoped_set = ApprovedStatusSet::new(scope.clone());
+    scoped_set.insert_canonical(canonical).map_err(|err| {
+        format!("failed to insert canonical status into ApprovedStatusSet: {err}")
+    })?;
+
+    let ok_decision = scoped_set.guard_scoped(canonical, &scope, None);
+    if !ok_decision.allowed
+        || ok_decision.outcome != StatusGuardOutcome::Allowed
+        || ok_decision.text != canonical
+    {
+        return Err(format!(
+            "ApprovedStatusSet::guard_scoped rejected matching scope: {:?}",
+            ok_decision.outcome
+        ));
+    }
+
+    let cross_request_scope = StatusScope {
+        request_id: "req-2".to_string(),
+        ..scope.clone()
+    };
+    let cross_request_decision = scoped_set.guard_scoped(canonical, &cross_request_scope, None);
+    if cross_request_decision.allowed
+        || cross_request_decision.outcome != StatusGuardOutcome::BlockedScopeMismatch
+        || cross_request_decision.text != UNVERIFIED_STATUS
+    {
+        return Err(format!(
+            "ApprovedStatusSet::guard_scoped did not reject cross-request reuse: {:?}",
+            cross_request_decision.outcome
+        ));
+    }
+
+    let cross_attempt_scope = StatusScope {
+        attempt: 2,
+        ..scope
+    };
+    let cross_attempt_decision = scoped_set.guard_scoped(canonical, &cross_attempt_scope, None);
+    if cross_attempt_decision.allowed
+        || cross_attempt_decision.outcome != StatusGuardOutcome::BlockedScopeMismatch
+        || cross_attempt_decision.text != UNVERIFIED_STATUS
+    {
+        return Err(format!(
+            "ApprovedStatusSet::guard_scoped did not reject cross-attempt reuse: {:?}",
+            cross_attempt_decision.outcome
+        ));
+    }
+
+    Ok(())
+}
+
+fn check_truth_guard(def: &CheckDefinition, expected: String, timer: Instant) -> CheckResult {
+    match verify_truth_guard() {
+        Ok(()) => CheckResult {
+            check_id: def.id.clone(),
+            attempt: 1,
+            outcome: CheckOutcome::Pass,
+            evidence_kind: EvidenceKind::Deterministic,
+            observed: "TRUTH_RULES prompt injection (1x chat/cognitive, prompt-level mitigation only), guard_status exact/bounds checks, and ApprovedStatusSet::guard_scoped scope isolation passed; free-form chat prose is not post-filtered".to_string(),
+            expected,
+            duration_ms: elapsed_ms(timer),
+            reason_code: None,
+            command_args: Vec::new(),
+            exit_code: None,
+            redacted_output: String::new(),
+            artifact_hashes: BTreeMap::new(),
+            next_action: None,
+        },
+        Err(err) => CheckResult {
+            check_id: def.id.clone(),
+            attempt: 1,
+            outcome: CheckOutcome::Fail,
+            evidence_kind: EvidenceKind::Deterministic,
+            observed: err.clone(),
+            expected,
+            duration_ms: elapsed_ms(timer),
+            reason_code: Some("truth_guard_invariant_failed".to_string()),
+            command_args: Vec::new(),
+            exit_code: None,
+            redacted_output: err,
+            artifact_hashes: BTreeMap::new(),
+            next_action: Some(
+                "Inspect clara_core::truth_guard and PersonaConfig prompt assembly".to_string(),
+            ),
+        },
     }
 }
 

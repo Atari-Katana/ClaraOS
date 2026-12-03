@@ -78,6 +78,25 @@ pub fn coverage_manifest() -> Vec<CheckDefinition> {
             &["config_dir, data_dir, state_dir, and cache_dir are accessible"],
             &[EvidenceKind::Deterministic],
         ),
+        def(
+            "CORE-TRUTH-GUARD",
+            SubsystemPrefix::CORE,
+            "Verify TRUTH_RULES prompt-rule injection (prompt-level mitigation only) and structured status-guard exact-match, length, and scope isolation; free-form chat prose is not post-filtered",
+            &[
+                RunProfile::QuickCheck,
+                RunProfile::OfflineTests,
+                RunProfile::FullTest,
+            ],
+            false,
+            false,
+            false,
+            &[],
+            10,
+            &[
+                "TRUTH_RULES appears once in chat and cognitive prompts as prompt-level mitigation; guard_status and guard_scoped enforce exact-match, length, and scope bounds on structured status channels; free-form chat prose is not post-filtered",
+            ],
+            &[EvidenceKind::Deterministic],
+        ),
         // 2. MEM
         def(
             "MEM-STORES",

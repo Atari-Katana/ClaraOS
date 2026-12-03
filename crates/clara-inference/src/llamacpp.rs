@@ -493,7 +493,9 @@ impl LlamaCppBackend {
         let cfg = self.config.lock().await.clone();
         if let Err(e) = std::fs::create_dir_all(&cfg.data_dir) {
             self.release_vram_reservation();
-            return Err(InferenceError::Process(format!("create data_dir failed: {e}")));
+            return Err(InferenceError::Process(format!(
+                "create data_dir failed: {e}"
+            )));
         }
 
         let (host, port) = split_host_port(&cfg.bind_addr);
@@ -1393,10 +1395,8 @@ mod tests {
 
     #[tokio::test]
     async fn start_releases_vram_reservation_on_spawn_failure() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "clara-llamacpp-spawn-fail-{}",
-            std::process::id()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("clara-llamacpp-spawn-fail-{}", std::process::id()));
         let mut cfg = LlamaCppConfig::isolated(&temp_dir, None, 8192).unwrap();
         cfg.binary_path = temp_dir.join("nonexistent-llama-server");
 

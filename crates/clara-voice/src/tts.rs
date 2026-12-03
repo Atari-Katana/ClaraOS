@@ -346,15 +346,10 @@ mod tests {
             .spawn()
             .expect("spawn cat");
         let stdin = child.stdin.take().expect("stdin");
-        let err = write_tts_stdin_with_timeout(
-            stdin,
-            "hello",
-            &mut rx,
-            "piper",
-            Duration::from_secs(5),
-        )
-        .await
-        .expect_err("expected cancellation");
+        let err =
+            write_tts_stdin_with_timeout(stdin, "hello", &mut rx, "piper", Duration::from_secs(5))
+                .await
+                .expect_err("expected cancellation");
         assert!(matches!(err, VoiceError::Cancelled));
     }
 

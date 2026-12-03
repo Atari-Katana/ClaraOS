@@ -235,7 +235,10 @@ impl TransitionGuard {
     }
 
     /// Validate and record a role handoff, rejecting turn-budget overruns and cycles.
-    pub fn try_transition(&mut self, contract: &HandoffContract) -> std::result::Result<(), String> {
+    pub fn try_transition(
+        &mut self,
+        contract: &HandoffContract,
+    ) -> std::result::Result<(), String> {
         let effective_max = self.max_turns.min(contract.max_turns.max(1));
         if self.current_turn >= effective_max || contract.turn_index >= effective_max {
             return Err(format!(

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
 use clara_bureau::{
-    AgentLifecycle, BureauRole, BureauRuntime, BureauStore, BureauTaskSpec,
-    InferBureauExecutor, ToolCapability,
+    AgentLifecycle, BureauRole, BureauRuntime, BureauStore, BureauTaskSpec, InferBureauExecutor,
+    ToolCapability,
 };
 use clara_core::temporal::{Actor, RecordId};
 use clara_inference::{InferenceScheduler, LlamaCppBackend, LlamaCppConfig};

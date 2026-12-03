@@ -137,6 +137,10 @@ pub enum BackendCommand {
         memory_id: RecordId,
     },
     CreateContextCheckpoint,
+    RefreshLibrary,
+    IngestLibraryFiles {
+        paths: Vec<PathBuf>,
+    },
     Shutdown,
 }
 
@@ -755,10 +759,12 @@ impl RuntimeHandle {
                     .map_err(|e| e.to_string()),
                 RuntimeOp::CreateContextCheckpoint => rt
                     .create_context_checkpoint()
-                    .map(|(checkpoint_dir, files)| RuntimePayload::CheckpointCreated {
-                        checkpoint_dir,
-                        files,
-                    })
+                    .map(
+                        |(checkpoint_dir, files)| RuntimePayload::CheckpointCreated {
+                            checkpoint_dir,
+                            files,
+                        },
+                    )
                     .map_err(|e| e.to_string()),
                 RuntimeOp::GetEmotionState => rt
                     .emotion_state(20)
@@ -775,6 +781,17 @@ impl RuntimeHandle {
                     .run_sandboxed_command(&program, &args)
                     .await
                     .map(RuntimePayload::SandboxResult)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::GetTruthGuardMetrics => {
+                    Ok(RuntimePayload::TruthGuardMetrics(rt.truth_guard_metrics()))
+                }
+                RuntimeOp::ListLibraryFiles => rt
+                    .list_library_files()
+                    .map(RuntimePayload::LibraryStatus)
+                    .map_err(|e| e.to_string()),
+                RuntimeOp::IngestLibraryFiles { source_paths } => rt
+                    .ingest_library_files(&source_paths)
+                    .map(RuntimePayload::LibraryStatus)
                     .map_err(|e| e.to_string()),
                 RuntimeOp::Shutdown => Ok(RuntimePayload::ShuttingDown),
             },
@@ -1031,6 +1048,7 @@ fn resolve_request_id(
     req_id
 }
 
+#[allow(clippy::too_many_lines)]
 fn translate_runtime_event(
     event: RuntimeEvent,
     token_counts: &mut HashMap<u64, usize>,
@@ -1149,6 +1167,17 @@ fn translate_runtime_event(
         }
         RuntimeEvent::AffectiveStateChanged { state, label } => {
             vec![BackendEvent::AffectiveStateUpdated { state, label }]
+        }
+        RuntimeEvent::OperationalStatus {
+            scope,
+            status_text,
+            verified,
+        } => {
+            vec![BackendEvent::OperationalStatus {
+                scope,
+                status_text,
+                verified,
+            }]
         }
         RuntimeEvent::ProjectUpdated { .. }
         | RuntimeEvent::VoiceStateChanged { .. }
@@ -1370,7 +1399,15 @@ async fn run_backend_loop(
     evt_tx: mpsc::Sender<BackendEvent>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
-    run_backend_loop_with_backend(paths, core_config, cmd_rx, evt_tx, shutdown_rx, None).await;
+    Box::pin(run_backend_loop_with_backend(
+        paths,
+        core_config,
+        cmd_rx,
+        evt_tx,
+        shutdown_rx,
+        None,
+    ))
+    .await;
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1532,10 +1569,10 @@ async fn run_backend_loop_with_backend(
                             summary,
                         }) = runtime.call(RuntimeOp::StepProjects).await
                         {
-                            *last_activity_summary
+                            last_activity_summary
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                summary.clone();
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone_from(&summary);
                             let snap = build_autonomy_snapshot(
                                 &runtime,
                                 &paths,
@@ -1583,13 +1620,8 @@ async fn run_backend_loop_with_backend(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
-                let snap = build_autonomy_snapshot(
-                    &runtime,
-                    &paths,
-                    governor.as_deref(),
-                    &summary,
-                )
-                .await;
+                let snap =
+                    build_autonomy_snapshot(&runtime, &paths, governor.as_deref(), &summary).await;
                 let _ = evt_tx.send(snap).await;
             }
             BackendCommand::RestoreSession => {
@@ -1696,9 +1728,10 @@ async fn run_backend_loop_with_backend(
                     }
                     Err(err) => format!("Invalid project ID '{project_id}': {err}"),
                 };
-                *last_activity_summary
+                last_activity_summary
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = msg.clone();
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone_from(&msg);
                 let snap =
                     build_autonomy_snapshot(&runtime, &paths, governor.as_deref(), &msg).await;
                 let _ = evt_tx.send(snap).await;
@@ -1719,9 +1752,10 @@ async fn run_backend_loop_with_backend(
                     }
                     Err(err) => format!("Invalid project ID '{project_id}': {err}"),
                 };
-                *last_activity_summary
+                last_activity_summary
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = msg.clone();
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone_from(&msg);
                 let snap =
                     build_autonomy_snapshot(&runtime, &paths, governor.as_deref(), &msg).await;
                 let _ = evt_tx.send(snap).await;
@@ -2359,6 +2393,49 @@ async fn run_backend_loop_with_backend(
                     }
                 }
             }
+            BackendCommand::RefreshLibrary => {
+                match runtime.call(RuntimeOp::ListLibraryFiles).await {
+                    Ok(RuntimePayload::LibraryStatus(snapshot)) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::LibraryStatusUpdated(snapshot))
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::LibraryError(format!(
+                                "Failed to list library files: {err}"
+                            )))
+                            .await;
+                    }
+                }
+            }
+            BackendCommand::IngestLibraryFiles { paths } => {
+                match runtime
+                    .call(RuntimeOp::IngestLibraryFiles {
+                        source_paths: paths,
+                    })
+                    .await
+                {
+                    Ok(RuntimePayload::LibraryStatus(snapshot)) => {
+                        let ingested = snapshot.ingested_files;
+                        let _ = evt_tx
+                            .send(BackendEvent::LibraryStatusUpdated(snapshot))
+                            .await;
+                        if ingested > 0 {
+                            emit_context_status(&runtime, &evt_tx).await;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::LibraryError(format!(
+                                "Failed to ingest library files: {err}"
+                            )))
+                            .await;
+                    }
+                }
+            }
         }
     }
 
@@ -2522,11 +2599,8 @@ fn spawn_diagnostic_run(
                     map.insert(ui_run_id.clone(), record.run_id.clone());
                     // Keep recent run mappings bounded to match UI/store history (50).
                     while map.len() > 50 {
-                        let Some(oldest_key) = map
-                            .keys()
-                            .filter(|k| *k != &ui_run_id)
-                            .min()
-                            .cloned()
+                        let Some(oldest_key) =
+                            map.keys().filter(|k| *k != &ui_run_id).min().cloned()
                         else {
                             break;
                         };

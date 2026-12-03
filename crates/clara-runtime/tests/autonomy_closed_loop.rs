@@ -242,7 +242,10 @@ async fn idle_autonomy_closed_loop_completes_goal_and_persists_episodic_telemetr
     assert_eq!(retired_goal.state, GoalState::Completed);
 
     // Subsequent step with no new drives or events must rest without invoking inference.
-    let idle_outcome = cognitive_loop.step(now + Duration::seconds(5)).await.unwrap();
+    let idle_outcome = cognitive_loop
+        .step(now + Duration::seconds(5))
+        .await
+        .unwrap();
     assert_eq!(idle_outcome, CycleOutcome::IdleRestraint);
     assert_eq!(backend.call_count(), 1);
 
@@ -450,7 +453,8 @@ async fn consolidation_promotes_procedural_memory_and_updates_baselines() {
     )
     .expect("runtime should start with real SQLite stores and scheduler");
 
-    let cognitive_loop = build_cognitive_loop(&runtime, &config, CognitiveBudget::default(), base_now);
+    let cognitive_loop =
+        build_cognitive_loop(&runtime, &config, CognitiveBudget::default(), base_now);
 
     let initial_offsets = runtime.curiosity().baseline_offsets().unwrap();
     assert_eq!(initial_offsets, (0.0, 0.0));
@@ -479,7 +483,12 @@ async fn consolidation_promotes_procedural_memory_and_updates_baselines() {
             .expect("curiosity candidate should be accepted");
     }
 
-    assert_eq!(runtime.sync_drives_to_goals(base_now + Duration::seconds(10)).unwrap(), 2);
+    assert_eq!(
+        runtime
+            .sync_drives_to_goals(base_now + Duration::seconds(10))
+            .unwrap(),
+        2
+    );
 
     for (_, _, _, ts) in &cycle_specs {
         let outcome = cognitive_loop.step(*ts).await.unwrap();
@@ -498,7 +507,9 @@ async fn consolidation_promotes_procedural_memory_and_updates_baselines() {
     assert_eq!(backend.call_count(), 2);
     let completed_goals = runtime.goals().list_goals().unwrap();
     assert_eq!(completed_goals.len(), 2);
-    assert!(completed_goals.iter().all(|g| g.state == GoalState::Completed));
+    assert!(completed_goals
+        .iter()
+        .all(|g| g.state == GoalState::Completed));
 
     // Confirm both ActionTelemetry records were persisted in MemoryClass::Episodic.
     let consolidation_now = base_now + Duration::seconds(30);
@@ -527,7 +538,9 @@ async fn consolidation_promotes_procedural_memory_and_updates_baselines() {
         "expected promoted_patterns to be non-empty, got {feedback:?}"
     );
     assert!(
-        feedback.promoted_patterns.contains(&"record_insight".to_string()),
+        feedback
+            .promoted_patterns
+            .contains(&"record_insight".to_string()),
         "expected 'record_insight' in promoted_patterns, got {:?}",
         feedback.promoted_patterns
     );

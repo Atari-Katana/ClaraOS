@@ -682,10 +682,8 @@ async fn governance_and_context_ipc_end_to_end() {
 
     let client = RuntimeClient::connect(&sock_path).await.unwrap();
 
-    let RuntimePayload::ContextStatus(status) = client
-        .call(RuntimeOp::GetContextStatus)
-        .await
-        .unwrap()
+    let RuntimePayload::ContextStatus(status) =
+        client.call(RuntimeOp::GetContextStatus).await.unwrap()
     else {
         panic!("expected ContextStatus");
     };
@@ -835,4 +833,346 @@ async fn governance_and_context_ipc_end_to_end() {
     client.call(RuntimeOp::RevokeRetentionPolicy).await.unwrap();
     client.call(RuntimeOp::Shutdown).await.unwrap();
     let _ = server_handle.await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn operational_status_truth_guard_enforces_scope_memory_and_metrics() {
+    use clara_core::{ApprovedStatusSet, StatusGuardOutcome, StatusScope, UNVERIFIED_STATUS};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(&tmp);
+    let config = ClaraConfig::default();
+    let runtime = ClaraRuntime::start_with_backend(paths.clone(), config, None)
+        .expect("runtime should start");
+    let server =
+        RuntimeServer::bind(&paths.state_dir, Arc::clone(&runtime)).expect("server should bind");
+    let sock_path = server.sock_path().to_path_buf();
+    let server_handle = server.spawn();
+    let client = RuntimeClient::connect(&sock_path)
+        .await
+        .expect("client should connect");
+
+    // 1. Blocked unapproved candidate must never emit candidate or write factual memory.
+    let attempt1 = runtime.next_status_attempt();
+    let scope1 = StatusScope {
+        session_id: None,
+        request_id: format!("test:{attempt1}"),
+        operation: "verify_action".to_string(),
+        target: "target_a".to_string(),
+        attempt: attempt1,
+    };
+    let approved1 = ApprovedStatusSet::new(scope1.clone());
+    let blocked_decision = runtime
+        .speak_guarded_operational_status("Claimed unverified success", &approved1, &scope1, true)
+        .await
+        .unwrap();
+    assert!(!blocked_decision.allowed);
+    assert_eq!(blocked_decision.text, UNVERIFIED_STATUS);
+    assert_eq!(
+        blocked_decision.outcome,
+        StatusGuardOutcome::BlockedMissingEvidence
+    );
+
+    let mem_hits_after_block = runtime
+        .inspect_memory_sources(Some("Claimed unverified success"), 10)
+        .unwrap();
+    assert!(
+        mem_hits_after_block.is_empty(),
+        "blocked status must not be written to factual memory"
+    );
+
+    // 2. Approved candidate with matching scope emits verified status and writes factual memory.
+    let attempt2 = runtime.next_status_attempt();
+    let scope2 = StatusScope {
+        session_id: None,
+        request_id: format!("test:{attempt2}"),
+        operation: "verify_action".to_string(),
+        target: "target_b".to_string(),
+        attempt: attempt2,
+    };
+    let mut approved2 = ApprovedStatusSet::new(scope2.clone());
+    let canonical = "Verified action on target_b completed.";
+    approved2.insert_canonical(canonical).unwrap();
+    let allowed_decision = runtime
+        .speak_guarded_operational_status(canonical, &approved2, &scope2, true)
+        .await
+        .unwrap();
+    assert!(allowed_decision.allowed);
+    assert_eq!(allowed_decision.text, canonical);
+    assert_eq!(allowed_decision.outcome, StatusGuardOutcome::Allowed);
+
+    let mem_hits_after_allow = runtime
+        .inspect_memory_sources(Some("Verified action on target_b completed."), 10)
+        .unwrap();
+    assert!(
+        mem_hits_after_allow.iter().any(|r| r.content == canonical),
+        "allowed status should be persisted to memory"
+    );
+
+    // 3. Governed workspace write verifies on-disk length, emits OperationalStatus, and writes memory.
+    let write_decision = runtime
+        .run_governed_workspace_write("truth_guard_note.txt", b"hello clara")
+        .expect("governed workspace write should succeed");
+    assert!(write_decision.allowed);
+    assert_eq!(
+        write_decision.text,
+        "Wrote 11 bytes to workspace file `truth_guard_note.txt`."
+    );
+    let written_file = paths.data_dir.join("workspace/truth_guard_note.txt");
+    assert_eq!(std::fs::read(&written_file).unwrap(), b"hello clara");
+
+    // 4. Verify OperationalStatus events were recorded without leaking the blocked candidate.
+    let events = runtime.events_since(0);
+    let status_events: Vec<_> = events
+        .into_iter()
+        .filter_map(|e| match e.event {
+            RuntimeEvent::OperationalStatus {
+                status_text,
+                verified,
+                ..
+            } => Some((status_text, verified)),
+            _ => None,
+        })
+        .collect();
+    assert!(status_events
+        .iter()
+        .all(|(text, _)| !text.contains("Claimed unverified success")));
+    assert!(status_events
+        .iter()
+        .any(|(text, verified)| text == UNVERIFIED_STATUS && !*verified));
+    assert!(status_events
+        .iter()
+        .any(|(text, verified)| text == canonical && *verified));
+    assert!(status_events.iter().any(|(text, verified)| {
+        text == "Wrote 11 bytes to workspace file `truth_guard_note.txt`." && *verified
+    }));
+
+    // 5. Verify GetTruthGuardMetrics IPC op returns the recorded counts.
+    let RuntimePayload::TruthGuardMetrics(metrics) = client
+        .call(RuntimeOp::GetTruthGuardMetrics)
+        .await
+        .expect("GetTruthGuardMetrics should succeed")
+    else {
+        panic!("expected TruthGuardMetrics payload");
+    };
+    assert_eq!(metrics.allowed, 2);
+    assert_eq!(metrics.blocked_missing_evidence, 1);
+
+    client.call(RuntimeOp::Shutdown).await.unwrap();
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn library_files_ingest_and_list_over_ipc() {
+    let tmp = TempDir::new().unwrap();
+    let lib_tmp = TempDir::new().unwrap();
+    let src_tmp = TempDir::new().unwrap();
+
+    let src_file = src_tmp.path().join("notes.txt");
+    let doc_text = "Clara library ingestion test document about quantum topology.";
+    std::fs::write(&src_file, doc_text).unwrap();
+
+    let paths = test_paths(&tmp);
+    let runtime = ClaraRuntime::start_with_backend_and_library_dir(
+        paths.clone(),
+        ClaraConfig::default(),
+        None,
+        Some(lib_tmp.path().to_path_buf()),
+    )
+    .expect("runtime should start");
+    let server =
+        RuntimeServer::bind(&paths.state_dir, Arc::clone(&runtime)).expect("server should bind");
+    let socket_path = server.sock_path().to_path_buf();
+    let server_handle = server.spawn();
+
+    let client = RuntimeClient::connect(&socket_path)
+        .await
+        .expect("client should connect");
+
+    let RuntimePayload::LibraryStatus(initial) = client
+        .call(RuntimeOp::ListLibraryFiles)
+        .await
+        .expect("ListLibraryFiles should succeed")
+    else {
+        panic!("expected LibraryStatus payload");
+    };
+    assert_eq!(initial.library_dir, lib_tmp.path().display().to_string());
+    assert!(initial.files.is_empty());
+
+    let RuntimePayload::LibraryStatus(ingested) = client
+        .call(RuntimeOp::IngestLibraryFiles {
+            source_paths: vec![src_file],
+        })
+        .await
+        .expect("IngestLibraryFiles should succeed")
+    else {
+        panic!("expected LibraryStatus payload");
+    };
+    assert_eq!(ingested.files, vec!["notes.txt".to_string()]);
+    assert_eq!(ingested.ingested_files, 1);
+    assert!(ingested.chunks_created >= 1);
+    assert!(ingested.warnings.is_empty());
+    assert!(lib_tmp.path().join("notes.txt").is_file());
+
+    let mem_hits = runtime
+        .inspect_memory_sources(Some("quantum topology"), 10)
+        .expect("memory inspection should succeed");
+    assert!(
+        mem_hits
+            .iter()
+            .any(|rec| rec.content.contains("quantum topology")),
+        "ingested library document should be stored in MemoryEngine"
+    );
+
+    // Self-copying an already-ingested file in library_dir should be a no-op and skip re-ingestion.
+    let RuntimePayload::LibraryStatus(reingested) = client
+        .call(RuntimeOp::IngestLibraryFiles {
+            source_paths: vec![lib_tmp.path().join("notes.txt")],
+        })
+        .await
+        .expect("IngestLibraryFiles self-copy should succeed")
+    else {
+        panic!("expected LibraryStatus payload");
+    };
+    assert_eq!(reingested.files, vec!["notes.txt".to_string()]);
+    assert_eq!(reingested.ingested_files, 0);
+    assert!(reingested.skipped_files >= 1);
+
+    let RuntimePayload::LibraryStatus(listed) = client
+        .call(RuntimeOp::ListLibraryFiles)
+        .await
+        .expect("ListLibraryFiles should succeed")
+    else {
+        panic!("expected LibraryStatus payload");
+    };
+    assert_eq!(listed.files, vec!["notes.txt".to_string()]);
+
+    client.call(RuntimeOp::Shutdown).await.unwrap();
+    let _ = server_handle.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn library_ingest_rejects_symlinks_and_preserves_existing_files() {
+    let tmp = TempDir::new().unwrap();
+    let lib_dir = tmp.path().join("library");
+    let src_dir = tmp.path().join("sources");
+    let outside_dir = tmp.path().join("outside");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let paths = test_paths(&tmp);
+    let runtime = ClaraRuntime::start_with_backend_and_library_dir(
+        paths,
+        ClaraConfig::default(),
+        None,
+        Some(lib_dir.clone()),
+    )
+    .expect("runtime should start");
+
+    // A destination symlink must not be followed or overwritten.
+    let outside_target = outside_dir.join("victim.txt");
+    std::fs::write(&outside_target, "outside original").unwrap();
+    let symlink_dest = lib_dir.join("symlinked.txt");
+    std::os::unix::fs::symlink(&outside_target, &symlink_dest).unwrap();
+    let symlink_src = src_dir.join("symlinked.txt");
+    std::fs::write(&symlink_src, "attacker payload").unwrap();
+    let report = runtime
+        .ingest_library_files(&[symlink_src])
+        .expect("ingest should complete");
+    assert!(
+        report.warnings.iter().any(|w| w.contains("symlink")),
+        "expected a symlink warning, got {:?}",
+        report.warnings
+    );
+    assert_eq!(std::fs::read(&outside_target).unwrap(), b"outside original");
+    assert!(std::fs::symlink_metadata(&symlink_dest)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(
+        !report.files.iter().any(|f| f == "symlinked.txt"),
+        "library listing must not follow symlinks: {:?}",
+        report.files
+    );
+
+    // Different content at an existing regular destination must not be overwritten.
+    let existing_dest = lib_dir.join("existing.txt");
+    std::fs::write(&existing_dest, "library original").unwrap();
+    let different_src = src_dir.join("existing.txt");
+    std::fs::write(&different_src, "replacement content").unwrap();
+    let report = runtime
+        .ingest_library_files(&[different_src])
+        .expect("ingest should complete");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("different content")),
+        "expected a different-content warning, got {:?}",
+        report.warnings
+    );
+    assert_eq!(std::fs::read(&existing_dest).unwrap(), b"library original");
+
+    // Identical content is skipped without a warning.
+    let identical_dest = lib_dir.join("identical.txt");
+    std::fs::write(&identical_dest, "same content").unwrap();
+    let identical_src = src_dir.join("identical.txt");
+    std::fs::write(&identical_src, "same content").unwrap();
+    let report = runtime
+        .ingest_library_files(&[identical_src])
+        .expect("ingest should complete");
+    assert!(
+        report.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        report.warnings
+    );
+    assert_eq!(std::fs::read(&identical_dest).unwrap(), b"same content");
+
+    runtime.shutdown().await.expect("shutdown should succeed");
+}
+
+#[tokio::test]
+async fn governed_workspace_status_idempotency_survives_restart() {
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(&tmp);
+
+    let runtime = ClaraRuntime::start_with_backend(paths.clone(), ClaraConfig::default(), None)
+        .expect("runtime should start");
+    runtime
+        .run_governed_workspace_write("restart_status.txt", b"same bytes")
+        .expect("first write should succeed");
+    runtime.shutdown().await.expect("shutdown should succeed");
+    drop(runtime);
+
+    let runtime = ClaraRuntime::start_with_backend(paths, ClaraConfig::default(), None)
+        .expect("runtime should restart");
+    runtime
+        .run_governed_workspace_write("restart_status.txt", b"same bytes")
+        .expect("second write should succeed");
+
+    let records = runtime
+        .memory()
+        .list_recent_records(None, AccessClass::PrivateUser, 32, None)
+        .expect("recent records should load");
+    let status_records: Vec<_> = records
+        .iter()
+        .filter(|record| {
+            record.subject_key.as_deref() == Some("status:write_workspace_file:restart_status.txt")
+        })
+        .collect();
+    assert_eq!(
+        status_records.len(),
+        2,
+        "status writes must not be deduplicated across restarts"
+    );
+    let keys: std::collections::HashSet<_> = status_records
+        .iter()
+        .filter_map(|record| record.idempotency_key.clone())
+        .collect();
+    assert_eq!(keys.len(), 2, "status idempotency keys must differ");
+
+    runtime.shutdown().await.expect("shutdown should succeed");
 }

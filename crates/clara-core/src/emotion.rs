@@ -393,7 +393,15 @@ pub fn classify_user_message_trigger(text: &str) -> AffectiveTrigger {
         || lower.contains("not right");
 
     let positive_markers = [
-        "thank", "thanks", "great", "awesome", "nice", "love", "good", "helpful", "appreciate",
+        "thank",
+        "thanks",
+        "great",
+        "awesome",
+        "nice",
+        "love",
+        "good",
+        "helpful",
+        "appreciate",
     ];
     let negative_markers = [
         "broken", "failed", "error", "crash", "bug", "stuck", "wrong", "annoying", "bad",

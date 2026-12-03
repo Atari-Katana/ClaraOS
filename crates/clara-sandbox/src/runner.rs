@@ -248,8 +248,7 @@ impl SandboxRunner {
 
         for ro_path in &self.policy.allowed_ro_paths {
             if ro_path.exists() {
-                let mount_path =
-                    std::fs::canonicalize(ro_path).unwrap_or_else(|_| ro_path.clone());
+                let mount_path = std::fs::canonicalize(ro_path).unwrap_or_else(|_| ro_path.clone());
                 cmd.arg("--ro-bind").arg(&mount_path).arg(&mount_path);
             }
         }
@@ -633,7 +632,10 @@ mod tests {
         let fake_bwrap = tmp.path().join("fake_bwrap.sh");
         std::fs::write(
             &fake_bwrap,
-            format!("#!/bin/sh\necho $$ > \"{}\"\nexec sleep 10\n", pid_file.display()),
+            format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 10\n",
+                pid_file.display()
+            ),
         )
         .unwrap();
         let mut perms = std::fs::metadata(&fake_bwrap).unwrap().permissions();
@@ -681,7 +683,10 @@ mod tests {
         let fake_bwrap = tmp.path().join("fake_bwrap.sh");
         std::fs::write(
             &fake_bwrap,
-            format!("#!/bin/sh\necho $$ > \"{}\"\nexec sleep 10\n", pid_file.display()),
+            format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 10\n",
+                pid_file.display()
+            ),
         )
         .unwrap();
         let mut perms = std::fs::metadata(&fake_bwrap).unwrap().permissions();
@@ -823,11 +828,7 @@ mod tests {
 
         // Path escapes rejected
         assert!(matches!(
-            runner.read_workspace_file(
-                &gov,
-                Path::new("../escape.txt"),
-                ActionInitiator::Chat
-            ),
+            runner.read_workspace_file(&gov, Path::new("../escape.txt"), ActionInitiator::Chat),
             Err(SandboxError::PathEscape(_))
         ));
         assert!(matches!(
@@ -841,11 +842,7 @@ mod tests {
             Err(SandboxError::PathEscape(_))
         ));
         assert!(matches!(
-            runner.list_workspace_dir(
-                &gov,
-                Path::new("../../"),
-                ActionInitiator::Chat
-            ),
+            runner.list_workspace_dir(&gov, Path::new("../../"), ActionInitiator::Chat),
             Err(SandboxError::PathEscape(_))
         ));
     }

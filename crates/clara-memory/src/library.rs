@@ -3,6 +3,9 @@
 //! Scans for new or updated document files, checks whether their content is
 //! already stored in `MemoryEngine`, ingests novel content into memory, and
 //! produces a structured report when new documents are committed.
+//!
+//! Library content is arbitrary third-party material until it is explicitly
+//! verified, so ingested chunks are marked untrusted and unverified.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -24,7 +27,8 @@ const SUPPORTED_EXTENSIONS: &[&str] = &[
 ];
 
 const MAX_CHUNK_CHARS: usize = 1500;
-const MAX_LIBRARY_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum size of an individual library document accepted by the scanner.
+pub const MAX_LIBRARY_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DIR_DEPTH: usize = 32;
 const MAX_LIBRARY_FILES: usize = 10_000;
 
@@ -375,12 +379,15 @@ impl LibraryAutoChecker {
                 subject_key: Some(subject_key.to_string()),
                 actor: Actor::Clara,
                 source_provenance: format!("library:{}", path.display()),
-                untrusted_source: false,
+                // Library files are arbitrary third-party content dropped into the
+                // watched folder. Treat them as untrusted and unverified until an
+                // explicit verification step promotes them.
+                untrusted_source: true,
                 observed_at: now,
                 valid_from: Some(now),
                 valid_until: None,
-                confidence: 1.0,
-                verification_status: VerificationStatus::Verified,
+                confidence: 0.5,
+                verification_status: VerificationStatus::Unverified,
                 access_class: AccessClass::Internal,
                 project_id: None,
                 event_id: None,
@@ -726,6 +733,18 @@ mod tests {
             .summary_message()
             .unwrap()
             .contains("rust_notes.md (1 chunks)"));
+
+        // Library content is untrusted until explicitly verified.
+        let ingested_records = mem
+            .list_by_subject_key("library:rust_notes.md", AccessClass::Internal, false)
+            .unwrap();
+        assert_eq!(ingested_records.len(), 1);
+        assert!(ingested_records[0].untrusted_source);
+        assert_eq!(
+            ingested_records[0].verification_status,
+            VerificationStatus::Unverified
+        );
+        assert!((ingested_records[0].confidence - 0.5).abs() < f64::EPSILON);
 
         // Re-scanning unchanged files skips everything and returns None summary
         let r2 = checker.scan_and_ingest(&mem, now).unwrap();

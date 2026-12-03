@@ -26,14 +26,16 @@ use crate::vector::VectorIndex;
 
 const MEMORY_DB_USER_VERSION: u32 = 3;
 
-const RECORD_SELECT_COLS: &str = "id, memory_class, content, subject_key, actor_json, source_provenance,
+const RECORD_SELECT_COLS: &str =
+    "id, memory_class, content, subject_key, actor_json, source_provenance,
     untrusted_source, observed_at, valid_from, valid_until, confidence,
     verification_status, access_class, revision, superseded_by, embedding_version,
     project_id, event_id, idempotency_key, schema_version,
     payload_blob, source_id, source_revision, source_hash, pinned, tombstoned_at, purge_after,
     affective_valence, affective_arousal, emotion_label";
 
-const RECORD_SELECT_MR_COLS: &str = "mr.id, mr.memory_class, mr.content, mr.subject_key, mr.actor_json,
+const RECORD_SELECT_MR_COLS: &str =
+    "mr.id, mr.memory_class, mr.content, mr.subject_key, mr.actor_json,
     mr.source_provenance, mr.untrusted_source, mr.observed_at,
     mr.valid_from, mr.valid_until, mr.confidence, mr.verification_status,
     mr.access_class, mr.revision, mr.superseded_by, mr.embedding_version,
@@ -351,15 +353,13 @@ impl MemoryEngine {
             .query_map([], |r| {
                 let vkey: i64 = r.get(0)?;
                 let id_str: String = r.get(1)?;
-                let id = Uuid::parse_str(&id_str)
-                    .map(RecordId)
-                    .map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            1,
-                            rusqlite::types::Type::Text,
-                            Box::new(e),
-                        )
-                    })?;
+                let id = Uuid::parse_str(&id_str).map(RecordId).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
                 let payload_blob: Option<Vec<u8>> = r.get(2)?;
                 let legacy_content: String = r.get(3)?;
                 let content = decode_record_content(id, payload_blob.as_deref(), legacy_content)?;
@@ -561,7 +561,8 @@ impl MemoryEngine {
         let next_rev = existing.revision.next();
         let now = Utc::now();
         let (payload_blob, codec_metrics) = clara_core::encode_utf8(new_content, id, 0)?;
-        let uncompressed_bytes = i64::try_from(codec_metrics.uncompressed_bytes).unwrap_or(i64::MAX);
+        let uncompressed_bytes =
+            i64::try_from(codec_metrics.uncompressed_bytes).unwrap_or(i64::MAX);
         let compressed_bytes = i64::try_from(codec_metrics.encoded_bytes).unwrap_or(i64::MAX);
 
         tx.execute(
@@ -617,6 +618,7 @@ impl MemoryEngine {
     }
 
     /// Supersede an older record with a newer one (temporal contradiction/update handling).
+    #[allow(clippy::too_many_lines)]
     pub fn supersede_record(
         &self,
         old_id: RecordId,
@@ -643,9 +645,7 @@ impl MemoryEngine {
                 "only User may supersede ImmutableFoundation records".to_string(),
             ));
         }
-        if replacement.untrusted_source
-            && old.verification_status == VerificationStatus::Verified
-        {
+        if replacement.untrusted_source && old.verification_status == VerificationStatus::Verified {
             return Err(MemoryError::PolicyViolation(
                 "untrusted source cannot supersede a verified record".to_string(),
             ));
@@ -658,7 +658,15 @@ impl MemoryEngine {
             old.emotion_label.clone(),
         );
         let (new_rec, new_vkey) = write_or_get_idempotent_in_tx(
-            &tx, replacement, &actor_json, emb_ver, None, 1, None, old_affective, now,
+            &tx,
+            replacement,
+            &actor_json,
+            emb_ver,
+            None,
+            1,
+            None,
+            old_affective,
+            now,
         )?;
 
         if old.verification_status != VerificationStatus::Superseded {
@@ -742,7 +750,12 @@ impl MemoryEngine {
         exclude_idempotency_prefix: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<usize> {
-        self.supersede_by_subject_key_for_source(subject_key, exclude_idempotency_prefix, false, now)
+        self.supersede_by_subject_key_for_source(
+            subject_key,
+            exclude_idempotency_prefix,
+            false,
+            now,
+        )
     }
 
     /// Supersede active records matching `subject_key`, preventing untrusted sources from
@@ -1595,10 +1608,7 @@ impl MemoryEngine {
     /// Return the most recent semantic retrieval diagnostics snapshot, if any.
     #[must_use]
     pub fn last_retrieval_diagnostics(&self) -> Option<RetrievalDiagnostics> {
-        self.last_diagnostics
-            .lock()
-            .ok()
-            .and_then(|guard| *guard)
+        self.last_diagnostics.lock().ok().and_then(|guard| *guard)
     }
 
     /// Compact and deduplicate active memory records by `(memory_class, normalized_content)`,
@@ -1867,9 +1877,9 @@ impl MemoryEngine {
             .join("\n");
 
         let has_untrusted = working.iter().any(|r| r.untrusted_source);
-        let has_unverified = working.iter().any(|r| {
-            r.untrusted_source || r.verification_status == VerificationStatus::Unverified
-        });
+        let has_unverified = working
+            .iter()
+            .any(|r| r.untrusted_source || r.verification_status == VerificationStatus::Unverified);
         let verification_status = if has_unverified {
             VerificationStatus::Unverified
         } else {
@@ -2106,9 +2116,7 @@ impl MemoryEngine {
         self.write_record(NewMemory {
             memory_class: MemoryClass::Episodic,
             content,
-            subject_key: telemetry
-                .goal_id
-                .map(|g| format!("action_telemetry:{g}")),
+            subject_key: telemetry.goal_id.map(|g| format!("action_telemetry:{g}")),
             actor: Actor::Clara,
             source_provenance: "autonomous_action_telemetry".to_string(),
             untrusted_source: false,
@@ -2135,13 +2143,8 @@ impl MemoryEngine {
             return Ok(Vec::new());
         }
         let candidate_limit = limit.saturating_mul(4).max(32);
-        let mut hits = self.search_semantic(
-            query,
-            candidate_limit,
-            AccessClass::Internal,
-            false,
-            as_of,
-        )?;
+        let mut hits =
+            self.search_semantic(query, candidate_limit, AccessClass::Internal, false, as_of)?;
         hits.retain(|hit| {
             hit.record.memory_class == MemoryClass::Episodic
                 && hit.record.source_provenance == "autonomous_action_telemetry"
@@ -2224,19 +2227,14 @@ impl MemoryEngine {
                             candidate.goal_label
                         )
                     };
-                self.promote_operational_pattern(
-                    &pattern_key,
-                    &description,
-                    &candidate.ids,
-                    now,
-                )?;
+                self.promote_operational_pattern(&pattern_key, &description, &candidate.ids, now)?;
                 promoted_patterns.push(pattern_key);
             }
         }
 
-        let consolidated_count = summary
-            .as_ref()
-            .map_or(0, |s| parse_consolidated_item_count(&s.content).unwrap_or(1));
+        let consolidated_count = summary.as_ref().map_or(0, |s| {
+            parse_consolidated_item_count(&s.content).unwrap_or(1)
+        });
         let deduplicated_count = compaction.deduplicated;
 
         let consolidated_f = f64::from(u32::try_from(consolidated_count).unwrap_or(u32::MAX));
@@ -2736,11 +2734,7 @@ fn decode_record_content(
 ) -> rusqlite::Result<String> {
     if let Some(blob) = payload_blob {
         let (text, _, _) = clara_core::decode_utf8(blob, Some(id), None).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(
-                20,
-                rusqlite::types::Type::Blob,
-                Box::new(e),
-            )
+            rusqlite::Error::FromSqlConversionFailure(20, rusqlite::types::Type::Blob, Box::new(e))
         })?;
         Ok(text)
     } else {
@@ -2972,7 +2966,8 @@ mod tests {
         assert_eq!(restored.vector_count(), 2);
 
         // 5. Deletion propagates to SQLite & USearch (gated by DeletionPermit)
-        let permit = issue_test_retention_permit(&[r2.id.to_string()], r2.content.len() as u64, now);
+        let permit =
+            issue_test_retention_permit(&[r2.id.to_string()], r2.content.len() as u64, now);
         engine
             .delete_record(r2.id, &permit, &Actor::User, "user removal")
             .unwrap();
@@ -3712,7 +3707,11 @@ mod tests {
         let edge_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM memory_edges WHERE from_id = ?1 AND to_id = ?2 AND kind = ?3",
-                params![v2.id.to_string(), ep1.id.to_string(), EdgeKind::DerivedFrom.as_str()],
+                params![
+                    v2.id.to_string(),
+                    ep1.id.to_string(),
+                    EdgeKind::DerivedFrom.as_str()
+                ],
                 |r| r.get(0),
             )
             .unwrap();
@@ -3813,7 +3812,8 @@ mod tests {
 
     #[test]
     fn sqlite_indexes_are_created() {
-        let engine = MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
+        let engine =
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
         let conn = engine.conn.lock().unwrap();
         for idx in [
             "idx_memory_observed_at",
@@ -3886,7 +3886,13 @@ mod tests {
             let engine = MemoryEngine::open(&db_path, Arc::clone(&embedder)).unwrap();
             assert_eq!(engine.vector_count(), 2);
             let hits = engine
-                .search_semantic("USearch vectors.usearch", 5, AccessClass::Internal, false, None)
+                .search_semantic(
+                    "USearch vectors.usearch",
+                    5,
+                    AccessClass::Internal,
+                    false,
+                    None,
+                )
                 .unwrap();
             assert!(!hits.is_empty());
             assert!(hits[0].record.content.contains("USearch"));
@@ -3971,15 +3977,11 @@ mod tests {
         gov.authorize_retention_plan(&plan, now).unwrap()
     }
 
-    fn issue_test_forget_permit(
-        record_id: &str,
-        bytes: u64,
-        now: DateTime<Utc>,
-    ) -> DeletionPermit {
+    fn issue_test_forget_permit(record_id: &str, bytes: u64, now: DateTime<Utc>) -> DeletionPermit {
         use clara_governor::store::NewApprovalRequest;
         use clara_governor::{
-            ApprovalCategory, AutonomyGovernor, DeletionPlan, DeletionPlanItem,
-            ExplicitUserGrant, GovernorStore,
+            ApprovalCategory, AutonomyGovernor, DeletionPlan, DeletionPlanItem, ExplicitUserGrant,
+            GovernorStore,
         };
         let store = Arc::new(GovernorStore::open_in_memory().unwrap());
         let gov = AutonomyGovernor::new(store);
@@ -4238,7 +4240,13 @@ mod tests {
             .iter()
             .all(|r| r.id != rec_b.id));
         assert!(engine
-            .search_semantic("Ephemeral note Beta", 5, AccessClass::PrivateUser, false, None)
+            .search_semantic(
+                "Ephemeral note Beta",
+                5,
+                AccessClass::PrivateUser,
+                false,
+                None
+            )
             .unwrap()
             .iter()
             .all(|h| h.record.id != rec_b.id));
@@ -4330,7 +4338,9 @@ mod tests {
             deleted_at: now,
             reason: "restored snapshot cleanup".to_string(),
         };
-        let applied = engine.apply_deletion_manifest(&[manifest_entry], now).unwrap();
+        let applied = engine
+            .apply_deletion_manifest(&[manifest_entry], now)
+            .unwrap();
         assert_eq!(applied, 1);
         assert!(engine.get_record(rec_c.id).unwrap().is_none());
     }
@@ -4438,7 +4448,10 @@ mod tests {
             })
             .unwrap();
 
-        let summary = engine.consolidate_working_memories(10, None).unwrap().unwrap();
+        let summary = engine
+            .consolidate_working_memories(10, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(summary.verification_status, VerificationStatus::Unverified);
         assert!(summary.untrusted_source);
     }
@@ -4525,6 +4538,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn search_semantic_affective_boosts_congruent_salient_without_overriding_verified_or_access() {
         let engine = MemoryEngine::open_in_memory(test_embedder()).unwrap();
         let now = Utc::now();
@@ -4547,7 +4561,11 @@ mod tests {
             memory_class: class,
             content: "deployment pipeline status report".into(),
             subject_key: None,
-            actor: if untrusted { Actor::System } else { Actor::Clara },
+            actor: if untrusted {
+                Actor::System
+            } else {
+                Actor::Clara
+            },
             source_provenance: "ops".into(),
             untrusted_source: untrusted,
             observed_at: now,
@@ -4563,31 +4581,69 @@ mod tests {
 
         let calm_rec = engine
             .write_emotive_record(
-                make_mem(MemoryClass::Episodic, VerificationStatus::Verified, AccessClass::Internal, false),
-                None, 1, None, Some(&calm_state),
+                make_mem(
+                    MemoryClass::Episodic,
+                    VerificationStatus::Verified,
+                    AccessClass::Internal,
+                    false,
+                ),
+                None,
+                1,
+                None,
+                Some(&calm_state),
             )
             .unwrap();
         let concerned_rec = engine
             .write_emotive_record(
-                make_mem(MemoryClass::Episodic, VerificationStatus::Verified, AccessClass::Internal, false),
-                None, 1, None, Some(&concerned_state),
+                make_mem(
+                    MemoryClass::Episodic,
+                    VerificationStatus::Verified,
+                    AccessClass::Internal,
+                    false,
+                ),
+                None,
+                1,
+                None,
+                Some(&concerned_state),
             )
             .unwrap();
         let unverified_concerned = engine
             .write_emotive_record(
-                make_mem(MemoryClass::Episodic, VerificationStatus::Unverified, AccessClass::Internal, true),
-                None, 1, None, Some(&concerned_state),
+                make_mem(
+                    MemoryClass::Episodic,
+                    VerificationStatus::Unverified,
+                    AccessClass::Internal,
+                    true,
+                ),
+                None,
+                1,
+                None,
+                Some(&concerned_state),
             )
             .unwrap();
         let private_rec = engine
             .write_emotive_record(
-                make_mem(MemoryClass::Autobiographical, VerificationStatus::Verified, AccessClass::PrivateUser, false),
-                None, 1, None, Some(&concerned_state),
+                make_mem(
+                    MemoryClass::Autobiographical,
+                    VerificationStatus::Verified,
+                    AccessClass::PrivateUser,
+                    false,
+                ),
+                None,
+                1,
+                None,
+                Some(&concerned_state),
             )
             .unwrap();
 
         let base_hits = engine
-            .search_semantic("deployment pipeline status report", 10, AccessClass::Internal, false, None)
+            .search_semantic(
+                "deployment pipeline status report",
+                10,
+                AccessClass::Internal,
+                false,
+                None,
+            )
             .unwrap();
         let base_scores: HashMap<RecordId, f32> =
             base_hits.iter().map(|h| (h.record.id, h.score)).collect();

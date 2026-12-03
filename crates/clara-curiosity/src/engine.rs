@@ -257,8 +257,10 @@ impl CuriosityEngine {
 
         let active = self.list_by_status(InterestStatus::Active)?;
         let (novelty_offset, relevance_offset) = self.baseline_offsets()?;
-        let (curiosity_mult, caution_boost) = affect
-            .map_or((1.0, 0.0), clara_core::AffectiveState::motivational_modulation);
+        let (curiosity_mult, caution_boost) = affect.map_or(
+            (1.0, 0.0),
+            clara_core::AffectiveState::motivational_modulation,
+        );
         let cooldown = Duration::seconds(self.policy.revisit_cooldown_secs);
 
         let mut signals = Vec::new();
@@ -366,7 +368,11 @@ impl CuriosityEngine {
                  novelty_offset = excluded.novelty_offset,
                  relevance_offset = excluded.relevance_offset,
                  updated_at = excluded.updated_at",
-            params![next_novelty, next_relevance, feedback.observed_at.to_rfc3339()],
+            params![
+                next_novelty,
+                next_relevance,
+                feedback.observed_at.to_rfc3339()
+            ],
         )?;
 
         tx.commit()?;
@@ -380,7 +386,10 @@ impl CuriosityEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let active_count = count_by_status_in_conn(&tx, InterestStatus::Active)?;
-        let slots = self.policy.max_active_interests.saturating_sub(active_count);
+        let slots = self
+            .policy
+            .max_active_interests
+            .saturating_sub(active_count);
         if slots > 0 {
             let candidate_ids: Vec<String> = {
                 let mut stmt = tx.prepare(
@@ -646,9 +655,12 @@ fn compute_urgency_score(rec: &InterestRecord) -> f64 {
 }
 
 fn is_caution_drive(domain_tags: &[String]) -> bool {
-    domain_tags
-        .iter()
-        .any(|t| matches!(t.as_str(), "knowledge_gap" | "verification" | "contradiction"))
+    domain_tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "knowledge_gap" | "verification" | "contradiction"
+        )
+    })
 }
 
 fn compute_context_weight(domain_tags: &[String]) -> f64 {
@@ -841,7 +853,10 @@ mod tests {
         );
         let now = Utc::now();
 
-        for c in ["WAL reduces fsync cost", "WAL increases write amplification"] {
+        for c in [
+            "WAL reduces fsync cost",
+            "WAL increases write amplification",
+        ] {
             mem.write_record(NewMemory {
                 memory_class: MemoryClass::Working,
                 content: c.into(),
@@ -936,7 +951,8 @@ mod tests {
             MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap(),
         );
         let db_path = dir.path().join("curiosity.db");
-        let engine = CuriosityEngine::open(&db_path, mem.clone(), CuriosityPolicy::default()).unwrap();
+        let engine =
+            CuriosityEngine::open(&db_path, mem.clone(), CuriosityPolicy::default()).unwrap();
         let now = Utc::now();
 
         assert_eq!(engine.baseline_offsets().unwrap(), (0.0, 0.0));

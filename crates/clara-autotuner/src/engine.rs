@@ -588,8 +588,7 @@ mod tests {
         let budget = CognitiveBudget::default();
         let sandbox = SandboxPolicy::strict(tmp.path().to_path_buf());
         let sampling = SamplingDefaults::default();
-        let snap =
-            TunableSnapshot::from_configs(&core, &llamacpp, &budget, &sandbox, &sampling);
+        let snap = TunableSnapshot::from_configs(&core, &llamacpp, &budget, &sandbox, &sampling);
 
         let target = vec![
             "inference.spec_depth".to_string(),

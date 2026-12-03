@@ -917,10 +917,7 @@ mod tests {
             .query_action_telemetry("Analyze episodic telemetry", 5, Some(now))
             .unwrap();
         assert_eq!(telemetry_hits.len(), 1);
-        assert_eq!(
-            telemetry_hits[0].record.memory_class,
-            MemoryClass::Episodic
-        );
+        assert_eq!(telemetry_hits[0].record.memory_class, MemoryClass::Episodic);
         assert!(telemetry_hits[0].record.content.contains("record_insight"));
         assert!(telemetry_hits[0].record.content.contains("complete"));
         assert!(telemetry_hits[0]

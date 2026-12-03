@@ -86,7 +86,9 @@ pub fn verify_offline_license(token: &str, public_key: &[u8; 32]) -> Result<Lice
         .map_err(|_| ClaraError::InvalidConfig("invalid Ed25519 signature length".to_string()))?;
 
     if !verify_ed25519(public_key, &payload_bytes, &sig) {
-        return Err(ClaraError::InvalidConfig("invalid license signature".to_string()));
+        return Err(ClaraError::InvalidConfig(
+            "invalid license signature".to_string(),
+        ));
     }
 
     let payload: LicensePayload = serde_json::from_slice(&payload_bytes)
@@ -134,7 +136,9 @@ pub fn verify_ed25519(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64
 fn decode_hex(hex_str: &str) -> Result<Vec<u8>> {
     let bytes = hex_str.as_bytes();
     if bytes.len() % 2 != 0 {
-        return Err(ClaraError::InvalidConfig("odd-length hex string".to_string()));
+        return Err(ClaraError::InvalidConfig(
+            "odd-length hex string".to_string(),
+        ));
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.chunks_exact(2) {
@@ -150,7 +154,9 @@ fn hex_nibble(b: u8) -> Result<u8> {
         b'0'..=b'9' => Ok(b - b'0'),
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(ClaraError::InvalidConfig("invalid hex character".to_string())),
+        _ => Err(ClaraError::InvalidConfig(
+            "invalid hex character".to_string(),
+        )),
     }
 }
 
@@ -326,9 +332,12 @@ impl Fe {
         let b3_19 = b[3] * 19;
         let b4_19 = b[4] * 19;
 
-        let mut c0 = m(a[0], b[0]) + m(a[1], b4_19) + m(a[2], b3_19) + m(a[3], b2_19) + m(a[4], b1_19);
-        let mut c1 = m(a[0], b[1]) + m(a[1], b[0]) + m(a[2], b4_19) + m(a[3], b3_19) + m(a[4], b2_19);
-        let mut c2 = m(a[0], b[2]) + m(a[1], b[1]) + m(a[2], b[0]) + m(a[3], b4_19) + m(a[4], b3_19);
+        let mut c0 =
+            m(a[0], b[0]) + m(a[1], b4_19) + m(a[2], b3_19) + m(a[3], b2_19) + m(a[4], b1_19);
+        let mut c1 =
+            m(a[0], b[1]) + m(a[1], b[0]) + m(a[2], b4_19) + m(a[3], b3_19) + m(a[4], b2_19);
+        let mut c2 =
+            m(a[0], b[2]) + m(a[1], b[1]) + m(a[2], b[0]) + m(a[3], b4_19) + m(a[4], b3_19);
         let mut c3 = m(a[0], b[3]) + m(a[1], b[2]) + m(a[2], b[1]) + m(a[3], b[0]) + m(a[4], b4_19);
         let mut c4 = m(a[0], b[4]) + m(a[1], b[3]) + m(a[2], b[2]) + m(a[3], b[1]) + m(a[4], b[0]);
 
@@ -593,9 +602,7 @@ fn reduce_mod_l(input: &[u8; 64]) -> [u8; 32] {
         if ge {
             let mut borrow = 0_i64;
             for i in 0..32 {
-                let diff = i64::try_from(rem[i]).unwrap_or(0)
-                    - i64::from(L_BYTES[i])
-                    - borrow;
+                let diff = i64::try_from(rem[i]).unwrap_or(0) - i64::from(L_BYTES[i]) - borrow;
                 if diff < 0 {
                     rem[i] = u64::try_from(diff + 256).unwrap_or(0);
                     borrow = 1;
@@ -625,10 +632,8 @@ mod tests {
     #[test]
     fn rfc8032_test_vector_1_verifies() {
         // RFC 8032 Section 7.1 TEST 1 (empty message)
-        let pk_vec = decode_hex(
-            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
-        )
-        .expect("pk hex");
+        let pk_vec = decode_hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+            .expect("pk hex");
         let sig_vec = decode_hex(
             "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
              5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",

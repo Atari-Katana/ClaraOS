@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
@@ -13,8 +15,9 @@ use clara_conversation::{
 };
 use clara_core::temporal::{Actor, RecordId};
 use clara_core::{
-    classify_user_message_trigger, AffectiveState, AffectiveTrigger, ClaraConfig, ClaraPaths,
-    EmotionLabel, EmotionTransition,
+    classify_user_message_trigger, AffectiveState, AffectiveTrigger, ApprovedStatusSet,
+    ClaraConfig, ClaraPaths, EmotionLabel, EmotionTransition, StatusGuardDecision,
+    StatusGuardMetrics, StatusGuardMetricsSnapshot, StatusScope,
 };
 use clara_curiosity::{CuriosityEngine, CuriosityPolicy};
 use clara_governor::{
@@ -26,6 +29,7 @@ use clara_inference::{
     InferencePriority, InferenceQueueGate, InferenceScheduler, LlamaCppBackend, ModelCategory,
     QueueSlotPermit, VramBudgetSnapshot, VramBudgetTracker, VramDecision, VramEvictionHandler,
 };
+use clara_memory::library::MAX_LIBRARY_FILE_BYTES;
 use clara_memory::{
     default_library_dir, AccessClass, LexicalHashEmbedder, LibraryAutoChecker, MemoryClass,
     MemoryEngine, MemoryRecord, NewMemory, VerificationStatus,
@@ -42,13 +46,13 @@ use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::context::{ContextBuilder, ContextSelectionTrace};
+use crate::context::{estimate_text_tokens, ContextBuilder, ContextSelectionTrace};
 use crate::emotion_store::EmotionStore;
 use crate::error::{Result, RuntimeError};
 use crate::learning::process_learning_outbox_batch;
 use crate::lock::NamespaceLock;
 use crate::protocol::{
-    ContextStatusSnapshot, RuntimeEvent, RuntimeEventEnvelope, RuntimeStatus,
+    ContextStatusSnapshot, LibraryStatusSnapshot, RuntimeEvent, RuntimeEventEnvelope, RuntimeStatus,
 };
 
 const DEFAULT_LLAMA_SERVER_URL: &str = "http://127.0.0.1:8080";
@@ -56,6 +60,8 @@ const LLAMA_PROBE_TIMEOUT_MS: u64 = 500;
 const EVENT_RING_CAPACITY: usize = 1024;
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 const LEARNING_WORKER_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_LIBRARY_IMPORT_PATHS: usize = 256;
+const MAX_LIBRARY_IMPORT_BYTES: u64 = MAX_LIBRARY_FILE_BYTES;
 
 /// Registry of active cancellation senders for chats and projects.
 #[derive(Debug, Default)]
@@ -387,6 +393,8 @@ pub struct ClaraRuntime {
     last_context_trace: StdMutex<Option<ContextSelectionTrace>>,
     last_committed_save: StdMutex<Option<DateTime<Utc>>>,
     restore_status: StdMutex<String>,
+    truth_metrics: Arc<StatusGuardMetrics>,
+    status_attempt: AtomicU64,
 }
 
 impl ClaraRuntime {
@@ -406,11 +414,24 @@ impl ClaraRuntime {
     }
 
     /// Start the runtime with an explicit optional [`InferenceBackend`].
-    #[allow(clippy::too_many_lines)]
     pub fn start_with_backend(
         paths: ClaraPaths,
         config: ClaraConfig,
         backend: Option<Arc<dyn InferenceBackend>>,
+    ) -> Result<Arc<Self>> {
+        Self::start_with_backend_and_library_dir(paths, config, backend, None)
+    }
+
+    /// Start the runtime with an explicit optional [`InferenceBackend`] and library directory.
+    ///
+    /// When `library_dir` is `None`, the configured `CLARA_LIBRARY_DIR` / default
+    /// library directory is used.
+    #[allow(clippy::too_many_lines)]
+    pub fn start_with_backend_and_library_dir(
+        paths: ClaraPaths,
+        config: ClaraConfig,
+        backend: Option<Arc<dyn InferenceBackend>>,
+        library_dir: Option<PathBuf>,
     ) -> Result<Arc<Self>> {
         paths
             .ensure_dirs()
@@ -443,7 +464,7 @@ impl ClaraRuntime {
         )?);
         let library_checker = Arc::new(LibraryAutoChecker::open(
             &paths.data_dir.join("library_checker.sqlite3"),
-            default_library_dir(),
+            library_dir.unwrap_or_else(default_library_dir),
         )?);
         let curiosity = Arc::new(
             CuriosityEngine::open(
@@ -585,6 +606,8 @@ impl ClaraRuntime {
             last_context_trace: StdMutex::new(None),
             last_committed_save: StdMutex::new(None),
             restore_status: StdMutex::new(initial_restore_status),
+            truth_metrics: Arc::new(StatusGuardMetrics::default()),
+            status_attempt: AtomicU64::new(0),
         });
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -766,6 +789,73 @@ impl ClaraRuntime {
         &self.library_checker
     }
 
+    /// List files currently present in the Clara library directory.
+    pub fn list_library_files(&self) -> Result<LibraryStatusSnapshot> {
+        let lib_dir = self.library_checker.library_dir().to_path_buf();
+        std::fs::create_dir_all(&lib_dir)?;
+        let files = collect_library_files(&lib_dir)?;
+        Ok(LibraryStatusSnapshot {
+            library_dir: lib_dir.display().to_string(),
+            files,
+            ingested_files: 0,
+            skipped_files: 0,
+            chunks_created: 0,
+            warnings: Vec::new(),
+        })
+    }
+
+    /// Copy valid source files into the Clara library directory and ingest them into memory.
+    pub fn ingest_library_files(
+        &self,
+        source_paths: &[std::path::PathBuf],
+    ) -> Result<LibraryStatusSnapshot> {
+        let lib_dir = self.library_checker.library_dir().to_path_buf();
+        std::fs::create_dir_all(&lib_dir)?;
+        let canonical_lib_dir = std::fs::canonicalize(&lib_dir).map_err(|err| {
+            RuntimeError::Unavailable(format!(
+                "failed to canonicalize library directory `{}`: {err}",
+                lib_dir.display()
+            ))
+        })?;
+        let mut warnings = Vec::new();
+
+        if source_paths.len() > MAX_LIBRARY_IMPORT_PATHS {
+            warnings.push(format!(
+                "source path limit exceeded: received {} paths, processing only the first {MAX_LIBRARY_IMPORT_PATHS}",
+                source_paths.len()
+            ));
+        }
+
+        for src in source_paths.iter().take(MAX_LIBRARY_IMPORT_PATHS) {
+            if let Some(warning) = import_library_source(src, &canonical_lib_dir) {
+                warnings.push(warning);
+            }
+        }
+
+        let report = self
+            .library_checker
+            .scan_and_ingest(&self.memory, Utc::now())?;
+        let ingested_files = report.ingested_files.len() + report.updated_files.len();
+        let skipped_files = report.skipped_unchanged + report.skipped_duplicate_in_memory;
+        let chunks_created = report
+            .ingested_files
+            .iter()
+            .chain(report.updated_files.iter())
+            .map(|doc| doc.chunks_committed)
+            .sum();
+        warnings.extend(report.errors);
+
+        let files = collect_library_files(&lib_dir)?;
+        Ok(LibraryStatusSnapshot {
+            library_dir: lib_dir.display().to_string(),
+            files,
+            ingested_files,
+            skipped_files,
+            chunks_created,
+            warnings,
+        })
+    }
+
     /// Access the curiosity engine.
     #[must_use]
     pub const fn curiosity(&self) -> &Arc<CuriosityEngine> {
@@ -854,14 +944,188 @@ impl ClaraRuntime {
         self.sandbox.check_capabilities()
     }
 
+    /// Snapshot lock-free operational status truth guard metrics.
+    #[must_use]
+    pub fn truth_guard_metrics(&self) -> StatusGuardMetricsSnapshot {
+        self.truth_metrics.snapshot()
+    }
+
+    /// Allocate a monotonically increasing operational status attempt identifier.
+    #[must_use]
+    pub fn next_status_attempt(&self) -> u64 {
+        self.status_attempt
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
+    }
+
+    /// Validate a candidate operational status string against `approved` and `expected_scope`.
+    #[must_use]
+    pub fn guard_operational_status(
+        &self,
+        candidate: &str,
+        approved: &ApprovedStatusSet,
+        expected_scope: &StatusScope,
+    ) -> StatusGuardDecision {
+        approved.guard_scoped(candidate, expected_scope, Some(&self.truth_metrics))
+    }
+
+    /// Guard an operational status before emitting UI events, speaking via TTS, or persisting factual memory.
+    pub async fn speak_guarded_operational_status(
+        &self,
+        candidate: &str,
+        approved: &ApprovedStatusSet,
+        expected_scope: &StatusScope,
+        persist_to_memory: bool,
+    ) -> Result<StatusGuardDecision> {
+        let decision = self.guard_operational_status(candidate, approved, expected_scope);
+        self.emit_event(RuntimeEvent::OperationalStatus {
+            scope: expected_scope.clone(),
+            status_text: decision.text.clone(),
+            verified: decision.allowed,
+        });
+
+        if !decision.allowed {
+            return Ok(decision);
+        }
+
+        if self.tts_sink.is_some() {
+            self.speak_text(&decision.text).await?;
+        }
+
+        if persist_to_memory {
+            let now = Utc::now();
+            let status_nonce = now.timestamp_nanos_opt().unwrap_or_default();
+            self.memory.write_record(NewMemory {
+                memory_class: MemoryClass::Semantic,
+                content: decision.text.clone(),
+                subject_key: Some(format!(
+                    "status:{}:{}",
+                    expected_scope.operation, expected_scope.target
+                )),
+                actor: Actor::Clara,
+                source_provenance: "operational_status".to_string(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: Some(now),
+                valid_until: None,
+                confidence: 1.0,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: Some(format!(
+                    "status:{}:{}:{status_nonce}:{}",
+                    expected_scope.request_id, expected_scope.operation, expected_scope.attempt
+                )),
+            })?;
+        }
+
+        Ok(decision)
+    }
+
+    /// Write a governed workspace file, verify its on-disk byte length, and emit/persist a guarded status.
+    pub fn run_governed_workspace_write(
+        &self,
+        rel_path: &str,
+        content: &[u8],
+    ) -> Result<StatusGuardDecision> {
+        std::fs::create_dir_all(self.paths.data_dir.join("workspace"))?;
+        let written_path = self
+            .sandbox
+            .write_workspace_file(
+                &self.governor,
+                Path::new(rel_path),
+                content,
+                ActionInitiator::UiAction,
+                None,
+            )
+            .map_err(|err| match err {
+                SandboxError::PolicyDenied(_) | SandboxError::PathEscape(_) => {
+                    RuntimeError::InvalidRequest(err.to_string())
+                }
+                SandboxError::Core(_)
+                | SandboxError::Timeout(_)
+                | SandboxError::Cancelled
+                | SandboxError::Execution(_) => RuntimeError::Unavailable(err.to_string()),
+            })?;
+
+        let meta = std::fs::metadata(&written_path)?;
+        let expected_len = u64::try_from(content.len()).unwrap_or(u64::MAX);
+        if !meta.is_file() || meta.len() != expected_len {
+            return Err(RuntimeError::Unavailable(format!(
+                "workspace write verification failed for '{}'",
+                written_path.display()
+            )));
+        }
+
+        let attempt = self.next_status_attempt();
+        let scope = StatusScope {
+            session_id: None,
+            request_id: format!("workspace_write:{attempt}"),
+            operation: "write_workspace_file".to_string(),
+            target: rel_path.to_string(),
+            attempt,
+        };
+        let mut approved = ApprovedStatusSet::new(scope.clone());
+        let canonical = format!(
+            "Wrote {} bytes to workspace file `{rel_path}`.",
+            content.len()
+        );
+        let _ = approved.insert_canonical(&canonical);
+        let decision = self.guard_operational_status(&canonical, &approved, &scope);
+
+        self.emit_event(RuntimeEvent::OperationalStatus {
+            scope: scope.clone(),
+            status_text: decision.text.clone(),
+            verified: decision.allowed,
+        });
+
+        if decision.allowed {
+            let now = Utc::now();
+            // The in-memory attempt counter resets on restart, so include a
+            // process-time nonce to avoid deduplicating the first status write
+            // after a restart against a pre-restart record.
+            let status_nonce = now.timestamp_nanos_opt().unwrap_or_default();
+            self.memory.write_record(NewMemory {
+                memory_class: MemoryClass::Semantic,
+                content: decision.text.clone(),
+                subject_key: Some(format!("status:write_workspace_file:{rel_path}")),
+                actor: Actor::Clara,
+                source_provenance: "workspace_write".to_string(),
+                untrusted_source: false,
+                observed_at: now,
+                valid_from: Some(now),
+                valid_until: None,
+                confidence: 1.0,
+                verification_status: VerificationStatus::Verified,
+                access_class: AccessClass::Internal,
+                project_id: None,
+                event_id: None,
+                idempotency_key: Some(format!("status:workspace_write:{status_nonce}:{attempt}")),
+            })?;
+        }
+
+        Ok(decision)
+    }
+
     /// Execute a command inside the governed capability-based sandbox.
     pub async fn run_sandboxed_command(
         &self,
         program: &str,
         args: &[String],
     ) -> Result<SandboxOutput> {
+        let attempt = self.next_status_attempt();
+        let scope = StatusScope {
+            session_id: None,
+            request_id: format!("sandbox:{attempt}"),
+            operation: "run_sandboxed_command".to_string(),
+            target: program.to_string(),
+            attempt,
+        };
+        let mut approved = ApprovedStatusSet::new(scope.clone());
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.sandbox
+        match self
+            .sandbox
             .run_governed(
                 &self.governor,
                 program,
@@ -871,15 +1135,52 @@ impl ClaraRuntime {
                 self.shutdown_rx(),
             )
             .await
-            .map_err(|err| match err {
-                SandboxError::PolicyDenied(_) | SandboxError::PathEscape(_) => {
-                    RuntimeError::InvalidRequest(err.to_string())
+        {
+            Ok(out) => {
+                if out.exit_code == 0 {
+                    let canonical = format!(
+                        "Sandboxed `{program}` completed (exit 0, duration={}ms).",
+                        out.duration_ms
+                    );
+                    let _ = approved.insert_canonical(&canonical);
+                    let decision = self.guard_operational_status(&canonical, &approved, &scope);
+                    self.emit_event(RuntimeEvent::OperationalStatus {
+                        scope,
+                        status_text: decision.text,
+                        verified: decision.allowed,
+                    });
+                } else {
+                    let failure_msg = format!(
+                        "Sandboxed `{program}` exited with code {} (duration={}ms).",
+                        out.exit_code, out.duration_ms
+                    );
+                    self.emit_event(RuntimeEvent::OperationalStatus {
+                        scope,
+                        status_text: failure_msg,
+                        verified: false,
+                    });
                 }
-                SandboxError::Core(_)
-                | SandboxError::Timeout(_)
-                | SandboxError::Cancelled
-                | SandboxError::Execution(_) => RuntimeError::Unavailable(err.to_string()),
-            })
+                Ok(out)
+            }
+            Err(err) => {
+                let mapped = match err {
+                    SandboxError::PolicyDenied(_) | SandboxError::PathEscape(_) => {
+                        RuntimeError::InvalidRequest(err.to_string())
+                    }
+                    SandboxError::Core(_)
+                    | SandboxError::Timeout(_)
+                    | SandboxError::Cancelled
+                    | SandboxError::Execution(_) => RuntimeError::Unavailable(err.to_string()),
+                };
+                let failure_msg = format!("Sandboxed `{program}` failed: {mapped}");
+                self.emit_event(RuntimeEvent::OperationalStatus {
+                    scope,
+                    status_text: failure_msg,
+                    verified: false,
+                });
+                Err(mapped)
+            }
+        }
     }
 
     /// Read the current affective state, label, and recent emotion transitions.
@@ -1030,19 +1331,32 @@ impl ClaraRuntime {
         };
 
         let cfg = self.config();
-        let effective_max_tokens = max_tokens.max(1);
         let system_prompt = cfg.persona.assemble_chat_system_prompt(&cfg.persona_name);
-        let budget_tokens = cfg
+        let min_completion_reserve = 64_usize;
+        let max_prompt_budget = cfg
             .inference
             .max_context_tokens
-            .saturating_sub(effective_max_tokens.saturating_add(128));
-        let mandatory_est = (system_prompt.chars().count().div_ceil(3) + 8)
-            .saturating_add(content.chars().count().div_ceil(3) + 8);
-        if mandatory_est > budget_tokens {
+            .saturating_sub(min_completion_reserve.saturating_add(128));
+        let mandatory_est =
+            estimate_text_tokens(&system_prompt).saturating_add(estimate_text_tokens(content));
+        if mandatory_est > max_prompt_budget {
             return Err(RuntimeError::InvalidRequest(format!(
-                "mandatory system prompt and user message ({mandatory_est} estimated tokens) exceed available prompt budget ({budget_tokens} tokens)"
+                "mandatory system prompt and user message ({mandatory_est} estimated tokens) exceed available prompt budget ({max_prompt_budget} tokens)"
             )));
         }
+        let headroom = cfg
+            .inference
+            .max_context_tokens
+            .saturating_sub(mandatory_est.saturating_add(128));
+        // Reserve up to 512 tokens for recent turns and retrieved memories when headroom
+        // exceeds 768 tokens. Otherwise the prompt may consume the remaining headroom, so
+        // the effective completion budget can be as small as 1 token.
+        let completion_cap = if headroom > 768 {
+            headroom - 512
+        } else {
+            headroom
+        };
+        let effective_max_tokens = max_tokens.max(1).min(completion_cap).max(1);
 
         // Always persist the user turn before dispatching inference.
         let user_turn = self
@@ -1103,15 +1417,8 @@ impl ClaraRuntime {
                 Ok(res) => res,
                 Err(err) => {
                     runtime.cancellations.remove_chat(&req_id_clone);
-                    let _ = checkpointer.finalize(
-                        TurnStatus::Failed,
-                        0,
-                        0,
-                        0,
-                        None,
-                        0.0,
-                        Utc::now(),
-                    );
+                    let _ =
+                        checkpointer.finalize(TurnStatus::Failed, 0, 0, 0, None, 0.0, Utc::now());
                     runtime.emit_event(RuntimeEvent::ChatFailed {
                         request_id: req_id_clone,
                         error: err.to_string(),
@@ -1323,15 +1630,9 @@ impl ClaraRuntime {
                 Err(err) => {
                     let partial = checkpointer.content().to_string();
                     let finished_at = Utc::now();
-                    if let Err(finish_err) = checkpointer.finalize(
-                        TurnStatus::Failed,
-                        0,
-                        0,
-                        0,
-                        None,
-                        0.0,
-                        finished_at,
-                    ) {
+                    if let Err(finish_err) =
+                        checkpointer.finalize(TurnStatus::Failed, 0, 0, 0, None, 0.0, finished_at)
+                    {
                         warn!(error = %finish_err, "failed to finalize failed assistant turn");
                     } else {
                         runtime.mark_committed_save(finished_at);
@@ -1470,20 +1771,19 @@ impl ClaraRuntime {
     ) -> Result<Vec<MemoryRecord>> {
         let bounded = limit.clamp(1, 200);
         if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
-            let hits = self.memory.search_semantic(
-                q,
-                bounded,
-                AccessClass::PrivateUser,
-                true,
-                None,
-            )?;
+            let hits =
+                self.memory
+                    .search_semantic(q, bounded, AccessClass::PrivateUser, true, None)?;
             if !hits.is_empty() {
                 return Ok(hits.into_iter().map(|h| h.record).collect());
             }
             let q_lower = q.to_lowercase();
-            let recent = self
-                .memory
-                .list_recent_records(None, AccessClass::PrivateUser, bounded.max(50), None)?;
+            let recent = self.memory.list_recent_records(
+                None,
+                AccessClass::PrivateUser,
+                bounded.max(50),
+                None,
+            )?;
             return Ok(recent
                 .into_iter()
                 .filter(|r| r.content.to_lowercase().contains(&q_lower))
@@ -1631,9 +1931,7 @@ impl ClaraRuntime {
                     ))
                 })?;
                 if plan.explicit_forget {
-                    Ok(self
-                        .memory
-                        .forget_record(id, &permit, &plan.reason, now)?)
+                    Ok(self.memory.forget_record(id, &permit, &plan.reason, now)?)
                 } else {
                     Ok(self.memory.tombstone_record(
                         id,
@@ -1742,6 +2040,27 @@ impl ClaraRuntime {
 
             match step_res {
                 Ok(updated) => {
+                    let attempt = self.next_status_attempt();
+                    let scope = StatusScope {
+                        session_id: None,
+                        request_id: format!("project:{}:{attempt}", updated.id),
+                        operation: "step_project".to_string(),
+                        target: updated.id.to_string(),
+                        attempt,
+                    };
+                    let mut approved = ApprovedStatusSet::new(scope.clone());
+                    let canonical = if updated.status == ProjectStatus::Suspended {
+                        format!("project '{}' ({})", updated.title, updated.status.as_str())
+                    } else {
+                        format!(
+                            "advanced project '{}' ({})",
+                            updated.title,
+                            updated.status.as_str()
+                        )
+                    };
+                    let _ = approved.insert_canonical(&canonical);
+                    let decision = self.guard_operational_status(&canonical, &approved, &scope);
+
                     self.emit_event(RuntimeEvent::ProjectUpdated {
                         project_id: updated.id,
                         status: updated.status,
@@ -1753,11 +2072,7 @@ impl ClaraRuntime {
                         );
                         continue;
                     }
-                    let summary = format!(
-                        "advanced project '{}' ({})",
-                        updated.title,
-                        updated.status.as_str()
-                    );
+                    let summary = decision.text;
                     self.emit_event(RuntimeEvent::AutonomyActivity {
                         summary: summary.clone(),
                     });
@@ -1944,4 +2259,163 @@ async fn probe_llama_server(health_url: &str) -> bool {
         .await,
         Ok(Ok(_))
     )
+}
+
+/// Validate and copy one source file into the library.
+///
+/// Returns a warning when the source is skipped, or `None` on success or a
+/// silent same-file/identical-content skip.
+fn import_library_source(src: &Path, canonical_lib_dir: &Path) -> Option<String> {
+    if !src.is_file() {
+        return Some(format!("skipped `{}`: not a regular file", src.display()));
+    }
+    let metadata = match std::fs::metadata(src) {
+        Ok(metadata) => metadata,
+        Err(err) => {
+            return Some(format!(
+                "skipped `{}`: metadata failed: {err}",
+                src.display()
+            ));
+        }
+    };
+    if metadata.len() > MAX_LIBRARY_IMPORT_BYTES {
+        return Some(format!(
+            "skipped `{}`: file exceeds {MAX_LIBRARY_IMPORT_BYTES} byte import limit ({} bytes)",
+            src.display(),
+            metadata.len()
+        ));
+    }
+    let Some(file_name) = src.file_name() else {
+        return Some(format!("skipped `{}`: missing file name", src.display()));
+    };
+    let mut components = std::path::Path::new(file_name).components();
+    let valid_name = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if !valid_name {
+        return Some(format!("skipped `{}`: unsafe file name", src.display()));
+    }
+
+    let dest = canonical_lib_dir.join(file_name);
+    let canonical_src = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+
+    match std::fs::symlink_metadata(&dest) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Some(format!(
+                "skipped `{}`: destination `{}` is a symlink and will not be followed",
+                src.display(),
+                dest.display()
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Some(format!(
+                "skipped `{}`: destination `{}` exists and is not a regular file",
+                src.display(),
+                dest.display()
+            ));
+        }
+        Ok(_) => {
+            if std::fs::canonicalize(&dest).ok().as_ref() == Some(&canonical_src) {
+                return None;
+            }
+            match (std::fs::read(src), std::fs::read(&dest)) {
+                (Ok(src_bytes), Ok(dest_bytes)) if src_bytes == dest_bytes => return None,
+                (Ok(_), Ok(_)) => {
+                    return Some(format!(
+                        "skipped `{}`: destination `{}` already exists with different content",
+                        src.display(),
+                        dest.display()
+                    ));
+                }
+                (Err(err), _) => {
+                    return Some(format!(
+                        "skipped `{}`: failed to read source: {err}",
+                        src.display()
+                    ));
+                }
+                (_, Err(err)) => {
+                    return Some(format!(
+                        "skipped `{}`: failed to read destination `{}`: {err}",
+                        src.display(),
+                        dest.display()
+                    ));
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Some(format!(
+                "skipped `{}`: failed to inspect destination `{}`: {err}",
+                src.display(),
+                dest.display()
+            ));
+        }
+    }
+
+    stage_library_copy(src, canonical_lib_dir, &dest)
+        .err()
+        .map(|err| {
+            format!(
+                "failed to copy `{}` to `{}`: {err}",
+                src.display(),
+                dest.display()
+            )
+        })
+}
+
+fn stage_library_copy(src: &Path, canonical_lib_dir: &Path, dest: &Path) -> std::io::Result<()> {
+    // Use a dot-prefixed, unsupported extension so a concurrent `scan_and_ingest`
+    // cannot pick up a partially written staging file.
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let temp_path =
+        canonical_lib_dir.join(format!(".clara-import-{}-{nanos}.tmp", std::process::id()));
+    let result = (|| {
+        let mut temp = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        let mut source = std::fs::File::open(src)?;
+        std::io::copy(&mut source, &mut temp)?;
+        temp.sync_all()?;
+        std::fs::rename(&temp_path, dest)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
+
+fn collect_library_files(root: &std::path::Path) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    collect_library_files_recursive(root, root, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+fn collect_library_files_recursive(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path)?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_library_files_recursive(root, &path, out)?;
+        } else if file_type.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            out.push(rel);
+        }
+    }
+    Ok(())
 }

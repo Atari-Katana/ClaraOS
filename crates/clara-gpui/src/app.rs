@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::ui_model::{ClaraUiModel, PermissionsSubTab};
 use chrono::{Duration as ChronoDuration, Utc};
 use clara_core::{ClaraConfig, ClaraPaths};
 use clara_diagnostics::{CheckOutcome, ExportFormat, RepairPlanStatus, RunAggregate, RunProfile};
 use clara_governor::AutonomyControlState;
 use clara_supervisor::LifecycleState;
-use crate::ui_model::{ClaraUiModel, PermissionsSubTab};
 use gpui::{
     div, img, prelude::FluentBuilder as _, px, svg, AnyElement, App, AppContext, ClipboardItem,
     Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, ObjectFit,
@@ -33,11 +33,11 @@ use crate::backend::{BackendBridge, BackendCommand};
 use crate::state::{
     default_portrait_candidate, load_settings_preserving_malformed, save_preferences_atomic,
     AutonomyProjectSummary, BackendEvent, ConnectionState, ContextGovernanceState,
-    ConversationState, DiagnosticsUiState, HostResources, MessageRole, MessageStatus,
-    PendingApprovalSummary, ReasoningEffort, SendRejected, TranscriptMessage, UiPreferences,
-    MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX,
+    ConversationState, DiagnosticsUiState, HostResources, LibraryUiState, MessageRole,
+    MessageStatus, PendingApprovalSummary, ReasoningEffort, SendRejected, TranscriptMessage,
+    UiPreferences, MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX,
 };
-use crate::theme::{VictorianPalette, GILDED_SERIF_FAMILY, VICTORIAN_TITLE_FAMILY};
+use crate::theme::ClaraPalette;
 
 fn refresh_ui_model_stores(
     model: &mut ClaraUiModel,
@@ -48,6 +48,7 @@ fn refresh_ui_model_stores(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DesktopTab {
     Chat,
+    Library,
     Autonomy,
     Todo,
     Calendar,
@@ -60,8 +61,9 @@ enum DesktopTab {
 }
 
 impl DesktopTab {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Chat,
+        Self::Library,
         Self::Autonomy,
         Self::Todo,
         Self::Calendar,
@@ -76,6 +78,7 @@ impl DesktopTab {
     const fn label(self) -> &'static str {
         match self {
             Self::Chat => "Chat",
+            Self::Library => "Library",
             Self::Autonomy => "Autonomy",
             Self::Todo => "TODO",
             Self::Calendar => "Calendar",
@@ -176,7 +179,7 @@ impl PreferencesFormState {
                 cx,
             ),
             model_input: Self::new_input(
-                "Path or HF repo to target GGUF model (e.g. unsloth/Qwen3.5-9B-GGUF)",
+                "Path or HF repo to target GGUF model (e.g. Qwen3.8-27B-IQ3_XXS.gguf)",
                 core_config
                     .inference
                     .default_model
@@ -382,6 +385,7 @@ pub struct ClaraGpuiApp {
     diagnostics: DiagnosticsUiState,
     diagnostics_source_input: Entity<InputState>,
     context_governance: ContextGovernanceState,
+    library: LibraryUiState,
 
     focus_handle: FocusHandle,
     scheduled_first_paint_request_id: Option<u64>,
@@ -559,6 +563,7 @@ impl ClaraGpuiApp {
                 query: None,
                 limit: 15,
             });
+            let _ = bridge.send(BackendCommand::RefreshLibrary);
         }
 
         let focus_handle = cx.focus_handle();
@@ -610,6 +615,7 @@ impl ClaraGpuiApp {
             diagnostics: DiagnosticsUiState::new(initial_source_root),
             diagnostics_source_input,
             context_governance: ContextGovernanceState::default(),
+            library: LibraryUiState::default(),
             focus_handle,
             scheduled_first_paint_request_id: None,
             bench,
@@ -811,6 +817,26 @@ impl ClaraGpuiApp {
                 BackendEvent::LibraryIngested { summary } => {
                     self.status_notice = Some(summary.clone());
                     self.autonomy_last_activity.clone_from(summary);
+                    changed = true;
+                }
+                BackendEvent::LibraryStatusUpdated(_) | BackendEvent::LibraryError(_) => {
+                    if let BackendEvent::LibraryError(ref err) = ev {
+                        self.status_notice = Some(err.clone());
+                        changed = true;
+                    }
+                    if self.library.apply_event(&ev) {
+                        changed = true;
+                    }
+                }
+                BackendEvent::OperationalStatus {
+                    status_text,
+                    verified,
+                    ..
+                } => {
+                    self.status_notice = Some(status_text.clone());
+                    if *verified {
+                        self.autonomy_last_activity.clone_from(status_text);
+                    }
                     changed = true;
                 }
                 BackendEvent::SessionRestored { session, turns } => {
@@ -1031,8 +1057,7 @@ impl ClaraGpuiApp {
         let draft = self.composer_state.read(cx).value().to_string();
         if matches!(self.connection, ConnectionState::Disconnected) {
             // Preserve unsent draft on recoverable connection failure!
-            self.status_notice =
-                Some("Infer is disconnected; unsent draft preserved.".to_string());
+            self.status_notice = Some("Infer is disconnected; unsent draft preserved.".to_string());
             self.send_backend(BackendCommand::RefreshHealth);
             cx.notify();
             return;
@@ -1248,7 +1273,7 @@ impl ClaraGpuiApp {
         cx.notify();
     }
 
-    fn render_sidebar_telemetry(&self, p: VictorianPalette) -> gpui::Div {
+    fn render_sidebar_telemetry(&self, p: ClaraPalette) -> gpui::Div {
         let fmt_mib =
             |v: Option<u64>| v.map_or_else(|| "Unavailable".to_string(), |m| format!("{m} MiB"));
         let model_display = self
@@ -1259,10 +1284,9 @@ impl ClaraGpuiApp {
             .unwrap_or("Unavailable");
 
         let status_color = match &self.connection {
-            ConnectionState::Ready => p.deep_green,
-            ConnectionState::Generating => p.muted_green,
+            ConnectionState::Ready | ConnectionState::Generating => p.accent,
             ConnectionState::Connecting | ConnectionState::Cancelling => p.warn_amber,
-            ConnectionState::Disconnected | ConnectionState::Error(_) => p.error_crimson,
+            ConnectionState::Disconnected | ConnectionState::Error(_) => p.error_rose,
         };
 
         let mut status_col = div()
@@ -1270,7 +1294,7 @@ impl ClaraGpuiApp {
             .flex_col()
             .gap_1()
             .text_xs()
-            .text_color(p.deep_green)
+            .text_color(p.ink_primary)
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1311,7 +1335,7 @@ impl ClaraGpuiApp {
         status_col
     }
 
-    fn render_sidebar(&self, p: VictorianPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(&self, p: ClaraPalette, cx: &mut Context<Self>) -> AnyElement {
         let status_col = self.render_sidebar_telemetry(p);
 
         let stop_label = if self.emergency_stopped {
@@ -1324,9 +1348,9 @@ impl ClaraGpuiApp {
             .w(px(280.0))
             .flex_shrink_0()
             .h_full()
-            .bg(p.parchment)
+            .bg(p.surface)
             .border_r_1()
-            .border_color(p.muted_green)
+            .border_color(p.border)
             .p_4()
             .flex()
             .flex_col()
@@ -1334,15 +1358,14 @@ impl ClaraGpuiApp {
             .child(
                 div()
                     .text_xl()
-                    .font_family(VICTORIAN_TITLE_FAMILY)
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(p.deep_green)
+                    .text_color(p.ink_primary)
                     .child(self.core_config.persona_name.clone()),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(p.muted_green)
+                    .text_color(p.ink_secondary)
                     .child("Direct Infer adapter (session-only history)"),
             )
             .child(
@@ -1350,8 +1373,8 @@ impl ClaraGpuiApp {
                     .p_2()
                     .rounded_md()
                     .border_1()
-                    .border_color(p.muted_green)
-                    .bg(p.cream)
+                    .border_color(p.border)
+                    .bg(p.surface_elevated)
                     .child(status_col),
             )
             .child(
@@ -1370,17 +1393,23 @@ impl ClaraGpuiApp {
     fn render_message_bubble(
         &self,
         msg: &TranscriptMessage,
-        p: VictorianPalette,
+        p: ClaraPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_user = msg.role == MessageRole::User;
-        let bg = if is_user { p.parchment } else { p.cream };
-        let border_col = if matches!(msg.status, MessageStatus::Error(_)) {
-            p.error_crimson
+        let bg = if is_user {
+            p.surface_elevated
+        } else {
+            p.surface
+        };
+        let accent_border_col = if matches!(msg.status, MessageStatus::Error(_)) {
+            p.error_rose
         } else if matches!(msg.status, MessageStatus::Interrupted) {
             p.warn_amber
+        } else if is_user {
+            p.secondary_accent
         } else {
-            p.muted_green
+            p.accent
         };
 
         let mut meta = match &msg.status {
@@ -1430,10 +1459,25 @@ impl ClaraGpuiApp {
             .gap_2()
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .text_xs()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(p.deep_green)
-                    .child(format!("{role_label}  ·  {meta}")),
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(if is_user {
+                                p.secondary_accent
+                            } else {
+                                p.accent
+                            })
+                            .child(role_label.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_color(p.ink_secondary)
+                            .child(format!("·  {meta}")),
+                    ),
             )
             .child(
                 Button::new(("copy-msg", copy_id))
@@ -1454,17 +1498,17 @@ impl ClaraGpuiApp {
 
         let body = div()
             .text_size(px(self.ui_prefs.font_size_px))
-            .text_color(p.deep_green)
+            .text_color(p.ink_primary)
             .line_height(px(self.ui_prefs.font_size_px * 1.45))
             .child(TextView::markdown(("msg-md", copy_id), body_text).selectable(true));
 
         let card = div()
             .max_w(px(760.0))
             .w_full()
-            .p_3()
+            .p_4()
             .rounded_lg()
-            .border_1()
-            .border_color(border_col)
+            .border_l_2()
+            .border_color(accent_border_col)
             .bg(bg)
             .flex()
             .flex_col()
@@ -1489,11 +1533,11 @@ impl ClaraGpuiApp {
         }
     }
 
-    fn pref_label(text: impl Into<SharedString>, p: VictorianPalette) -> impl IntoElement {
-        div().text_xs().text_color(p.deep_green).child(text.into())
+    fn pref_label(text: impl Into<SharedString>, p: ClaraPalette) -> impl IntoElement {
+        div().text_xs().text_color(p.ink_primary).child(text.into())
     }
 
-    fn render_persona_prefs(&self, p: VictorianPalette) -> gpui::Div {
+    fn render_persona_prefs(&self, p: ClaraPalette) -> gpui::Div {
         div()
             .flex()
             .flex_col()
@@ -1508,7 +1552,7 @@ impl ClaraGpuiApp {
             .child(Textarea::new(&self.prefs_form.cognitive_prompt_input).h(px(110.0)))
     }
 
-    fn render_inference_prefs(&self, p: VictorianPalette, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_inference_prefs(&self, p: ClaraPalette, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .flex()
             .flex_col()
@@ -1532,7 +1576,7 @@ impl ClaraGpuiApp {
             .child(Input::new(&self.prefs_form.spec_depth_input))
     }
 
-    fn render_appearance_prefs(&self, p: VictorianPalette, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_appearance_prefs(&self, p: ClaraPalette, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .flex()
             .flex_col()
@@ -1580,14 +1624,14 @@ impl ClaraGpuiApp {
             )
     }
 
-    fn render_preferences_panel(&self, p: VictorianPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_preferences_panel(&self, p: ClaraPalette, cx: &mut Context<Self>) -> AnyElement {
         div()
             .w(px(360.0))
             .flex_shrink_0()
             .h_full()
-            .bg(p.parchment)
+            .bg(p.surface)
             .border_l_1()
-            .border_color(p.muted_green)
+            .border_color(p.border)
             .p_4()
             .overflow_y_scrollbar()
             .flex()
@@ -1601,9 +1645,8 @@ impl ClaraGpuiApp {
                     .child(
                         div()
                             .text_lg()
-                            .font_family(VICTORIAN_TITLE_FAMILY)
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(p.deep_green)
+                            .text_color(p.ink_primary)
                             .child("Preferences"),
                     )
                     .child(Button::new("close-prefs").label("Close").ghost().on_click(
@@ -1653,11 +1696,11 @@ impl ClaraGpuiApp {
             .into_any_element()
     }
 
-    fn render_transcript_column(&self, p: VictorianPalette, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_transcript_column(&self, p: ClaraPalette, cx: &mut Context<Self>) -> gpui::Div {
         let hidden_count = self.conversation.hidden_message_count();
         let visible = self.conversation.visible_messages().to_vec();
 
-        let mut transcript_col = div().flex().flex_col().gap_3().p_4().w_full();
+        let mut transcript_col = div().flex().flex_col().gap_4().p_5().w_full();
         if hidden_count > 0 {
             transcript_col = transcript_col.child(
                 div().w_full().flex().justify_center().child(
@@ -1702,11 +1745,11 @@ impl ClaraGpuiApp {
             transcript_col = transcript_col.child(
                 div()
                     .p_4()
-                    .rounded_md()
+                    .rounded_lg()
                     .border_1()
-                    .border_color(p.sage)
-                    .bg(p.parchment)
-                    .text_color(p.deep_green)
+                    .border_color(p.border)
+                    .bg(p.surface)
+                    .text_color(p.ink_secondary)
                     .text_size(px(self.ui_prefs.font_size_px))
                     .child(
                         "Session ready. Enter a message below to converse with Clara via Infer.",
@@ -1720,28 +1763,61 @@ impl ClaraGpuiApp {
         transcript_col
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_header(
         &self,
         is_generating: bool,
-        p: VictorianPalette,
+        p: ClaraPalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let status_dot_color = match &self.connection {
+            ConnectionState::Ready | ConnectionState::Generating => p.border,
+            ConnectionState::Connecting | ConnectionState::Cancelling => p.warn_amber,
+            ConnectionState::Disconnected | ConnectionState::Error(_) => p.error_rose,
+        };
         div()
             .w_full()
             .px_4()
             .py_2()
-            .bg(p.deep_green)
-            .text_color(p.cream)
+            .bg(p.accent)
+            .border_b_1()
+            .border_color(p.border)
+            .text_color(p.ink_primary)
             .flex()
             .items_center()
             .justify_between()
             .gap_3()
             .child(
                 div()
-                    .text_lg()
-                    .font_family(VICTORIAN_TITLE_FAMILY)
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .child("Clara OS — GPUI Prototype"),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded_full()
+                            .bg(status_dot_color),
+                    )
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(p.ink_primary)
+                            .child("Clara OS"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(p.secondary_accent)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_xs()
+                            .text_color(p.ink_on_dark)
+                            .child(self.connection.label()),
+                    ),
             )
             .child(
                 div()
@@ -1802,14 +1878,14 @@ impl ClaraGpuiApp {
             )
     }
 
-    fn render_tab_bar(&self, p: VictorianPalette, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_tab_bar(&self, p: ClaraPalette, cx: &mut Context<Self>) -> gpui::Div {
         let mut bar = div()
             .w_full()
             .px_4()
             .py_2()
-            .bg(p.parchment)
+            .bg(p.surface)
             .border_b_1()
-            .border_color(p.muted_green)
+            .border_color(p.border)
             .flex()
             .flex_row()
             .flex_wrap()
@@ -1819,31 +1895,283 @@ impl ClaraGpuiApp {
             let active = self.active_tab == tab;
             let btn = Button::new(("nav-tab", idx)).small().label(tab.label());
             let btn = if active { btn.primary() } else { btn.ghost() };
-            bar = bar.child(btn.on_click(cx.listener(move |this, _, _, cx| {
-                this.active_tab = tab;
-                if tab == DesktopTab::Autonomy {
-                    this.send_backend(BackendCommand::RefreshAutonomy);
-                }
-                if tab == DesktopTab::Permissions {
-                    this.send_backend(BackendCommand::RefreshResources);
-                }
-                if let Some(ref mut model) = this.ui_model {
-                    if let Err(err) = refresh_ui_model_stores(model) {
-                        this.status_notice = Some(format!("Failed to refresh UI stores: {err}"));
+            let pill = div()
+                .rounded_full()
+                .overflow_hidden()
+                .border_1()
+                .border_color(p.border)
+                .bg(if active { p.accent } else { p.canvas })
+                .child(btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.active_tab = tab;
+                    if tab == DesktopTab::Library {
+                        this.library.in_flight = true;
+                        this.send_backend(BackendCommand::RefreshLibrary);
                     }
-                }
-                cx.notify();
-            })));
+                    if tab == DesktopTab::Autonomy {
+                        this.send_backend(BackendCommand::RefreshAutonomy);
+                    }
+                    if tab == DesktopTab::Permissions {
+                        this.send_backend(BackendCommand::RefreshResources);
+                    }
+                    if let Some(ref mut model) = this.ui_model {
+                        if let Err(err) = refresh_ui_model_stores(model) {
+                            this.status_notice =
+                                Some(format!("Failed to refresh UI stores: {err}"));
+                        }
+                    }
+                    cx.notify();
+                })));
+            bar = bar.child(pill);
         }
         bar
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_autonomy_tab(&self, p: VictorianPalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_library_tab(&self, p: ClaraPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let library_dir_label = if self.library.library_dir.is_empty() {
+            "Resolving library folder...".to_string()
+        } else {
+            self.library.library_dir.clone()
+        };
+        let status_label = self.library.status_message.clone().unwrap_or_else(|| {
+            "Drop files into the square to ingest into Clara's library.".to_string()
+        });
+        let dropzone_caption = if self.library.in_flight {
+            "Ingesting / scanning library..."
+        } else {
+            "Drop files here"
+        };
+
+        div()
+            .flex_1()
+            .w_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_lg()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child("Library"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.ink_secondary)
+                                    .child(format!("Folder: {library_dir_label}")),
+                            ),
+                    )
+                    .child(
+                        Button::new("refresh-library-btn")
+                            .small()
+                            .primary()
+                            .disabled(self.library.in_flight)
+                            .label("Refresh / Rescan Library")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.library.in_flight = true;
+                                this.library.status_message = Some("Scanning library...".to_string());
+                                if !this.send_backend(BackendCommand::RefreshLibrary) {
+                                    this.library.in_flight = false;
+                                    this.library.status_message =
+                                        Some("Backend unavailable; could not refresh library.".to_string());
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_start()
+                    .gap_5()
+                    .child(
+                        div()
+                            .id("library-dropzone")
+                            .w(px(260.))
+                            .h(px(260.))
+                            .p_4()
+                            .border_2()
+                            .border_dashed()
+                            .border_color(p.border)
+                            .rounded_lg()
+                            .bg(p.surface)
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .drag_over::<gpui::ExternalPaths>(move |style, _paths, _window, _cx| {
+                                style.bg(p.accent_soft).border_color(p.link_hover)
+                            })
+                            .on_drop::<gpui::ExternalPaths>(cx.listener(
+                                |this, paths: &gpui::ExternalPaths, _window, cx| {
+                                    let dropped: Vec<PathBuf> = paths.0.iter().cloned().collect();
+                                    let (files, skipped): (Vec<PathBuf>, Vec<PathBuf>) =
+                                        dropped.into_iter().partition(|path| path.is_file());
+                                    if files.is_empty() {
+                                        this.library.in_flight = false;
+                                        this.library.status_message = Some(
+                                            "Only files can be ingested; folders are skipped."
+                                                .to_string(),
+                                        );
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.library.in_flight = true;
+                                    this.library.status_message = Some(if skipped.is_empty() {
+                                        format!("Ingesting {} dropped file(s)...", files.len())
+                                    } else {
+                                        format!(
+                                            "Ingesting {} file(s); skipped {} folder(s) (only files can be ingested).",
+                                            files.len(),
+                                            skipped.len()
+                                        )
+                                    });
+                                    if !this.send_backend(BackendCommand::IngestLibraryFiles {
+                                        paths: files,
+                                    }) {
+                                        this.library.in_flight = false;
+                                        this.library.status_message = Some(
+                                            "Backend unavailable; could not ingest dropped files."
+                                                .to_string(),
+                                        );
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(p.ink_primary)
+                                    .child(dropzone_caption),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.ink_secondary)
+                                    .child("Only individual files are supported; they are copied into the library folder and indexed for semantic recall."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(260.))
+                            .p_4()
+                            .rounded_md()
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child("Ingestion Summary"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.ink_primary)
+                                    .child(status_label),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.ink_secondary)
+                                    .child(format!(
+                                        "Last run: {} ingested • {} chunk(s) created • {} skipped",
+                                        self.library.last_ingested_files,
+                                        self.library.last_chunks_created,
+                                        self.library.last_skipped_files,
+                                    )),
+                            )
+                            .when(!self.library.warnings.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .mt_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(p.warn_amber)
+                                                .child("Warnings:"),
+                                        )
+                                        .children(self.library.warnings.iter().map(|warn| {
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.warn_amber)
+                                                .child(format!("• {warn}"))
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .p_4()
+                    .rounded_md()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(format!("Library Files ({})", self.library.files.len())),
+                    )
+                    .when(self.library.files.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.ink_secondary)
+                                .child("No files in the library yet."),
+                        )
+                    })
+                    .children(self.library.files.iter().map(|file| {
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(p.surface_elevated)
+                            .border_1()
+                            .border_color(p.accent)
+                            .text_xs()
+                            .text_color(p.ink_primary)
+                            .child(file.clone())
+                    })),
+            )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_autonomy_tab(&self, p: ClaraPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let (status_label, status_color) = match self.autonomy_control_state {
-            AutonomyControlState::Enabled => ("Enabled", p.deep_green),
+            AutonomyControlState::Enabled => ("Enabled", p.ink_primary),
             AutonomyControlState::Paused => ("Paused", p.warn_amber),
-            AutonomyControlState::Stopped => ("Stopped", p.error_crimson),
+            AutonomyControlState::Stopped => ("Stopped", p.error_rose),
         };
         let is_enabled = self.autonomy_control_state == AutonomyControlState::Enabled;
         let toggle_label = if is_enabled { "Pause" } else { "Resume" };
@@ -1865,9 +2193,9 @@ impl ClaraGpuiApp {
                 div()
                     .p_4()
                     .rounded_md()
-                    .bg(p.parchment)
+                    .bg(p.surface)
                     .border_1()
-                    .border_color(p.muted_green)
+                    .border_color(p.border)
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -1885,7 +2213,6 @@ impl ClaraGpuiApp {
                                     .child(
                                         div()
                                             .text_lg()
-                                            .font_family(VICTORIAN_TITLE_FAMILY)
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .child("Autonomy & Initiative"),
                                     )
@@ -1894,7 +2221,7 @@ impl ClaraGpuiApp {
                                             .px_2()
                                             .py_1()
                                             .rounded_sm()
-                                            .bg(p.cream)
+                                            .bg(p.surface_elevated)
                                             .border_1()
                                             .border_color(status_color)
                                             .text_xs()
@@ -1905,7 +2232,7 @@ impl ClaraGpuiApp {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(p.muted_green)
+                                            .text_color(p.ink_secondary)
                                             .child(self.autonomy_runtime_mode.clone()),
                                     ),
                             )
@@ -1955,7 +2282,7 @@ impl ClaraGpuiApp {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(p.deep_green)
+                            .text_color(p.ink_primary)
                             .child(self.autonomy_last_activity.clone()),
                     ),
             )
@@ -1967,7 +2294,6 @@ impl ClaraGpuiApp {
                     .child(
                         div()
                             .text_base()
-                            .font_family(VICTORIAN_TITLE_FAMILY)
                             .font_weight(gpui::FontWeight::BOLD)
                             .child(format!(
                                 "Pending Approvals ({})",
@@ -1980,11 +2306,11 @@ impl ClaraGpuiApp {
                                 .px_3()
                                 .py_2()
                                 .rounded_md()
-                                .bg(p.parchment)
+                                .bg(p.surface)
                                 .border_1()
-                                .border_color(p.muted_green)
+                                .border_color(p.border)
                                 .text_xs()
-                                .text_color(p.muted_green)
+                                .text_color(p.ink_secondary)
                                 .child("No pending approvals."),
                         )
                     })
@@ -2006,7 +2332,7 @@ impl ClaraGpuiApp {
                                 .px_3()
                                 .py_3()
                                 .rounded_md()
-                                .bg(p.parchment)
+                                .bg(p.surface)
                                 .border_1()
                                 .border_color(p.warn_amber)
                                 .flex()
@@ -2028,12 +2354,12 @@ impl ClaraGpuiApp {
                                                         .px_2()
                                                         .py_1()
                                                         .rounded_sm()
-                                                        .bg(p.cream)
+                                                        .bg(p.surface_elevated)
                                                         .border_1()
-                                                        .border_color(p.error_crimson)
+                                                        .border_color(p.error_rose)
                                                         .text_xs()
                                                         .font_weight(gpui::FontWeight::BOLD)
-                                                        .text_color(p.error_crimson)
+                                                        .text_color(p.error_rose)
                                                         .child(categories_text),
                                                 )
                                                 .child(
@@ -2090,7 +2416,7 @@ impl ClaraGpuiApp {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(p.deep_green)
+                                        .text_color(p.ink_primary)
                                         .child(format!("Proposed effects: {effects_text}")),
                                 )
                         },
@@ -2104,7 +2430,6 @@ impl ClaraGpuiApp {
                     .child(
                         div()
                             .text_base()
-                            .font_family(VICTORIAN_TITLE_FAMILY)
                             .font_weight(gpui::FontWeight::BOLD)
                             .child(format!("Projects ({})", self.autonomy_projects.len())),
                     )
@@ -2114,11 +2439,11 @@ impl ClaraGpuiApp {
                                 .px_3()
                                 .py_2()
                                 .rounded_md()
-                                .bg(p.parchment)
+                                .bg(p.surface)
                                 .border_1()
-                                .border_color(p.muted_green)
+                                .border_color(p.border)
                                 .text_xs()
-                                .text_color(p.muted_green)
+                                .text_color(p.ink_secondary)
                                 .child("No autonomous or requested projects yet."),
                         )
                     })
@@ -2137,9 +2462,9 @@ impl ClaraGpuiApp {
                                     .px_3()
                                     .py_3()
                                     .rounded_md()
-                                    .bg(p.parchment)
+                                    .bg(p.surface)
                                     .border_1()
-                                    .border_color(p.muted_green)
+                                    .border_color(p.border)
                                     .flex()
                                     .flex_col()
                                     .gap_1()
@@ -2165,9 +2490,9 @@ impl ClaraGpuiApp {
                                                             .px_2()
                                                             .py_1()
                                                             .rounded_sm()
-                                                            .bg(p.cream)
+                                                            .bg(p.surface_elevated)
                                                             .border_1()
-                                                            .border_color(p.sage)
+                                                            .border_color(p.accent)
                                                             .text_xs()
                                                             .child(proj.ownership_label.clone()),
                                                     )
@@ -2176,9 +2501,9 @@ impl ClaraGpuiApp {
                                                             .px_2()
                                                             .py_1()
                                                             .rounded_sm()
-                                                            .bg(p.cream)
+                                                            .bg(p.surface_elevated)
                                                             .border_1()
-                                                            .border_color(p.muted_green)
+                                                            .border_color(p.border)
                                                             .text_xs()
                                                             .child(proj.status.clone()),
                                                     ),
@@ -2253,7 +2578,7 @@ impl ClaraGpuiApp {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(p.deep_green)
+                                            .text_color(p.ink_primary)
                                             .child(format!("Next action: {}", proj.next_action)),
                                     );
 
@@ -2261,13 +2586,13 @@ impl ClaraGpuiApp {
                                     card = card.child(
                                         div()
                                             .text_xs()
-                                            .text_color(p.muted_green)
+                                            .text_color(p.ink_secondary)
                                             .child(format!("Last verified result: {res}")),
                                     );
                                 }
                                 if !proj.artifact_paths.is_empty() {
                                     card = card.child(
-                                        div().text_xs().text_color(p.muted_green).child(format!(
+                                        div().text_xs().text_color(p.ink_secondary).child(format!(
                                             "Artifacts: {}",
                                             proj.artifact_paths.join(", ")
                                         )),
@@ -2279,9 +2604,9 @@ impl ClaraGpuiApp {
                                             .mt_1()
                                             .p_2()
                                             .rounded_sm()
-                                            .bg(p.cream)
+                                            .bg(p.surface_elevated)
                                             .border_1()
-                                            .border_color(p.muted_green)
+                                            .border_color(p.border)
                                             .flex()
                                             .flex_col()
                                             .gap_1()
@@ -2294,7 +2619,7 @@ impl ClaraGpuiApp {
                                                 el.child(
                                                     div()
                                                         .text_xs()
-                                                        .text_color(p.muted_green)
+                                                        .text_color(p.ink_secondary)
                                                         .child(ev),
                                                 )
                                             }),
@@ -2306,7 +2631,7 @@ impl ClaraGpuiApp {
             )
     }
 
-    fn render_todo_tab(&self, p: VictorianPalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_todo_tab(&self, p: ClaraPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let tasks = self
             .ui_model
             .as_ref()
@@ -2323,7 +2648,6 @@ impl ClaraGpuiApp {
             .child(
                 div()
                     .text_lg()
-                    .font_family(VICTORIAN_TITLE_FAMILY)
                     .font_weight(gpui::FontWeight::BOLD)
                     .child("TODO / Task List (Shared UTO Store)"),
             )
@@ -2362,15 +2686,15 @@ impl ClaraGpuiApp {
                     .px_3()
                     .py_2()
                     .rounded_md()
-                    .bg(p.parchment)
+                    .bg(p.surface)
                     .border_1()
-                    .border_color(p.muted_green)
+                    .border_color(p.border)
                     .text_sm()
                     .child(format!("• {t}"))
             }))
     }
 
-    fn render_calendar_tab(&self, p: VictorianPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_calendar_tab(&self, p: ClaraPalette, cx: &mut Context<Self>) -> AnyElement {
         let Some(ref model) = self.ui_model else {
             return div()
                 .p_5()
@@ -2388,7 +2712,6 @@ impl ClaraGpuiApp {
             .child(
                 div()
                     .text_lg()
-                    .font_family(VICTORIAN_TITLE_FAMILY)
                     .font_weight(gpui::FontWeight::BOLD)
                     .child("Calendar — Full Week View (Monday–Sunday)"),
             )
@@ -2441,7 +2764,7 @@ impl ClaraGpuiApp {
         day_idx: usize,
         day_start: chrono::DateTime<chrono::Utc>,
         events: &[clara_core::temporal::CalendarEvent],
-        p: VictorianPalette,
+        p: ClaraPalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let day_end = day_start + ChronoDuration::days(1);
@@ -2449,9 +2772,9 @@ impl ClaraGpuiApp {
         let mut day_box = div()
             .p_3()
             .rounded_md()
-            .bg(p.parchment)
+            .bg(p.surface)
             .border_1()
-            .border_color(p.muted_green)
+            .border_color(p.border)
             .flex()
             .flex_col()
             .gap_2()
@@ -2513,14 +2836,14 @@ impl ClaraGpuiApp {
             day_box = day_box.child(
                 div()
                     .text_xs()
-                    .text_color(p.muted_green)
+                    .text_color(p.ink_secondary)
                     .child("(No events)"),
             );
         }
         day_box
     }
 
-    fn render_routines_tab(&self, p: VictorianPalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_routines_tab(&self, p: ClaraPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let routines = self
             .ui_model
             .as_ref()
@@ -2537,7 +2860,6 @@ impl ClaraGpuiApp {
             .child(
                 div()
                     .text_lg()
-                    .font_family(VICTORIAN_TITLE_FAMILY)
                     .font_weight(gpui::FontWeight::BOLD)
                     .child("Daily Routines (Shared UTO Store)"),
             )
@@ -2585,9 +2907,9 @@ impl ClaraGpuiApp {
                     .px_3()
                     .py_2()
                     .rounded_md()
-                    .bg(p.parchment)
+                    .bg(p.surface)
                     .border_1()
-                    .border_color(p.muted_green)
+                    .border_color(p.border)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2616,7 +2938,7 @@ impl ClaraGpuiApp {
             }))
     }
 
-    fn render_projects_tab(&self, p: VictorianPalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_projects_tab(&self, p: ClaraPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let projects = self
             .ui_model
             .as_ref()
@@ -2633,7 +2955,6 @@ impl ClaraGpuiApp {
             .child(
                 div()
                     .text_lg()
-                    .font_family(VICTORIAN_TITLE_FAMILY)
                     .font_weight(gpui::FontWeight::BOLD)
                     .child("Projects (Shared UTO Store)"),
             )
@@ -2679,9 +3000,9 @@ impl ClaraGpuiApp {
                     .px_3()
                     .py_2()
                     .rounded_md()
-                    .bg(p.parchment)
+                    .bg(p.surface)
                     .border_1()
-                    .border_color(p.muted_green)
+                    .border_color(p.border)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2710,7 +3031,7 @@ impl ClaraGpuiApp {
             }))
     }
 
-    fn render_memory_tab(&self, p: VictorianPalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_memory_tab(&self, p: ClaraPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let hits = self
             .ui_model
             .as_ref()
@@ -2727,7 +3048,6 @@ impl ClaraGpuiApp {
             .child(
                 div()
                     .text_lg()
-                    .font_family(VICTORIAN_TITLE_FAMILY)
                     .font_weight(gpui::FontWeight::BOLD)
                     .child("Memory Inspection (SQLite + USearch + petgraph)"),
             )
@@ -2759,9 +3079,9 @@ impl ClaraGpuiApp {
                     .px_3()
                     .py_2()
                     .rounded_md()
-                    .bg(p.parchment)
+                    .bg(p.surface)
                     .border_1()
-                    .border_color(p.muted_green)
+                    .border_color(p.border)
                     .text_sm()
                     .child(hit)
             }))
@@ -2770,7 +3090,7 @@ impl ClaraGpuiApp {
     #[allow(clippy::too_many_lines)]
     fn render_context_governance_section(
         &self,
-        p: VictorianPalette,
+        p: ClaraPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let gov = &self.context_governance;
@@ -2825,7 +3145,7 @@ impl ClaraGpuiApp {
         } else {
             div()
                 .text_xs()
-                .text_color(p.muted_green)
+                .text_color(p.ink_secondary)
                 .child("Context status not loaded yet — click Refresh Context Status.")
                 .into_any_element()
         };
@@ -2848,9 +3168,9 @@ impl ClaraGpuiApp {
         let mut card = div()
             .p_3()
             .rounded_md()
-            .bg(p.parchment)
+            .bg(p.surface)
             .border_1()
-            .border_color(p.muted_green)
+            .border_color(p.border)
             .flex()
             .flex_col()
             .gap_2()
@@ -2932,7 +3252,7 @@ impl ClaraGpuiApp {
                     .gap_2()
                     .p_2()
                     .rounded_sm()
-                    .bg(p.cream)
+                    .bg(p.surface_elevated)
                     .border_1()
                     .border_color(p.warn_amber)
                     .text_xs()
@@ -2961,9 +3281,14 @@ impl ClaraGpuiApp {
         }
 
         if let Some(ref err) = gov.last_error {
-            card = card.child(div().text_xs().text_color(p.error_crimson).child(err.clone()));
+            card = card.child(div().text_xs().text_color(p.error_rose).child(err.clone()));
         } else if let Some(ref notice) = gov.last_notice {
-            card = card.child(div().text_xs().text_color(p.muted_green).child(notice.clone()));
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(p.ink_secondary)
+                    .child(notice.clone()),
+            );
         }
 
         if !gov.memory_sources.is_empty() {
@@ -2986,19 +3311,15 @@ impl ClaraGpuiApp {
                     .px_2()
                     .py_1()
                     .rounded_sm()
-                    .bg(p.cream)
+                    .bg(p.surface_elevated)
                     .text_xs()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(format!(
-                                "[{:?}{}{}] {}",
-                                rec.memory_class,
-                                if rec.pinned { " | PINNED" } else { "" },
-                                if is_tombstoned { " | TOMBSTONED" } else { "" },
-                                snippet
-                            )),
-                    )
+                    .child(div().flex_1().child(format!(
+                        "[{:?}{}{}] {}",
+                        rec.memory_class,
+                        if rec.pinned { " | PINNED" } else { "" },
+                        if is_tombstoned { " | TOMBSTONED" } else { "" },
+                        snippet
+                    )))
                     .child(
                         Button::new(SharedString::from(format!("mem-pin-{}", rec_id.0)))
                             .xsmall()
@@ -3035,7 +3356,7 @@ impl ClaraGpuiApp {
         card.into_any_element()
     }
 
-    fn render_observatory_tab(&self, p: VictorianPalette) -> AnyElement {
+    fn render_observatory_tab(&self, p: ClaraPalette) -> AnyElement {
         let Some(ref model) = self.ui_model else {
             return div()
                 .p_5()
@@ -3054,7 +3375,6 @@ impl ClaraGpuiApp {
             .child(
                 div()
                     .text_lg()
-                    .font_family(VICTORIAN_TITLE_FAMILY)
                     .font_weight(gpui::FontWeight::BOLD)
                     .child("Emergence Observatory (Append-Only Hash Chain)"),
             )
@@ -3062,9 +3382,9 @@ impl ClaraGpuiApp {
                 div()
                     .p_4()
                     .rounded_md()
-                    .bg(p.parchment)
+                    .bg(p.surface)
                     .border_1()
-                    .border_color(p.muted_green)
+                    .border_color(p.border)
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -3083,11 +3403,7 @@ impl ClaraGpuiApp {
             .into_any_element()
     }
 
-    fn render_permissions_tab(
-        &self,
-        p: VictorianPalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_permissions_tab(&self, p: ClaraPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let sub_nav = div()
             .flex()
             .items_center()
@@ -3138,14 +3454,14 @@ impl ClaraGpuiApp {
             .child(body)
     }
 
-    fn render_permissions_resources_tab(&self, p: VictorianPalette) -> gpui::Div {
+    fn render_permissions_resources_tab(&self, p: ClaraPalette) -> gpui::Div {
         let fmt_mib = |v: Option<u64>| v.map_or_else(|| "N/A".to_string(), |m| format!("{m} MiB"));
         div()
             .p_4()
             .rounded_md()
-            .bg(p.parchment)
+            .bg(p.surface)
             .border_1()
-            .border_color(p.muted_green)
+            .border_color(p.border)
             .flex()
             .flex_col()
             .gap_2()
@@ -3153,7 +3469,6 @@ impl ClaraGpuiApp {
             .child(
                 div()
                     .text_base()
-                    .font_family(VICTORIAN_TITLE_FAMILY)
                     .font_weight(gpui::FontWeight::BOLD)
                     .child("Resources & Safety Permissions"),
             )
@@ -3189,11 +3504,7 @@ impl ClaraGpuiApp {
             .child(format!("Emergency Stop Active: {}", self.emergency_stopped))
     }
 
-    fn render_permissions_persona_tab(
-        &self,
-        p: VictorianPalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    fn render_permissions_persona_tab(&self, p: ClaraPalette, cx: &mut Context<Self>) -> gpui::Div {
         let inf = &self.core_config.inference;
         div()
             .flex()
@@ -3203,9 +3514,9 @@ impl ClaraGpuiApp {
                 div()
                     .p_4()
                     .rounded_md()
-                    .bg(p.parchment)
+                    .bg(p.surface)
                     .border_1()
-                    .border_color(p.muted_green)
+                    .border_color(p.border)
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -3213,7 +3524,6 @@ impl ClaraGpuiApp {
                     .child(
                         div()
                             .text_base()
-                            .font_family(VICTORIAN_TITLE_FAMILY)
                             .font_weight(gpui::FontWeight::BOLD)
                             .child("Clara Persona Details"),
                     )
@@ -3233,11 +3543,11 @@ impl ClaraGpuiApp {
                 div()
                     .p_3()
                     .rounded_md()
-                    .bg(p.parchment)
+                    .bg(p.surface)
                     .border_1()
-                    .border_color(p.muted_green)
+                    .border_color(p.border)
                     .text_sm()
-                    .text_color(p.deep_green)
+                    .text_color(p.ink_primary)
                     .child("Persona & System Prompts are currently open in the Preferences drawer.")
                     .into_any_element()
             } else {
@@ -3331,11 +3641,7 @@ impl ClaraGpuiApp {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_maintenance_tab(
-        &self,
-        p: VictorianPalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_maintenance_tab(&self, p: ClaraPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let diag = &self.diagnostics;
         let is_running = diag.is_running;
         let has_selected = !diag.selected_checks.is_empty();
@@ -3358,12 +3664,11 @@ impl ClaraGpuiApp {
                     .child(
                         div()
                             .text_lg()
-                            .font_family(VICTORIAN_TITLE_FAMILY)
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(p.deep_green)
+                            .text_color(p.ink_primary)
                             .child("Maintenance & Repair"),
                     )
-                    .child(div().text_xs().text_color(p.muted_green).child(
+                    .child(div().text_xs().text_color(p.ink_secondary).child(
                         if diag.source_root.is_some() {
                             "Source checkout detected"
                         } else {
@@ -3380,7 +3685,7 @@ impl ClaraGpuiApp {
                         div()
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.deep_green)
+                            .text_color(p.ink_primary)
                             .child("Source Root:"),
                     )
                     .child(
@@ -3414,7 +3719,7 @@ impl ClaraGpuiApp {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_maintenance_summary_card(&self, p: VictorianPalette) -> gpui::Div {
+    fn render_maintenance_summary_card(&self, p: ClaraPalette) -> gpui::Div {
         let diag = &self.diagnostics;
         let stale = diag.is_latest_run_stale(None);
         let source_status = diag.source_root.as_ref().map_or_else(
@@ -3425,9 +3730,9 @@ impl ClaraGpuiApp {
         let mut card = div()
             .p_4()
             .rounded_md()
-            .bg(p.parchment)
+            .bg(p.surface)
             .border_1()
-            .border_color(p.muted_green)
+            .border_color(p.border)
             .flex()
             .flex_col()
             .gap_2();
@@ -3469,9 +3774,9 @@ impl ClaraGpuiApp {
                 format!("{}h ago", age_secs / 3600)
             };
             let agg_color = match run.aggregate {
-                RunAggregate::Passed => p.deep_green,
+                RunAggregate::Passed => p.ink_primary,
                 RunAggregate::PassedWithWarnings | RunAggregate::Incomplete => p.warn_amber,
-                RunAggregate::Failed | RunAggregate::Cancelled => p.error_crimson,
+                RunAggregate::Failed | RunAggregate::Cancelled => p.error_rose,
             };
 
             card = card
@@ -3491,27 +3796,27 @@ impl ClaraGpuiApp {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(p.muted_green)
+                                .text_color(p.ink_secondary)
                                 .child(format!("Age: {age_label} | Elapsed: {} ms", run.elapsed_ms)),
                         ),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(p.deep_green)
+                        .text_color(p.ink_primary)
                         .child(format!(
                             "Counts: {passed} passed, {failed} failed, {warnings} warnings, {blocked} blocked / {} planned",
                             run.planned_checks.len()
                         )),
                 )
-                .child(div().text_xs().text_color(p.muted_green).child(source_status))
+                .child(div().text_xs().text_color(p.ink_secondary).child(source_status))
                 .when(stale, |d| {
                     d.child(
                         div()
                             .px_2()
                             .py_1()
                             .rounded_sm()
-                            .bg(p.cream)
+                            .bg(p.surface_elevated)
                             .border_1()
                             .border_color(p.warn_amber)
                             .text_xs()
@@ -3525,13 +3830,13 @@ impl ClaraGpuiApp {
                     div()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(p.deep_green)
+                        .text_color(p.ink_primary)
                         .child("No diagnostic runs recorded yet."),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(p.muted_green)
+                        .text_color(p.ink_secondary)
                         .child(source_status),
                 );
         }
@@ -3540,7 +3845,7 @@ impl ClaraGpuiApp {
             card = card.child(
                 div()
                     .text_xs()
-                    .text_color(p.deep_green)
+                    .text_color(p.ink_primary)
                     .child(format!("Status: {msg}")),
             );
         }
@@ -3551,7 +3856,7 @@ impl ClaraGpuiApp {
     #[allow(clippy::too_many_lines)]
     fn render_maintenance_action_bar(
         &self,
-        p: VictorianPalette,
+        p: ClaraPalette,
         is_running: bool,
         has_selected: bool,
         has_latest: bool,
@@ -3560,9 +3865,9 @@ impl ClaraGpuiApp {
         div()
             .p_3()
             .rounded_md()
-            .bg(p.parchment)
+            .bg(p.surface)
             .border_1()
-            .border_color(p.muted_green)
+            .border_color(p.border)
             .flex()
             .flex_wrap()
             .items_center()
@@ -3701,15 +4006,15 @@ impl ClaraGpuiApp {
             )
     }
 
-    fn render_maintenance_progress_card(&self, p: VictorianPalette) -> gpui::Div {
+    fn render_maintenance_progress_card(&self, p: ClaraPalette) -> gpui::Div {
         let diag = &self.diagnostics;
         let current = diag.current_check.as_deref().unwrap_or("Preparing...");
         div()
             .p_3()
             .rounded_md()
-            .bg(p.parchment)
+            .bg(p.surface)
             .border_1()
-            .border_color(p.muted_green)
+            .border_color(p.border)
             .flex()
             .flex_col()
             .gap_2()
@@ -3718,7 +4023,7 @@ impl ClaraGpuiApp {
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(p.deep_green)
+                        .text_color(p.ink_primary)
                         .child(format!(
                             "Progress: {} / {} | Current: {current}",
                             diag.progress_completed, diag.progress_total
@@ -3731,15 +4036,18 @@ impl ClaraGpuiApp {
                         .max_h(px(140.0))
                         .p_2()
                         .rounded_sm()
-                        .bg(p.cream)
+                        .bg(p.surface_elevated)
                         .border_1()
-                        .border_color(p.muted_green)
+                        .border_color(p.border)
                         .overflow_y_scrollbar()
                         .flex()
                         .flex_col()
                         .gap_0p5()
                         .children(diag.live_log.iter().map(|line| {
-                            div().text_xs().text_color(p.deep_green).child(line.clone())
+                            div()
+                                .text_xs()
+                                .text_color(p.ink_primary)
+                                .child(line.clone())
                         })),
                 )
             })
@@ -3748,7 +4056,7 @@ impl ClaraGpuiApp {
     #[allow(clippy::too_many_lines)]
     fn render_maintenance_checks_section(
         &self,
-        p: VictorianPalette,
+        p: ClaraPalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let diag = &self.diagnostics;
@@ -3764,7 +4072,7 @@ impl ClaraGpuiApp {
             div()
                 .text_sm()
                 .font_weight(gpui::FontWeight::BOLD)
-                .text_color(p.deep_green)
+                .text_color(p.ink_primary)
                 .child(format!(
                     "Checks & Subsystems ({} results, {} selected)",
                     results.len(),
@@ -3776,7 +4084,7 @@ impl ClaraGpuiApp {
             return section.child(
                 div()
                     .text_xs()
-                    .text_color(p.muted_green)
+                    .text_color(p.ink_secondary)
                     .child("No checks loaded yet."),
             );
         }
@@ -3791,9 +4099,9 @@ impl ClaraGpuiApp {
                         .px_3()
                         .py_2()
                         .rounded_md()
-                        .bg(p.parchment)
+                        .bg(p.surface)
                         .border_1()
-                        .border_color(p.muted_green)
+                        .border_color(p.border)
                         .flex()
                         .items_center()
                         .justify_between()
@@ -3826,13 +4134,13 @@ impl ClaraGpuiApp {
                                     div()
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(p.deep_green)
+                                        .text_color(p.ink_primary)
                                         .child(format!("[{}] {}", def.subsystem, def.id)),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(p.muted_green)
+                                        .text_color(p.ink_secondary)
                                         .child(def.description.clone()),
                                 ),
                         ),
@@ -3848,21 +4156,19 @@ impl ClaraGpuiApp {
             let toggle_sel_id = check_id.clone();
             let toggle_exp_id = check_id.clone();
             let outcome_color = match res.outcome {
-                CheckOutcome::Pass => p.deep_green,
+                CheckOutcome::Pass => p.ink_primary,
                 CheckOutcome::Warning => p.warn_amber,
-                CheckOutcome::Fail | CheckOutcome::Error | CheckOutcome::TimedOut => {
-                    p.error_crimson
-                }
-                _ => p.muted_green,
+                CheckOutcome::Fail | CheckOutcome::Error | CheckOutcome::TimedOut => p.error_rose,
+                _ => p.ink_secondary,
             };
 
             let mut card = div()
                 .px_3()
                 .py_2()
                 .rounded_md()
-                .bg(p.parchment)
+                .bg(p.surface)
                 .border_1()
-                .border_color(p.muted_green)
+                .border_color(p.border)
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -3907,13 +4213,13 @@ impl ClaraGpuiApp {
                                     div()
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(p.deep_green)
+                                        .text_color(p.ink_primary)
                                         .child(res.check_id.clone()),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(p.muted_green)
+                                        .text_color(p.ink_secondary)
                                         .child(format!("{} ms", res.duration_ms)),
                                 ),
                         )
@@ -3941,25 +4247,25 @@ impl ClaraGpuiApp {
                         .mt_1()
                         .p_2()
                         .rounded_sm()
-                        .bg(p.cream)
+                        .bg(p.surface_elevated)
                         .border_1()
-                        .border_color(p.muted_green)
+                        .border_color(p.border)
                         .flex()
                         .flex_col()
                         .gap_1()
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(p.deep_green)
+                                .text_color(p.ink_primary)
                                 .child(format!("Observed: {}", res.observed)),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(p.muted_green)
+                                .text_color(p.ink_secondary)
                                 .child(format!("Expected: {}", res.expected)),
                         )
-                        .child(div().text_xs().text_color(p.muted_green).child(format!(
+                        .child(div().text_xs().text_color(p.ink_secondary).child(format!(
                             "Evidence: {:?} | Duration: {} ms",
                             res.evidence_kind, res.duration_ms
                         )))
@@ -3975,7 +4281,7 @@ impl ClaraGpuiApp {
                             d.child(
                                 div()
                                     .text_xs()
-                                    .text_color(p.deep_green)
+                                    .text_color(p.ink_primary)
                                     .child(format!("Output: {}", res.redacted_output)),
                             )
                         }),
@@ -3990,7 +4296,7 @@ impl ClaraGpuiApp {
     #[allow(clippy::too_many_lines)]
     fn render_maintenance_repairs_section(
         &self,
-        p: VictorianPalette,
+        p: ClaraPalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let diag = &self.diagnostics;
@@ -4000,7 +4306,7 @@ impl ClaraGpuiApp {
             div()
                 .text_sm()
                 .font_weight(gpui::FontWeight::BOLD)
-                .text_color(p.deep_green)
+                .text_color(p.ink_primary)
                 .child("Maintenance & Repair Actions"),
         );
 
@@ -4012,9 +4318,9 @@ impl ClaraGpuiApp {
                     .px_3()
                     .py_2()
                     .rounded_md()
-                    .bg(p.parchment)
+                    .bg(p.surface)
                     .border_1()
-                    .border_color(p.muted_green)
+                    .border_color(p.border)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -4034,14 +4340,14 @@ impl ClaraGpuiApp {
                                         div()
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(p.deep_green)
+                                            .text_color(p.ink_primary)
                                             .child(desc.name.clone()),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(if applicable {
-                                                p.deep_green
+                                                p.ink_primary
                                             } else {
                                                 p.warn_amber
                                             })
@@ -4051,7 +4357,7 @@ impl ClaraGpuiApp {
                                                 "Requires source_root"
                                             }),
                                     )
-                                    .child(div().text_xs().text_color(p.muted_green).child(
+                                    .child(div().text_xs().text_color(p.ink_secondary).child(
                                         if desc.mutates_state {
                                             "Mutates state"
                                         } else {
@@ -4062,7 +4368,7 @@ impl ClaraGpuiApp {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(p.muted_green)
+                                    .text_color(p.ink_secondary)
                                     .child(desc.description.clone()),
                             ),
                     )
@@ -4095,7 +4401,7 @@ impl ClaraGpuiApp {
                 div()
                     .p_3()
                     .rounded_md()
-                    .bg(p.cream)
+                    .bg(p.surface_elevated)
                     .border_1()
                     .border_color(p.warn_amber)
                     .flex()
@@ -4105,10 +4411,10 @@ impl ClaraGpuiApp {
                         div()
                             .text_xs()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(p.deep_green)
+                            .text_color(p.ink_primary)
                             .child(format!("Repair Plan Preview: {}", plan.proposed_summary)),
                     )
-                    .child(div().text_xs().text_color(p.muted_green).child(format!(
+                    .child(div().text_xs().text_color(p.ink_secondary).child(format!(
                         "Target: {} | Backup: {}",
                         plan.target_path.display(),
                         backup_text
@@ -4116,7 +4422,7 @@ impl ClaraGpuiApp {
                     .children(plan.effects.iter().map(|eff| {
                         div()
                             .text_xs()
-                            .text_color(p.deep_green)
+                            .text_color(p.ink_primary)
                             .child(format!("• {eff}"))
                     }))
                     .child(
@@ -4159,24 +4465,24 @@ impl ClaraGpuiApp {
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(p.deep_green)
+                        .text_color(p.ink_primary)
                         .child("Recent Repair History"),
                 )
                 .children(diag.repair_history.iter().take(10).map(|outcome| {
                     let status_color = match outcome.status {
-                        RepairPlanStatus::Repaired | RepairPlanStatus::Applied => p.deep_green,
+                        RepairPlanStatus::Repaired | RepairPlanStatus::Applied => p.ink_primary,
                         RepairPlanStatus::Failed
                         | RepairPlanStatus::RolledBack
-                        | RepairPlanStatus::ConflictDetected => p.error_crimson,
-                        RepairPlanStatus::Planned => p.muted_green,
+                        | RepairPlanStatus::ConflictDetected => p.error_rose,
+                        RepairPlanStatus::Planned => p.ink_secondary,
                     };
                     div()
                         .px_3()
                         .py_1()
                         .rounded_sm()
-                        .bg(p.parchment)
+                        .bg(p.surface)
                         .border_1()
-                        .border_color(p.muted_green)
+                        .border_color(p.border)
                         .text_xs()
                         .text_color(status_color)
                         .child(format!(
@@ -4193,7 +4499,7 @@ impl ClaraGpuiApp {
 
     fn render_maintenance_history_section(
         &self,
-        p: VictorianPalette,
+        p: ClaraPalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let diag = &self.diagnostics;
@@ -4201,7 +4507,7 @@ impl ClaraGpuiApp {
             div()
                 .text_sm()
                 .font_weight(gpui::FontWeight::BOLD)
-                .text_color(p.deep_green)
+                .text_color(p.ink_primary)
                 .child(format!(
                     "Past Diagnostic Runs ({})",
                     diag.history_runs.len()
@@ -4212,7 +4518,7 @@ impl ClaraGpuiApp {
             return section.child(
                 div()
                     .text_xs()
-                    .text_color(p.muted_green)
+                    .text_color(p.ink_secondary)
                     .child("No past runs found in DiagnosticsStore."),
             );
         }
@@ -4229,14 +4535,14 @@ impl ClaraGpuiApp {
                     .px_3()
                     .py_2()
                     .rounded_md()
-                    .bg(p.parchment)
+                    .bg(p.surface)
                     .border_1()
-                    .border_color(p.muted_green)
+                    .border_color(p.border)
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(div().text_xs().text_color(p.deep_green).child(format!(
+                    .child(div().text_xs().text_color(p.ink_primary).child(format!(
                         "{} | {} | {} | {passed}/{} passed | {} ms",
                         run.started_at.format("%Y-%m-%d %H:%M UTC"),
                         run.profile,
@@ -4263,90 +4569,104 @@ impl ClaraGpuiApp {
     fn render_composer(
         &self,
         is_generating: bool,
-        p: VictorianPalette,
+        p: ClaraPalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         div()
             .w_full()
-            .p_3()
-            .bg(p.parchment)
+            .px_4()
+            .pb_4()
+            .pt_3()
+            .bg(p.surface)
             .border_t_1()
-            .border_color(p.muted_green)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div().w_full().child(
-                    Textarea::new(&self.composer_state)
-                        .h(px(88.0))
-                        .aria_label("Message Clara Pennington"),
-                ),
-            )
+            .border_color(p.border)
             .child(
                 div()
+                    .w_full()
+                    .p_3()
+                    .bg(p.canvas)
+                    .border_1()
+                    .border_color(p.border)
+                    .rounded_lg()
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
                     .gap_2()
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                Select::new(&self.reasoning_select)
-                                    .small()
-                                    .title_prefix("Reasoning: ")
-                                    .accessibility_label("Reasoning effort")
-                                    .w(px(172.0))
-                                    .menu_width(px(140.0)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted_green)
-                                    .child("Enter sends · Shift+Enter inserts newline"),
-                            ),
+                        div().w_full().child(
+                            Textarea::new(&self.composer_state)
+                                .h(px(88.0))
+                                .aria_label("Message Clara Pennington"),
+                        ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap_2()
-                            .when(!self.pinned_to_bottom, |el| {
-                                el.child(
-                                    Button::new("jump-latest-btn")
-                                        .label("Jump to Latest")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pinned_to_bottom = true;
-                                            this.transcript_scroll.scroll_to_bottom();
-                                            cx.notify();
-                                        })),
-                                )
-                            })
                             .child(
-                                Button::new("stop-response-btn")
-                                    .label(
-                                        if matches!(self.connection, ConnectionState::Cancelling) {
-                                            "Cancelling…"
-                                        } else {
-                                            "Stop Response"
-                                        },
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        Select::new(&self.reasoning_select)
+                                            .small()
+                                            .title_prefix("Reasoning: ")
+                                            .accessibility_label("Reasoning effort")
+                                            .w(px(172.0))
+                                            .menu_width(px(140.0)),
                                     )
-                                    .danger()
-                                    .disabled(!is_generating)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.stop_response(cx);
-                                    })),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.ink_secondary)
+                                            .child("Enter sends · Shift+Enter inserts newline"),
+                                    ),
                             )
                             .child(
-                                Button::new("send-btn")
-                                    .label("Send")
-                                    .primary()
-                                    .disabled(is_generating || self.emergency_stopped)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_chat(window, cx);
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(!self.pinned_to_bottom, |el| {
+                                        el.child(
+                                            Button::new("jump-latest-btn")
+                                                .label("Jump to Latest")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.pinned_to_bottom = true;
+                                                    this.transcript_scroll.scroll_to_bottom();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("stop-response-btn")
+                                            .label(
+                                                if matches!(
+                                                    self.connection,
+                                                    ConnectionState::Cancelling
+                                                ) {
+                                                    "Cancelling…"
+                                                } else {
+                                                    "Stop Response"
+                                                },
+                                            )
+                                            .danger()
+                                            .disabled(!is_generating)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.stop_response(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("send-btn")
+                                            .label("Send")
+                                            .primary()
+                                            .disabled(is_generating || self.emergency_stopped)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_chat(window, cx);
+                                            })),
+                                    ),
                             ),
                     ),
             )
@@ -4355,7 +4675,7 @@ impl ClaraGpuiApp {
 
 impl Render for ClaraGpuiApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = VictorianPalette::light();
+        let p = ClaraPalette::parchment();
         self.update_pin_state();
         self.schedule_first_paint_if_pending(window, cx);
 
@@ -4383,7 +4703,7 @@ impl Render for ClaraGpuiApp {
             .flex_1()
             .h_full()
             .min_w(px(360.0))
-            .bg(p.cream)
+            .bg(p.canvas)
             .flex()
             .flex_col()
             .when_some(banner, |el, msg| {
@@ -4392,11 +4712,11 @@ impl Render for ClaraGpuiApp {
                         .w_full()
                         .px_4()
                         .py_2()
-                        .bg(p.parchment)
+                        .bg(p.surface_elevated)
                         .border_b_1()
                         .border_color(p.warn_amber)
                         .text_xs()
-                        .text_color(p.deep_green)
+                        .text_color(p.ink_primary)
                         .child(msg),
                 )
             });
@@ -4413,6 +4733,7 @@ impl Render for ClaraGpuiApp {
                         .child(transcript_col),
                 )
                 .child(composer),
+            DesktopTab::Library => main_col.child(self.render_library_tab(p, cx)),
             DesktopTab::Autonomy => main_col.child(self.render_autonomy_tab(p, cx)),
             DesktopTab::Todo => main_col.child(self.render_todo_tab(p, cx)),
             DesktopTab::Calendar => main_col.child(self.render_calendar_tab(p, cx)),
@@ -4426,7 +4747,6 @@ impl Render for ClaraGpuiApp {
 
         div()
             .size_full()
-            .font_family(GILDED_SERIF_FAMILY)
             .track_focus(&self.focus_handle)
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)

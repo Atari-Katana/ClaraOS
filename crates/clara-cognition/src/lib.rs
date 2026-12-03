@@ -12,6 +12,5 @@ pub use budget::{BudgetTracker, CognitiveBudget};
 pub use cycle::{CognitiveLoop, CycleOutcome};
 pub use error::{CognitionError, Result};
 pub use reasoner::{
-    parse_decision_or_insight, CognitiveDecision, CognitiveReasoner, InferReasoner,
-    ReasonOutput,
+    parse_decision_or_insight, CognitiveDecision, CognitiveReasoner, InferReasoner, ReasonOutput,
 };

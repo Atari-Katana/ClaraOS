@@ -16,7 +16,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::app::ClaraGpuiApp;
 use crate::state::load_settings_preserving_malformed;
-use crate::theme::{apply_victorian_theme, load_victorian_fonts};
+use crate::theme::apply_clara_theme;
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -91,9 +91,8 @@ fn main() -> ExitCode {
 
     let app = gpui_platform::application();
     app.run(move |cx: &mut App| {
-        load_victorian_fonts(cx);
         gpui_component::init(cx);
-        apply_victorian_theme(cx);
+        apply_clara_theme(cx);
 
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
         let options = WindowOptions {

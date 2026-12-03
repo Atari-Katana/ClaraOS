@@ -19,7 +19,8 @@ const SCHEMA_VERSION: u32 = 2;
 const MAX_LIST_TURNS: usize = 10_000;
 const MAX_RESTORED_TURNS: usize = 1_000;
 
-const TURN_SELECT_COLS: &str = "id, session_id, seq, request_id, role, content, payload_blob, status,
+const TURN_SELECT_COLS: &str =
+    "id, session_id, seq, request_id, role, content, payload_blob, status,
     prompt_tokens, completion_tokens, reasoning_tokens,
     ttft_ms, total_ms, model, tool_evidence_json, created_at, updated_at";
 
@@ -320,7 +321,10 @@ impl SessionStore {
 
     /// Return the current `PRAGMA user_version` schema version.
     pub fn schema_version(&self) -> Result<u32> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         Ok(version)
     }
@@ -352,7 +356,10 @@ impl SessionStore {
     ) -> Result<SessionRecord> {
         let id = RecordId::new();
         let now_str = now.to_rfc3339();
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO conversation_sessions
                 (id, title, status, fresh_context, latest_seq, last_completed_at, created_at, updated_at)
@@ -379,7 +386,10 @@ impl SessionStore {
 
     /// Fetch a session by ID.
     pub fn get_session(&self, session_id: RecordId) -> Result<Option<SessionRecord>> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.query_row(
             "SELECT id, title, status, fresh_context, latest_seq, last_completed_at, created_at, updated_at
              FROM conversation_sessions
@@ -394,7 +404,10 @@ impl SessionStore {
     /// Restore the most recent resumable (`active`/`interrupted`) session, or else the most
     /// recent session with at least one `completed` turn.
     pub fn restore_latest_session(&self) -> Result<Option<(SessionRecord, Vec<TurnRecord>)>> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let resumable: Option<SessionRecord> = conn
             .query_row(
                 "SELECT id, title, status, fresh_context, latest_seq, last_completed_at, created_at, updated_at
@@ -439,13 +452,19 @@ impl SessionStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<TurnRecord>> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         list_turns_conn(&conn, session_id, limit.min(MAX_LIST_TURNS), offset)
     }
 
     /// List the most recent `limit` turns for a session in chronological `seq ASC` order.
     pub fn list_recent_turns(&self, session_id: RecordId, limit: usize) -> Result<Vec<TurnRecord>> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         list_recent_turns_conn(&conn, session_id, limit.min(MAX_LIST_TURNS))
     }
 
@@ -459,7 +478,10 @@ impl SessionStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let limit_i64 = u64_to_i64(u64::try_from(limit.min(MAX_LIST_TURNS)).unwrap_or(u64::MAX));
         let sql = if before_seq.is_some() {
             format!(
@@ -501,7 +523,10 @@ impl SessionStore {
         content: &str,
         now: DateTime<Utc>,
     ) -> Result<TurnRecord> {
-        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let sid_str = session_id.to_string();
 
@@ -573,7 +598,10 @@ impl SessionStore {
         model: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<TurnRecord> {
-        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let sid_str = session_id.to_string();
 
@@ -644,7 +672,10 @@ impl SessionStore {
         partial_content: &str,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let tid_str = turn_id.to_string();
         let row: Option<(String, i64)> = tx
@@ -713,7 +744,10 @@ impl SessionStore {
         total_ms: f64,
         now: DateTime<Utc>,
     ) -> Result<TurnRecord> {
-        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now_str = now.to_rfc3339();
         let tid_str = turn_id.to_string();
@@ -805,7 +839,10 @@ impl SessionStore {
         if batch_size == 0 {
             return Ok(0);
         }
-        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let limit_i64 = u64_to_i64(u64::try_from(batch_size).unwrap_or(u64::MAX));
         let rows: Vec<(String, i64, String)> = {
@@ -817,7 +854,9 @@ impl SessionStore {
                  LIMIT ?1",
             )?;
             let collected = stmt
-                .query_map(params![limit_i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .query_map(params![limit_i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             collected
         };
@@ -856,7 +895,10 @@ impl SessionStore {
         if max_turns == 0 {
             return Ok(None);
         }
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let exclude_str = exclude_session_id.map(|id| id.to_string());
         let source_session: Option<String> = conn
             .query_row(
@@ -909,7 +951,10 @@ impl SessionStore {
         summary: &str,
         now: DateTime<Utc>,
     ) -> Result<SessionSummaryRecord> {
-        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let sid_str = session_id.to_string();
 
@@ -978,7 +1023,10 @@ impl SessionStore {
         session_id: RecordId,
         from_seq: u64,
     ) -> Result<usize> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = conn.execute(
             "UPDATE conversation_summaries
              SET superseded = 1
@@ -990,7 +1038,10 @@ impl SessionStore {
 
     /// List non-superseded, non-invalidated summaries for a session ordered by `start_seq ASC, revision DESC`.
     pub fn list_active_summaries(&self, session_id: RecordId) -> Result<Vec<SessionSummaryRecord>> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT id, session_id, start_seq, end_seq, revision, superseded, summary, created_at
              FROM conversation_summaries
@@ -1004,11 +1055,18 @@ impl SessionStore {
     }
 
     /// Claim up to `limit` pending items from `learning_outbox`.
-    pub fn claim_pending_outbox(&self, limit: usize, now: DateTime<Utc>) -> Result<Vec<OutboxItem>> {
+    pub fn claim_pending_outbox(
+        &self,
+        limit: usize,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<OutboxItem>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let limit_i64 = u64_to_i64(u64::try_from(limit.min(MAX_LIST_TURNS)).unwrap_or(u64::MAX));
         let mut items: Vec<OutboxItem> = {
@@ -1043,7 +1101,10 @@ impl SessionStore {
 
     /// Mark an outbox item completed and advance `learning_cursor.last_seq`.
     pub fn complete_outbox_item(&self, id: &str, seq: u64, now: DateTime<Utc>) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now_str = now.to_rfc3339();
         let updated = tx.execute(
@@ -1069,7 +1130,10 @@ impl SessionStore {
 
     /// Mark an outbox item failed with an error message.
     pub fn fail_outbox_item(&self, id: &str, err: &str, now: DateTime<Utc>) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now_str = now.to_rfc3339();
         let updated = tx.execute(
@@ -1087,7 +1151,10 @@ impl SessionStore {
 
     /// Return `(pending_count, last_cursor_seq)` for `learning_outbox` and `learning_cursor`.
     pub fn outbox_stats(&self) -> Result<(usize, u64)> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pending_count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM learning_outbox WHERE status = 'pending'",
             [],
@@ -1114,7 +1181,10 @@ impl SessionStore {
         pinned: bool,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let updated = conn.execute(
             "UPDATE conversation_turns
              SET pinned = ?2, updated_at = ?3
@@ -1143,7 +1213,10 @@ impl SessionStore {
             )
             .into());
         }
-        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row: Option<(i64, String, Option<Vec<u8>>, i64)> = tx
             .query_row(
@@ -1198,7 +1271,10 @@ impl SessionStore {
         turn_id: RecordId,
         now: DateTime<Utc>,
     ) -> Result<TurnRecord> {
-        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let tid_str = turn_id.to_string();
         let updated = tx.execute(
@@ -1235,7 +1311,10 @@ impl SessionStore {
             )
             .into());
         }
-        let mut conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         #[allow(clippy::type_complexity)]
         let row: Option<(String, i64, String, Option<Vec<u8>>, i64)> = tx
@@ -1296,7 +1375,10 @@ impl SessionStore {
 
     /// Return `(turn_count, uncompressed_bytes, compressed_bytes, pinned_count)` across stored turns.
     pub fn storage_stats(&self) -> Result<(usize, u64, u64, usize)> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (count, uncompressed, compressed, pinned): (i64, i64, i64, i64) = conn.query_row(
             "SELECT
                  COUNT(*),
@@ -1403,11 +1485,7 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, alter_sql: &str) 
     Ok(())
 }
 
-fn encode_turn_content(
-    content: &str,
-    turn_id: RecordId,
-    seq: u64,
-) -> Result<(Vec<u8>, u64, u64)> {
+fn encode_turn_content(content: &str, turn_id: RecordId, seq: u64) -> Result<(Vec<u8>, u64, u64)> {
     let (blob, metrics) = encode_utf8(content, turn_id, seq)?;
     let uncompressed = u64::try_from(metrics.uncompressed_bytes).unwrap_or(u64::MAX);
     let compressed = u64::try_from(metrics.encoded_bytes).unwrap_or(u64::MAX);
@@ -2050,7 +2128,12 @@ mod tests {
                 "INSERT INTO conversation_turns
                     (id, session_id, seq, request_id, role, content, status, created_at, updated_at)
                  VALUES (?1, ?2, 1, 'r1', 'user', ?3, 'completed', ?4, ?4)",
-                params![legacy_turn_id.to_string(), legacy_session_id.to_string(), legacy_text, now_str],
+                params![
+                    legacy_turn_id.to_string(),
+                    legacy_session_id.to_string(),
+                    legacy_text,
+                    now_str
+                ],
             )
             .unwrap();
         }
@@ -2079,7 +2162,10 @@ mod tests {
         store.backup_to(&backup_path).unwrap();
         let backed_up = SessionStore::open(&backup_path).unwrap();
         assert_eq!(backed_up.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(backed_up.list_turns(legacy_session_id, 10, 0).unwrap()[0].content, legacy_text);
+        assert_eq!(
+            backed_up.list_turns(legacy_session_id, 10, 0).unwrap()[0].content,
+            legacy_text
+        );
     }
 
     #[test]
@@ -2266,7 +2352,10 @@ mod tests {
             .unwrap();
         assert_eq!(tomb_entry.record_id, t_id_str);
         let after_tomb = store.list_turns_page(s.id, Some(4), 3).unwrap();
-        assert_eq!(after_tomb.iter().map(|t| t.seq).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(
+            after_tomb.iter().map(|t| t.seq).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
 
         store
             .restore_tombstoned_turn(turns[1].id, t0 + TimeDelta::seconds(13))
@@ -2302,9 +2391,7 @@ mod tests {
             store
                 .submit_user_turn(s.id, "req-1", "Remember this", t0)
                 .unwrap();
-            let a = store
-                .begin_assistant_turn(s.id, "req-1", None, t0)
-                .unwrap();
+            let a = store.begin_assistant_turn(s.id, "req-1", None, t0).unwrap();
             store
                 .finish_assistant_turn(
                     a.id,
@@ -2334,6 +2421,8 @@ mod tests {
             .claim_pending_outbox(10, t0 + TimeDelta::seconds(3))
             .unwrap();
         assert_eq!(reclaimed.len(), 2);
-        assert!(reclaimed.iter().all(|c| c.status == OutboxStatus::Claimed && c.attempts == 2));
+        assert!(reclaimed
+            .iter()
+            .all(|c| c.status == OutboxStatus::Claimed && c.attempts == 2));
     }
 }

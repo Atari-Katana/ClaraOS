@@ -446,12 +446,16 @@ async fn dispatch_op(runtime: &Arc<ClaraRuntime>, req: IpcRequest) -> IpcRespons
         RuntimeOp::RestoreTombstoned { memory_id } => runtime
             .restore_tombstoned_memory(memory_id)
             .map(|()| RuntimePayload::Pong),
-        RuntimeOp::CreateContextCheckpoint => runtime.create_context_checkpoint().map(
-            |(checkpoint_dir, files)| RuntimePayload::CheckpointCreated {
-                checkpoint_dir,
-                files,
-            },
-        ),
+        RuntimeOp::CreateContextCheckpoint => {
+            runtime
+                .create_context_checkpoint()
+                .map(
+                    |(checkpoint_dir, files)| RuntimePayload::CheckpointCreated {
+                        checkpoint_dir,
+                        files,
+                    },
+                )
+        }
         RuntimeOp::GetEmotionState => {
             runtime
                 .emotion_state(20)
@@ -468,6 +472,29 @@ async fn dispatch_op(runtime: &Arc<ClaraRuntime>, req: IpcRequest) -> IpcRespons
             .run_sandboxed_command(&program, &args)
             .await
             .map(RuntimePayload::SandboxResult),
+        RuntimeOp::GetTruthGuardMetrics => Ok(RuntimePayload::TruthGuardMetrics(
+            runtime.truth_guard_metrics(),
+        )),
+        RuntimeOp::ListLibraryFiles => {
+            let runtime = Arc::clone(runtime);
+            match tokio::task::spawn_blocking(move || runtime.list_library_files()).await {
+                Ok(result) => result.map(RuntimePayload::LibraryStatus),
+                Err(err) => Err(RuntimeError::Unavailable(format!(
+                    "library listing task failed: {err}"
+                ))),
+            }
+        }
+        RuntimeOp::IngestLibraryFiles { source_paths } => {
+            let runtime = Arc::clone(runtime);
+            match tokio::task::spawn_blocking(move || runtime.ingest_library_files(&source_paths))
+                .await
+            {
+                Ok(result) => result.map(RuntimePayload::LibraryStatus),
+                Err(err) => Err(RuntimeError::Unavailable(format!(
+                    "library ingest task failed: {err}"
+                ))),
+            }
+        }
         RuntimeOp::Shutdown => Ok(RuntimePayload::ShuttingDown),
     };
 

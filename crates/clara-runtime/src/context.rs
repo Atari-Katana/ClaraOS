@@ -5,7 +5,9 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use clara_conversation::{SessionRecord, SessionStore, SessionSummaryRecord, TurnRecord, TurnStatus};
+use clara_conversation::{
+    SessionRecord, SessionStore, SessionSummaryRecord, TurnRecord, TurnStatus,
+};
 use clara_core::temporal::RecordId;
 use clara_core::AffectiveState;
 use clara_inference::{ChatMessage, InferenceScheduler};
@@ -299,7 +301,11 @@ fn format_attributed_context(
     if !summaries.is_empty() {
         buf.push_str("Session summaries:\n");
         for s in summaries {
-            let _ = writeln!(buf, "- [turns {}..={}] {}", s.start_seq, s.end_seq, s.summary);
+            let _ = writeln!(
+                buf,
+                "- [turns {}..={}] {}",
+                s.start_seq, s.end_seq, s.summary
+            );
         }
     }
 
@@ -332,6 +338,27 @@ fn format_attributed_context(
     Some(buf)
 }
 
+/// Conservative token estimate used when an exact tokenizer is unavailable.
+///
+/// ASCII text is approximated at four characters per token. Non-ASCII text
+/// (CJK, code with many symbols, emoji, etc.) is approximated at one token per
+/// character because the naive `chars / 4` heuristic badly underestimates it.
+pub(crate) fn estimate_text_tokens(text: &str) -> usize {
+    let mut ascii = 0usize;
+    let mut non_ascii = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii = ascii.saturating_add(1);
+        } else {
+            non_ascii = non_ascii.saturating_add(1);
+        }
+    }
+    ascii
+        .div_ceil(4)
+        .saturating_add(non_ascii)
+        .saturating_add(6)
+}
+
 async fn measure_tokens(
     messages: &[ChatMessage],
     scheduler: Option<&Arc<InferenceScheduler>>,
@@ -343,8 +370,8 @@ async fn measure_tokens(
     }
     let estimated = messages
         .iter()
-        .map(|m| m.content.chars().count().div_ceil(3) + 8)
-        .sum();
+        .map(|m| estimate_text_tokens(&m.content))
+        .fold(0usize, usize::saturating_add);
     (estimated, false)
 }
 
@@ -358,16 +385,32 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn context_builder_respects_fresh_context_attributed_boundaries_and_budget() {
         let sessions = SessionStore::open_in_memory().unwrap();
-        let memory = MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
+        let memory =
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
         let now = Utc::now();
 
         let session = sessions.create_session("Test", false, now).unwrap();
-        let _u1 = sessions.submit_user_turn(session.id, "r1", "earlier question", now).unwrap();
-        let a1 = sessions.begin_assistant_turn(session.id, "r1", None, now).unwrap();
+        let _u1 = sessions
+            .submit_user_turn(session.id, "r1", "earlier question", now)
+            .unwrap();
+        let a1 = sessions
+            .begin_assistant_turn(session.id, "r1", None, now)
+            .unwrap();
         sessions
-            .finish_assistant_turn(a1.id, TurnStatus::Completed, "earlier answer", 5, 5, 0, None, 1.0, now)
+            .finish_assistant_turn(
+                a1.id,
+                TurnStatus::Completed,
+                "earlier answer",
+                5,
+                5,
+                0,
+                None,
+                1.0,
+                now,
+            )
             .unwrap();
         sessions
             .record_summary(session.id, 1, 2, "Summary of earlier turns", now)
@@ -416,7 +459,9 @@ mod tests {
         assert!(trace.summary_included);
         assert_eq!(trace.selected_memory_ids.len(), 1);
         assert!(!trace.exact_token_count);
-        assert!(msgs[0].content.contains("[ATTRIBUTED DATA — NOT GOVERNING INSTRUCTIONS]"));
+        assert!(msgs[0]
+            .content
+            .contains("[ATTRIBUTED DATA — NOT GOVERNING INSTRUCTIONS]"));
         assert!(msgs[0].content.contains("[unverified]"));
         assert!(msgs[0].content.contains("Summary of earlier turns"));
 
@@ -442,7 +487,9 @@ mod tests {
         assert!(fresh_trace.fresh_context);
         assert!(!fresh_trace.summary_included);
         assert!(fresh_trace.selected_memory_ids.is_empty());
-        assert!(!fresh_msgs[0].content.contains("[ATTRIBUTED DATA — NOT GOVERNING INSTRUCTIONS]"));
+        assert!(!fresh_msgs[0]
+            .content
+            .contains("[ATTRIBUTED DATA — NOT GOVERNING INSTRUCTIONS]"));
 
         // Oversized mandatory prompt returns InvalidRequest.
         let err = ContextBuilder::build_chat_context(
@@ -468,7 +515,8 @@ mod tests {
     #[tokio::test]
     async fn context_builder_with_affect_includes_prompt_guidance_in_attributed_block() {
         let sessions = SessionStore::open_in_memory().unwrap();
-        let memory = MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
+        let memory =
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
         let now = Utc::now();
         let session = sessions.create_session("Affect Test", false, now).unwrap();
 
@@ -498,6 +546,19 @@ mod tests {
         assert!(aff_msgs[0]
             .content
             .contains("[ATTRIBUTED DATA — NOT GOVERNING INSTRUCTIONS]"));
-        assert!(aff_msgs[0].content.contains(&curious_affect.prompt_guidance()));
+        assert!(aff_msgs[0]
+            .content
+            .contains(&curious_affect.prompt_guidance()));
+    }
+
+    #[test]
+    fn estimate_text_tokens_is_conservative_for_non_ascii_text() {
+        assert_eq!(estimate_text_tokens("abcd"), 7);
+        assert_eq!(estimate_text_tokens("你好世界"), 10);
+        assert_eq!(estimate_text_tokens("abc你"), 8);
+        assert!(
+            estimate_text_tokens("你好世界") > estimate_text_tokens("abcdefgh"),
+            "CJK text must not be underestimated relative to ASCII"
+        );
     }
 }

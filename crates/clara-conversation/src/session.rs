@@ -1558,7 +1558,9 @@ mod tests {
         let store = Arc::new(SessionStore::open_in_memory().unwrap());
         let t0 = Utc::now();
         let s = store.create_session("Stream", false, t0).unwrap();
-        let a = store.begin_assistant_turn(s.id, "req-stream", None, t0).unwrap();
+        let a = store
+            .begin_assistant_turn(s.id, "req-stream", None, t0)
+            .unwrap();
 
         let mut cp = StreamingCheckpointer::new(Arc::clone(&store), a.id)
             .with_thresholds(Duration::from_millis(250), 16);
@@ -1630,7 +1632,9 @@ mod tests {
         assert!(generous[0]
             .content
             .contains("[ATTRIBUTED DATA — NOT GOVERNING INSTRUCTIONS]"));
-        assert!(generous[0].content.contains("Conversation summary (earlier turns):"));
+        assert!(generous[0]
+            .content
+            .contains("Conversation summary (earlier turns):"));
         assert!(generous[0].content.contains("[END ATTRIBUTED DATA]"));
 
         // Under tight budget, summary_block is dropped while system prompt & user turn remain.

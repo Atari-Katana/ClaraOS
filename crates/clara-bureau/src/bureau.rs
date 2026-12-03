@@ -457,7 +457,9 @@ impl BureauRuntime {
                 {
                     match self.run_read_memory_tool(&task.spec, &task.spec.goal) {
                         Ok(ctx) => ctx,
-                        Err(err) => return self.transition_on_error(id, err, "cancelled during tool"),
+                        Err(err) => {
+                            return self.transition_on_error(id, err, "cancelled during tool")
+                        }
                     }
                 } else {
                     String::new()
@@ -1034,9 +1036,7 @@ mod tests {
             "FAIL: missing evidence"
         ));
         assert!(InferBureauExecutor::is_pass_verdict("PASS"));
-        assert!(InferBureauExecutor::is_pass_verdict(
-            "  pass: verified "
-        ));
+        assert!(InferBureauExecutor::is_pass_verdict("  pass: verified "));
     }
 
     #[tokio::test]

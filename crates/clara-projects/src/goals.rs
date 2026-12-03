@@ -211,8 +211,10 @@ impl GoalGenerator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .weights;
-        let (curiosity_mult, caution_boost) = affect
-            .map_or((1.0, 0.0), clara_core::AffectiveState::motivational_modulation);
+        let (curiosity_mult, caution_boost) = affect.map_or(
+            (1.0, 0.0),
+            clara_core::AffectiveState::motivational_modulation,
+        );
 
         let mut conn = self
             .conn
@@ -229,10 +231,12 @@ impl GoalGenerator {
                 continue;
             }
             let base_priority = weights.score(sig);
-            let is_caution_drive = sig
-                .domain_tags
-                .iter()
-                .any(|t| matches!(t.as_str(), "knowledge_gap" | "verification" | "contradiction"));
+            let is_caution_drive = sig.domain_tags.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "knowledge_gap" | "verification" | "contradiction"
+                )
+            });
             let boost = if caution_boost > 0.0 && is_caution_drive {
                 caution_boost
             } else {
@@ -606,8 +610,9 @@ fn get_goal_in_conn(conn: &Connection, id: RecordId) -> Result<Option<GoalRecord
 }
 
 fn insert_goal_in_conn(conn: &Connection, rec: &GoalRecord) -> Result<()> {
-    let tags_json = serde_json::to_string(&rec.domain_tags)
-        .map_err(|e| ProjectError::PolicyViolation(format!("failed to serialize domain_tags: {e}")))?;
+    let tags_json = serde_json::to_string(&rec.domain_tags).map_err(|e| {
+        ProjectError::PolicyViolation(format!("failed to serialize domain_tags: {e}"))
+    })?;
     conn.execute(
         "INSERT INTO goals (
             id, parent_goal_id, drive_id, title, rationale, domain_tags_json,
@@ -672,7 +677,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn sample_signal(drive_id: RecordId, title: &str, relevance: f64, now: DateTime<Utc>) -> DriveSignal {
+    fn sample_signal(
+        drive_id: RecordId,
+        title: &str,
+        relevance: f64,
+        now: DateTime<Utc>,
+    ) -> DriveSignal {
         DriveSignal {
             drive_id,
             title: title.to_string(),
@@ -711,16 +721,25 @@ mod tests {
         assert_eq!(gen.list_goals().unwrap().len(), 2);
 
         // Next ranked goal should be the boosted one, transitioning Pending -> Active.
-        let first = gen.next_ranked_goal(now + Duration::seconds(2)).unwrap().unwrap();
+        let first = gen
+            .next_ranked_goal(now + Duration::seconds(2))
+            .unwrap()
+            .unwrap();
         assert_eq!(first.drive_id, Some(d_low));
         assert_eq!(first.state, GoalState::Active);
 
-        let second = gen.next_ranked_goal(now + Duration::seconds(2)).unwrap().unwrap();
+        let second = gen
+            .next_ranked_goal(now + Duration::seconds(2))
+            .unwrap()
+            .unwrap();
         assert_eq!(second.drive_id, Some(d_high));
         assert_eq!(second.state, GoalState::Active);
 
         // No more pending/blocked/overridden goals left.
-        assert!(gen.next_ranked_goal(now + Duration::seconds(3)).unwrap().is_none());
+        assert!(gen
+            .next_ranked_goal(now + Duration::seconds(3))
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -801,7 +820,14 @@ mod tests {
         let gen = GoalGenerator::open_in_memory(policy).unwrap();
 
         let root = gen
-            .enqueue_goal("Root Goal", "Investigate", vec!["research".into()], 0.90, None, now)
+            .enqueue_goal(
+                "Root Goal",
+                "Investigate",
+                vec!["research".into()],
+                0.90,
+                None,
+                now,
+            )
             .unwrap();
 
         // Activate root.
@@ -826,10 +852,16 @@ mod tests {
         assert_eq!(b1.cooldown_until, Some(now + Duration::seconds(70)));
 
         // Still in backoff at now + 69s.
-        assert!(gen.next_ranked_goal(now + Duration::seconds(69)).unwrap().is_none());
+        assert!(gen
+            .next_ranked_goal(now + Duration::seconds(69))
+            .unwrap()
+            .is_none());
 
         // Re-activated at now + 70s.
-        let reactivated = gen.next_ranked_goal(now + Duration::seconds(70)).unwrap().unwrap();
+        let reactivated = gen
+            .next_ranked_goal(now + Duration::seconds(70))
+            .unwrap()
+            .unwrap();
         assert_eq!(reactivated.id, root.id);
 
         // 2nd Blocked -> retry_count=2 >= max_retries(2), depth=0 < max_subgoal_depth(1):
@@ -869,7 +901,10 @@ mod tests {
                 observed_at: now + Duration::seconds(90),
             })
             .unwrap();
-        let _ = gen.next_ranked_goal(now + Duration::seconds(200)).unwrap().unwrap();
+        let _ = gen
+            .next_ranked_goal(now + Duration::seconds(200))
+            .unwrap()
+            .unwrap();
         let sub_final = gen
             .apply_feedback(&GoalFeedback {
                 goal_id: sub.id,
@@ -883,7 +918,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(sub_final.state, GoalState::Abandoned);
-        assert!(gen.next_ranked_goal(now + Duration::seconds(500)).unwrap().is_none());
+        assert!(gen
+            .next_ranked_goal(now + Duration::seconds(500))
+            .unwrap()
+            .is_none());
         assert_eq!(gen.list_goals().unwrap().len(), 2);
     }
 
@@ -971,7 +1009,10 @@ mod tests {
             ..sig_before
         };
         let goals_after = reopened
-            .ingest_drive_signals(std::slice::from_ref(&sig_after), now + Duration::seconds(10))
+            .ingest_drive_signals(
+                std::slice::from_ref(&sig_after),
+                now + Duration::seconds(10),
+            )
             .unwrap();
         assert_eq!(goals_after.len(), 1);
         let priority_after = goals_after[0].priority_score;
@@ -1025,13 +1066,11 @@ mod tests {
         };
         let concern_gen = GoalGenerator::open_in_memory(GoalPolicy::default()).unwrap();
         let concern_goals = concern_gen
-            .ingest_drive_signals_with_affect(
-                &[explore_sig, verify_sig],
-                Some(&high_concern),
-                now,
-            )
+            .ingest_drive_signals_with_affect(&[explore_sig, verify_sig], Some(&high_concern), now)
             .unwrap();
-        assert!(concern_goals.iter().all(|g| (0.0..=1.0).contains(&g.priority_score)));
+        assert!(concern_goals
+            .iter()
+            .all(|g| (0.0..=1.0).contains(&g.priority_score)));
         let concern_top = concern_gen.next_ranked_goal(now).unwrap().unwrap();
         assert_eq!(concern_top.drive_id, Some(d_verify));
     }

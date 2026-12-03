@@ -73,7 +73,8 @@ async fn process_single_item(
     let is_user = turn.role.eq_ignore_ascii_case("user");
 
     if is_user {
-        if let Some((subject_key, extracted_content)) = extract_explicit_user_learning(&turn.content)
+        if let Some((subject_key, extracted_content)) =
+            extract_explicit_user_learning(&turn.content)
         {
             memory.write_sourced_record(
                 NewMemory {
@@ -99,7 +100,8 @@ async fn process_single_item(
             )?;
 
             // Supersede earlier claims on the same subject_key while preserving history.
-            let _ = memory.supersede_by_subject_key_excluding(&subject_key, Some(&idem_key), now)?;
+            let _ =
+                memory.supersede_by_subject_key_excluding(&subject_key, Some(&idem_key), now)?;
             return Ok(turn.seq);
         }
     }
@@ -245,7 +247,8 @@ mod tests {
     #[tokio::test]
     async fn learning_outbox_extracts_explicit_corrections_and_supersedes_prior_claims() {
         let sessions = SessionStore::open_in_memory().unwrap();
-        let memory = MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
+        let memory =
+            MemoryEngine::open_in_memory(Arc::new(LexicalHashEmbedder::default())).unwrap();
         let now = Utc::now();
 
         let session = sessions.create_session("Learning", false, now).unwrap();
@@ -266,13 +269,21 @@ mod tests {
         assert_eq!(processed2, 1);
 
         let active = memory
-            .list_by_subject_key("user.identity.preferred_name", AccessClass::PrivateUser, false)
+            .list_by_subject_key(
+                "user.identity.preferred_name",
+                AccessClass::PrivateUser,
+                false,
+            )
             .unwrap();
         assert_eq!(active.len(), 1);
         assert!(active[0].content.contains("David"));
 
         let all_with_history = memory
-            .list_by_subject_key("user.identity.preferred_name", AccessClass::PrivateUser, true)
+            .list_by_subject_key(
+                "user.identity.preferred_name",
+                AccessClass::PrivateUser,
+                true,
+            )
             .unwrap();
         assert_eq!(all_with_history.len(), 2);
 

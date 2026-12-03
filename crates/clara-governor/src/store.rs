@@ -357,8 +357,8 @@ impl GovernorStore {
             ],
         )?;
 
-        let rec =
-            Self::get_approval_locked(&tx, &id)?.ok_or_else(|| GovernorError::ApprovalNotFound(id))?;
+        let rec = Self::get_approval_locked(&tx, &id)?
+            .ok_or_else(|| GovernorError::ApprovalNotFound(id))?;
         tx.commit()?;
         Ok(rec)
     }
@@ -946,7 +946,9 @@ impl GovernorStore {
         let policy = Self::retention_policy_locked(&conn)?;
         let (used_bytes_24h, reserved_bytes_24h) = Self::quota_usage_24h_locked(&conn, now)?;
         let consumed = used_bytes_24h.saturating_add(reserved_bytes_24h);
-        let remaining_bytes_24h = policy.max_uncompressed_bytes_per_24h.saturating_sub(consumed);
+        let remaining_bytes_24h = policy
+            .max_uncompressed_bytes_per_24h
+            .saturating_sub(consumed);
         Ok(RetentionQuotaStatus {
             policy_version: policy.policy_version,
             enabled: policy.enabled,
@@ -1045,9 +1047,11 @@ impl GovernorStore {
                     item.record_id, item.store_kind
                 )));
             }
-            sum_bytes = sum_bytes.checked_add(item.uncompressed_bytes).ok_or_else(|| {
-                GovernorError::RetentionDenied("plan byte total overflow".to_string())
-            })?;
+            sum_bytes = sum_bytes
+                .checked_add(item.uncompressed_bytes)
+                .ok_or_else(|| {
+                    GovernorError::RetentionDenied("plan byte total overflow".to_string())
+                })?;
         }
 
         if sum_bytes != plan.total_uncompressed_bytes {
@@ -1085,7 +1089,9 @@ impl GovernorStore {
         let projected_24h = used_24h
             .checked_add(reserved_24h)
             .and_then(|v| v.checked_add(sum_bytes))
-            .ok_or_else(|| GovernorError::RetentionDenied("24h quota arithmetic overflow".to_string()))?;
+            .ok_or_else(|| {
+                GovernorError::RetentionDenied("24h quota arithmetic overflow".to_string())
+            })?;
         if projected_24h > policy.max_uncompressed_bytes_per_24h {
             return Err(GovernorError::RetentionDenied(format!(
                 "24h quota exceeded: used ({used_24h}) + reserved ({reserved_24h}) + requested ({sum_bytes}) = {projected_24h} > max ({})",
@@ -1093,14 +1099,8 @@ impl GovernorStore {
             )));
         }
 
-        let permit = Self::reserve_permit_locked(
-            &tx,
-            policy.policy_version,
-            plan,
-            sum_bytes,
-            false,
-            now,
-        )?;
+        let permit =
+            Self::reserve_permit_locked(&tx, policy.policy_version, plan, sum_bytes, false, now)?;
         tx.commit()?;
         Ok(permit)
     }
@@ -1140,9 +1140,11 @@ impl GovernorStore {
                     item.record_id
                 )));
             }
-            sum_bytes = sum_bytes.checked_add(item.uncompressed_bytes).ok_or_else(|| {
-                GovernorError::RetentionDenied("plan byte total overflow".to_string())
-            })?;
+            sum_bytes = sum_bytes
+                .checked_add(item.uncompressed_bytes)
+                .ok_or_else(|| {
+                    GovernorError::RetentionDenied("plan byte total overflow".to_string())
+                })?;
         }
 
         if sum_bytes != plan.total_uncompressed_bytes {
@@ -1185,14 +1187,8 @@ impl GovernorStore {
             }
         }
 
-        let permit = Self::reserve_permit_locked(
-            &tx,
-            policy.policy_version,
-            plan,
-            sum_bytes,
-            true,
-            now,
-        )?;
+        let permit =
+            Self::reserve_permit_locked(&tx, policy.policy_version, plan, sum_bytes, true, now)?;
         tx.commit()?;
         Ok(permit)
     }
@@ -1505,7 +1501,9 @@ impl GovernorStore {
             GovernorError::RetentionDenied("byte count exceeds SQLite integer range".to_string())
         })?;
         let pv_i64 = i64::try_from(policy_version).map_err(|_| {
-            GovernorError::RetentionDenied("policy_version exceeds SQLite integer range".to_string())
+            GovernorError::RetentionDenied(
+                "policy_version exceeds SQLite integer range".to_string(),
+            )
         })?;
         let now_str = now.to_rfc3339();
         tx.execute(

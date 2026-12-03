@@ -24,6 +24,7 @@ pub enum PermissionsSubTab {
 /// Live host RAM and GPU VRAM telemetry (in MiB).
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(clippy::struct_field_names)]
 pub struct ResourceTelemetry {
     pub ram_used_mib: Option<u64>,
     pub ram_available_mib: Option<u64>,

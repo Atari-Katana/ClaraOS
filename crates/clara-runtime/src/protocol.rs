@@ -3,7 +3,10 @@
 use chrono::{DateTime, Utc};
 use clara_conversation::{SessionRecord, TurnRecord};
 use clara_core::temporal::RecordId;
-use clara_core::{AffectiveState, ClaraConfig, EmotionLabel, EmotionTransition};
+use clara_core::{
+    AffectiveState, ClaraConfig, EmotionLabel, EmotionTransition, StatusGuardMetricsSnapshot,
+    StatusScope,
+};
 use clara_governor::{DeletionPlan, ExplicitUserGrant, RetentionPolicy, RetentionQuotaStatus};
 use clara_inference::VramBudgetSnapshot;
 use clara_memory::MemoryRecord;
@@ -13,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use crate::context::ContextSelectionTrace;
 
 /// Current wire protocol version.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// Bumped to 2 when the library listing/ingestion operation and payload variants
+/// were added. Clients must match this version exactly.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// High-level runtime health and autonomy status snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +49,17 @@ pub struct ContextStatusSnapshot {
     pub protected_count: usize,
     pub affective_state: AffectiveState,
     pub emotion_label: EmotionLabel,
+}
+
+/// Snapshot of the local Clara library directory and ingestion status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryStatusSnapshot {
+    pub library_dir: String,
+    pub files: Vec<String>,
+    pub ingested_files: usize,
+    pub skipped_files: usize,
+    pub chunks_created: usize,
+    pub warnings: Vec<String>,
 }
 
 /// Request envelope sent from a client to `RuntimeServer`.
@@ -151,6 +168,11 @@ pub enum RuntimeOp {
         program: String,
         args: Vec<String>,
     },
+    GetTruthGuardMetrics,
+    ListLibraryFiles,
+    IngestLibraryFiles {
+        source_paths: Vec<std::path::PathBuf>,
+    },
     Shutdown,
 }
 
@@ -242,6 +264,8 @@ pub enum RuntimePayload {
     },
     SandboxCapabilities(clara_sandbox::SandboxCapabilities),
     SandboxResult(clara_sandbox::SandboxOutput),
+    TruthGuardMetrics(StatusGuardMetricsSnapshot),
+    LibraryStatus(LibraryStatusSnapshot),
     ShuttingDown,
 }
 
@@ -298,5 +322,10 @@ pub enum RuntimeEvent {
     AffectiveStateChanged {
         state: AffectiveState,
         label: EmotionLabel,
+    },
+    OperationalStatus {
+        scope: StatusScope,
+        status_text: String,
+        verified: bool,
     },
 }

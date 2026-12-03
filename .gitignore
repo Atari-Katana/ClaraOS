@@ -17,3 +17,6 @@ models/
 
 .venv/
 __pycache__/
+
+# Personal library data (local documents, never committed)
+/library/

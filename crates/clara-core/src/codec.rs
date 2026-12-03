@@ -163,7 +163,8 @@ pub fn encode_bytes_with_policy(
     } else {
         let mut frame_info = FrameInfo::new();
         frame_info.content_checksum = true;
-        let mut encoder = FrameEncoder::with_frame_info(frame_info, Vec::with_capacity(bytes.len()));
+        let mut encoder =
+            FrameEncoder::with_frame_info(frame_info, Vec::with_capacity(bytes.len()));
         encoder
             .write_all(bytes)
             .map_err(|e| CodecError::Lz4Frame(e.to_string()))?;
@@ -279,8 +280,8 @@ pub fn decode_bytes(
         }
     }
 
-    let declared_payload =
-        usize::try_from(header.payload_len).map_err(|_| CodecError::CompressedTooLarge(header.payload_len))?;
+    let declared_payload = usize::try_from(header.payload_len)
+        .map_err(|_| CodecError::CompressedTooLarge(header.payload_len))?;
     let declared_uncompressed = usize::try_from(header.uncompressed_len)
         .map_err(|_| CodecError::UncompressedTooLarge(header.uncompressed_len))?;
 
@@ -422,7 +423,8 @@ mod tests {
             "ok": true
         });
         let (enc_j, _) = encode_json(&payload, id, 99).unwrap();
-        let (dec_j, hdr_j, _) = decode_json::<serde_json::Value>(&enc_j, Some(id), Some(99)).unwrap();
+        let (dec_j, hdr_j, _) =
+            decode_json::<serde_json::Value>(&enc_j, Some(id), Some(99)).unwrap();
         assert_eq!(dec_j, payload);
         assert_eq!(hdr_j.serialization, SerializationKind::Json);
     }

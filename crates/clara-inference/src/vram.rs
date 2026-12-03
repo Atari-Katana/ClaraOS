@@ -45,10 +45,7 @@ pub enum EvictionAction {
         freed_mib: u64,
     },
     /// Offload embedding model weights from GPU VRAM to host CPU.
-    OffloadToCpu {
-        id: String,
-        freed_mib: u64,
-    },
+    OffloadToCpu { id: String, freed_mib: u64 },
 }
 
 /// Result of evaluating whether a requested VRAM allocation fits in budget.
@@ -339,9 +336,8 @@ impl VramBudgetTracker {
         for action in &decision.evictions {
             handler.execute_eviction(action).await?;
             let evicted_id = match action {
-                EvictionAction::UnloadModel { id, .. } | EvictionAction::OffloadToCpu { id, .. } => {
-                    id.as_str()
-                }
+                EvictionAction::UnloadModel { id, .. }
+                | EvictionAction::OffloadToCpu { id, .. } => id.as_str(),
             };
             let _ = self.release(evicted_id)?;
         }
