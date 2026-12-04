@@ -508,10 +508,10 @@ async fn write_json_line<W: AsyncWriteExt + Unpin, T: serde::Serialize>(
     writer: &mut W,
     value: &T,
 ) -> Result<()> {
-    let json = serde_json::to_string(value)
+    let mut bytes = serde_json::to_vec(value)
         .map_err(|e| RuntimeError::Protocol(format!("JSON encode failed: {e}")))?;
-    writer.write_all(json.as_bytes()).await?;
-    writer.write_all(b"\n").await?;
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await?;
     writer.flush().await?;
     Ok(())
 }

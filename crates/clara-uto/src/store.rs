@@ -1155,30 +1155,33 @@ impl TemporalStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rid_str = routine_id.to_string();
         let mut created = Vec::new();
-        for (start, end) in windows {
-            let occ_meta = RecordMeta::new(routine_meta.ownership, Actor::System, Utc::now());
-            let occ = RoutineOccurrence {
-                meta: occ_meta,
-                routine_id,
-                scheduled_start: start,
-                scheduled_end: end,
-                skipped: false,
-            };
-            let inserted = tx.execute(
+        {
+            let mut ins_stmt = tx.prepare_cached(
                 "INSERT OR IGNORE INTO uto_routine_occurrences
                  (id, meta_json, routine_id, scheduled_start, scheduled_end, skipped)
                  VALUES (?1, ?2, ?3, ?4, ?5, 0)",
-                params![
+            )?;
+            for (start, end) in windows {
+                let occ_meta = RecordMeta::new(routine_meta.ownership, Actor::System, Utc::now());
+                let occ = RoutineOccurrence {
+                    meta: occ_meta,
+                    routine_id,
+                    scheduled_start: start,
+                    scheduled_end: end,
+                    skipped: false,
+                };
+                let inserted = ins_stmt.execute(params![
                     occ.meta.id.to_string(),
                     serde_json::to_string(&occ.meta)?,
-                    routine_id.to_string(),
+                    &rid_str,
                     start.to_rfc3339(),
                     end.to_rfc3339(),
-                ],
-            )?;
-            if inserted > 0 {
-                created.push(occ);
+                ])?;
+                if inserted > 0 {
+                    created.push(occ);
+                }
             }
         }
         tx.commit()?;
@@ -1230,19 +1233,20 @@ impl TemporalStore {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         drop(stmt);
 
-        let mut out = Vec::new();
-        for (id_s, target_s, trig_s) in rows {
-            tx.execute(
-                "UPDATE uto_reminders SET delivered = 1 WHERE id = ?1",
-                params![id_s],
-            )?;
-            out.push(Reminder {
-                id: RecordId(Uuid::parse_str(&id_s).unwrap_or_default()),
-                target_id: RecordId(Uuid::parse_str(&target_s).unwrap_or_default()),
-                trigger_at: DateTime::parse_from_rfc3339(&trig_s)
-                    .map_or(now, |d| d.with_timezone(&Utc)),
-                delivered: true,
-            });
+        let mut out = Vec::with_capacity(rows.len());
+        {
+            let mut upd_stmt =
+                tx.prepare_cached("UPDATE uto_reminders SET delivered = 1 WHERE id = ?1")?;
+            for (id_s, target_s, trig_s) in rows {
+                upd_stmt.execute(params![&id_s])?;
+                out.push(Reminder {
+                    id: RecordId(Uuid::parse_str(&id_s).unwrap_or_default()),
+                    target_id: RecordId(Uuid::parse_str(&target_s).unwrap_or_default()),
+                    trigger_at: DateTime::parse_from_rfc3339(&trig_s)
+                        .map_or(now, |d| d.with_timezone(&Utc)),
+                    delivered: true,
+                });
+            }
         }
         tx.commit()?;
         Ok(out)
@@ -1393,6 +1397,8 @@ fn has_path(conn: &Connection, start: RecordId, target: RecordId) -> Result<bool
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
     queue.push_back(start);
+    let mut stmt =
+        conn.prepare_cached("SELECT successor_id FROM uto_dependencies WHERE predecessor_id = ?1")?;
     while let Some(cur) = queue.pop_front() {
         if cur == target {
             return Ok(true);
@@ -1400,13 +1406,9 @@ fn has_path(conn: &Connection, start: RecordId, target: RecordId) -> Result<bool
         if !visited.insert(cur) {
             continue;
         }
-        let mut stmt =
-            conn.prepare("SELECT successor_id FROM uto_dependencies WHERE predecessor_id = ?1")?;
-        let nexts: Vec<String> = stmt
-            .query_map(params![cur.to_string()], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for s in nexts {
-            if let Ok(u) = Uuid::parse_str(&s) {
+        let rows = stmt.query_map(params![cur.to_string()], |r| r.get::<_, String>(0))?;
+        for s in rows {
+            if let Ok(u) = Uuid::parse_str(&s?) {
                 queue.push_back(RecordId(u));
             }
         }

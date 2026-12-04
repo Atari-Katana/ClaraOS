@@ -279,11 +279,8 @@ impl EventLog {
     }
 
     fn since(&self, since_seq: u64) -> Vec<RuntimeEventEnvelope> {
-        self.ring
-            .iter()
-            .filter(|e| e.seq > since_seq)
-            .cloned()
-            .collect()
+        let idx = self.ring.partition_point(|e| e.seq <= since_seq);
+        self.ring.iter().skip(idx).cloned().collect()
     }
 
     fn latest_seq(&self) -> u64 {
@@ -1221,7 +1218,9 @@ impl ClaraRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             log.push(event)
         };
-        let _ = self.event_tx.send(env.clone());
+        if self.event_tx.receiver_count() > 0 {
+            let _ = self.event_tx.send(env.clone());
+        }
         env
     }
 
@@ -1245,12 +1244,7 @@ impl ClaraRuntime {
     pub fn status(&self) -> Result<RuntimeStatus> {
         let autonomy_enabled = self.governor.control_state()? == AutonomyControlState::Enabled;
         let emergency_stopped = self.supervisor.store().is_emergency_stopped()?;
-        let active_projects = self
-            .projects
-            .list_projects()?
-            .into_iter()
-            .filter(|p| p.status == ProjectStatus::Active)
-            .count();
+        let active_projects = self.projects.count_active_projects()?;
         let latest_event_seq = {
             let log = self
                 .events

@@ -1226,7 +1226,7 @@ impl ProjectManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let base_rows = {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, title, goal, status, token_budget, tokens_spent,
                         motivation, self_selected, next_action, completion_criterion,
                         evidence_refs_json, approval_ids_json
@@ -1253,6 +1253,13 @@ impl ProjectManager {
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
 
+        let mut t_stmt = conn.prepare_cached(
+            "SELECT task_id FROM project_task_nodes WHERE project_id = ?1 ORDER BY ordinal ASC LIMIT 1000",
+        )?;
+        let mut a_stmt = conn.prepare_cached(
+            "SELECT path FROM project_artifacts WHERE project_id = ?1 ORDER BY id ASC LIMIT 1000",
+        )?;
+
         let mut projects = Vec::with_capacity(base_rows.len());
         for (
             id_s,
@@ -1273,11 +1280,8 @@ impl ProjectManager {
             let status = ProjectStatus::from_db_str(&status_s).unwrap_or(ProjectStatus::Active);
 
             let task_ids = {
-                let mut t_stmt = conn.prepare(
-                    "SELECT task_id FROM project_task_nodes WHERE project_id = ?1 ORDER BY ordinal ASC LIMIT 1000",
-                )?;
                 let t_rows = t_stmt
-                    .query_map(params![id_s], |r| r.get::<_, String>(0))?
+                    .query_map(params![&id_s], |r| r.get::<_, String>(0))?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 t_rows
                     .into_iter()
@@ -1286,11 +1290,8 @@ impl ProjectManager {
             };
 
             let artifact_paths = {
-                let mut a_stmt = conn.prepare(
-                    "SELECT path FROM project_artifacts WHERE project_id = ?1 ORDER BY id ASC LIMIT 1000",
-                )?;
                 let a_rows = a_stmt
-                    .query_map(params![id_s], |r| r.get::<_, String>(0))?
+                    .query_map(params![&id_s], |r| r.get::<_, String>(0))?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 a_rows.into_iter().map(PathBuf::from).collect()
             };
@@ -1317,10 +1318,91 @@ impl ProjectManager {
 
     /// Fetch a single managed project by ID.
     pub fn get_project(&self, project_id: RecordId) -> Result<ManagedProject> {
-        self.list_projects()?
-            .into_iter()
-            .find(|p| p.id == project_id)
-            .ok_or_else(|| ProjectError::NotFound(project_id.to_string()))
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id_s = project_id.to_string();
+        let mut stmt = conn.prepare_cached(
+            "SELECT title, goal, status, token_budget, tokens_spent,
+                    motivation, self_selected, next_action, completion_criterion,
+                    evidence_refs_json, approval_ids_json
+             FROM managed_projects
+             WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![&id_s], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, u64>(3)?,
+                    r.get::<_, u64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i32>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, String>(10)?,
+                ))
+            })
+            .optional()?
+            .ok_or_else(|| ProjectError::NotFound(id_s.clone()))?;
+
+        let (
+            title,
+            goal,
+            status_s,
+            token_budget,
+            tokens_spent,
+            motivation,
+            self_selected_i,
+            next_action,
+            completion_criterion,
+            evidence_json,
+            approval_json,
+        ) = row;
+        let status = ProjectStatus::from_db_str(&status_s).unwrap_or(ProjectStatus::Active);
+
+        let task_ids = {
+            let mut t_stmt = conn.prepare_cached(
+                "SELECT task_id FROM project_task_nodes WHERE project_id = ?1 ORDER BY ordinal ASC LIMIT 1000",
+            )?;
+            let t_rows = t_stmt
+                .query_map(params![&id_s], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            t_rows
+                .into_iter()
+                .filter_map(|s| uuid::Uuid::parse_str(&s).ok().map(RecordId))
+                .collect()
+        };
+
+        let artifact_paths = {
+            let mut a_stmt = conn.prepare_cached(
+                "SELECT path FROM project_artifacts WHERE project_id = ?1 ORDER BY id ASC LIMIT 1000",
+            )?;
+            let a_rows = a_stmt
+                .query_map(params![&id_s], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            a_rows.into_iter().map(PathBuf::from).collect()
+        };
+
+        Ok(ManagedProject {
+            id: project_id,
+            title,
+            goal,
+            status,
+            token_budget,
+            tokens_spent,
+            task_ids,
+            artifact_paths,
+            motivation,
+            self_selected: self_selected_i != 0,
+            next_action,
+            completion_criterion,
+            evidence_refs: serde_json::from_str(&evidence_json).unwrap_or_default(),
+            approval_ids: serde_json::from_str(&approval_json).unwrap_or_default(),
+        })
     }
 
     /// Count currently active managed projects.

@@ -1440,7 +1440,9 @@ impl ClaraGpuiApp {
         }
 
         let copy_id = msg.id;
-        let copy_text = msg.content.clone();
+        // One real copy per render; SharedString clones below are refcount bumps.
+        let content_shared = SharedString::from(msg.content.clone());
+        let copy_text: SharedString = content_shared.clone();
         let copy_label = if self.last_copy_id == Some(copy_id) {
             "Copied"
         } else {
@@ -1484,17 +1486,19 @@ impl ClaraGpuiApp {
                     .label(copy_label)
                     .ghost()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        // Clipboard API needs an owned String; this only copies on click.
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.to_string()));
                         this.last_copy_id = Some(copy_id);
                         cx.notify();
                     })),
             );
 
-        let body_text = if msg.content.is_empty() && msg.status == MessageStatus::Streaming {
-            "…".to_string()
-        } else {
-            msg.content.clone()
-        };
+        let body_text: SharedString =
+            if msg.content.is_empty() && msg.status == MessageStatus::Streaming {
+                "…".into()
+            } else {
+                content_shared
+            };
 
         let body = div()
             .text_size(px(self.ui_prefs.font_size_px))
@@ -1698,7 +1702,9 @@ impl ClaraGpuiApp {
 
     fn render_transcript_column(&self, p: ClaraPalette, cx: &mut Context<Self>) -> gpui::Div {
         let hidden_count = self.conversation.hidden_message_count();
-        let visible = self.conversation.visible_messages().to_vec();
+        // Borrow the render window directly; cloning the full transcript per frame
+        // would copy every message's content String on each redraw.
+        let visible = self.conversation.visible_messages();
 
         let mut transcript_col = div().flex().flex_col().gap_4().p_5().w_full();
         if hidden_count > 0 {
@@ -1756,7 +1762,7 @@ impl ClaraGpuiApp {
                     ),
             );
         } else {
-            for msg in &visible {
+            for msg in visible {
                 transcript_col = transcript_col.child(self.render_message_bubble(msg, p, cx));
             }
         }
@@ -4771,14 +4777,22 @@ impl Render for ClaraGpuiApp {
 }
 
 fn is_connection_failure(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    lower.contains("connect")
-        || lower.contains("timeout")
-        || lower.contains("timed out")
-        || lower.contains("unreachable")
-        || lower.contains("refused")
-        || lower.contains("broken pipe")
-        || lower.contains("reset by peer")
-        || lower.contains("transport")
-        || lower.contains("http")
+    const NEEDLES: [&str; 9] = [
+        "connect",
+        "timeout",
+        "timed out",
+        "unreachable",
+        "refused",
+        "broken pipe",
+        "reset by peer",
+        "transport",
+        "http",
+    ];
+    let bytes = error.as_bytes();
+    NEEDLES.iter().any(|needle| {
+        let needle_bytes = needle.as_bytes();
+        bytes
+            .windows(needle_bytes.len())
+            .any(|window| window.eq_ignore_ascii_case(needle_bytes))
+    })
 }

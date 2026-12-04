@@ -82,10 +82,13 @@ fn is_abbreviation(prefix: &str) -> bool {
     if honorifics.iter().any(|h| prefix.ends_with(h)) {
         return true;
     }
-    let lower = prefix.to_ascii_lowercase();
-    ["e.g.", "i.e.", "vs.", "v1."]
-        .iter()
-        .any(|abbr| lower.ends_with(abbr))
+    ["e.g.", "i.e.", "vs.", "v1."].iter().any(|abbr| {
+        prefix
+            .len()
+            .checked_sub(abbr.len())
+            .and_then(|start| prefix.get(start..))
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(abbr))
+    })
 }
 
 #[cfg(test)]

@@ -408,11 +408,11 @@ impl CuriosityEngine {
                 rows.collect::<std::result::Result<Vec<String>, _>>()?
             };
             let now_s = now.to_rfc3339();
+            let mut upd_stmt = tx.prepare_cached(
+                "UPDATE curiosity_interests SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            )?;
             for id in candidate_ids {
-                tx.execute(
-                    "UPDATE curiosity_interests SET status = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![InterestStatus::Active.as_str(), now_s, id],
-                )?;
+                upd_stmt.execute(params![InterestStatus::Active.as_str(), &now_s, id])?;
             }
         }
         tx.commit()?;
@@ -556,7 +556,26 @@ impl CuriosityEngine {
 
     /// Compute longitudinal Stage 7 curiosity metrics.
     pub fn metrics(&self) -> Result<CuriosityMetrics> {
-        let all = self.list_all()?;
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare_cached(
+            "SELECT status, domain_tags_json, investigation_steps, verified_findings, tokens_spent
+             FROM curiosity_interests
+             LIMIT 500",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u32>(2)?,
+                r.get::<_, u32>(3)?,
+                r.get::<_, u64>(4)?,
+            ))
+        })?;
+
+        let mut distinct_interests = 0usize;
         let mut domains = HashSet::new();
         let mut active = 0usize;
         let mut abandoned = 0usize;
@@ -564,18 +583,22 @@ impl CuriosityEngine {
         let mut findings = 0u32;
         let mut tokens = 0u64;
 
-        for r in &all {
-            if r.status == InterestStatus::Active {
+        for row in rows {
+            let (status_s, tags_json, inv_steps, ver_findings, tok_spent) = row?;
+            distinct_interests += 1;
+            if status_s == InterestStatus::Active.as_str() {
                 active += 1;
-            } else if r.status == InterestStatus::Abandoned {
+            } else if status_s == InterestStatus::Abandoned.as_str() {
                 abandoned += 1;
             }
-            for d in &r.domain_tags {
-                domains.insert(d.clone());
+            if let Ok(tags) = serde_json::from_str::<Vec<String>>(&tags_json) {
+                for d in tags {
+                    domains.insert(d);
+                }
             }
-            steps = steps.saturating_add(r.investigation_steps);
-            findings = findings.saturating_add(r.verified_findings);
-            tokens = tokens.saturating_add(r.tokens_spent);
+            steps = steps.saturating_add(inv_steps);
+            findings = findings.saturating_add(ver_findings);
+            tokens = tokens.saturating_add(tok_spent);
         }
 
         #[allow(clippy::cast_precision_loss)]
@@ -586,7 +609,7 @@ impl CuriosityEngine {
         };
 
         Ok(CuriosityMetrics {
-            distinct_interests: all.len(),
+            distinct_interests,
             active_interests: active,
             abandoned_interests: abandoned,
             distinct_domains: domains.len(),
@@ -620,24 +643,6 @@ impl CuriosityEngine {
              LIMIT 500",
         )?;
         let rows = stmt.query_map(params![status.as_str()], row_to_interest)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(CuriosityError::from)
-    }
-
-    fn list_all(&self) -> Result<Vec<InterestRecord>> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = conn.prepare(
-            "SELECT id, title, rationale, domain_tags_json, novelty_score, relevance_score,
-                    status, investigation_steps, consecutive_stalls, verified_findings,
-                    tokens_spent, created_at, updated_at, last_explored_at
-             FROM curiosity_interests
-             ORDER BY updated_at DESC, created_at DESC
-             LIMIT 500",
-        )?;
-        let rows = stmt.query_map([], row_to_interest)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(CuriosityError::from)
     }

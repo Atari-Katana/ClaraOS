@@ -147,10 +147,10 @@ impl RuntimeClient {
 
         let seq = self.req_seq.fetch_add(1, Ordering::Relaxed);
         let req = IpcRequest::new(format!("ipc-{seq}"), op);
-        let line = serde_json::to_string(&req)
+        let mut bytes = serde_json::to_vec(&req)
             .map_err(|e| RuntimeError::Protocol(format!("JSON encode failed: {e}")))?;
-        write_half.write_all(line.as_bytes()).await?;
-        write_half.write_all(b"\n").await?;
+        bytes.push(b'\n');
+        write_half.write_all(&bytes).await?;
         write_half.flush().await?;
 
         let mut reader = BufReader::new(read_half);
@@ -184,10 +184,10 @@ impl RuntimeClient {
             format!("sub-{seq}"),
             RuntimeOp::SubscribeEvents { since_seq },
         );
-        let line = serde_json::to_string(&req)
+        let mut bytes = serde_json::to_vec(&req)
             .map_err(|e| RuntimeError::Protocol(format!("JSON encode failed: {e}")))?;
-        write_half.write_all(line.as_bytes()).await?;
-        write_half.write_all(b"\n").await?;
+        bytes.push(b'\n');
+        write_half.write_all(&bytes).await?;
         write_half.flush().await?;
 
         Ok(EventSubscription {

@@ -316,15 +316,15 @@ impl LibraryAutoChecker {
 
         let norm = normalize_text(trimmed);
         let norm_hash = sha256_hex(norm.as_bytes());
+        let chunks = chunk_document(trimmed, MAX_CHUNK_CHARS);
 
         // Check against existing information already stored in MemoryEngine.
-        if !is_update && is_already_in_memory(memory, trimmed, now)? {
+        if !is_update && is_already_in_memory(memory, &chunks, now)? {
             self.record_file(&path, &content_hash, &norm_hash, 0, next_seq, now)?;
             report.skipped_duplicate_in_memory += 1;
             return Ok(());
         }
 
-        let chunks = chunk_document(trimmed, MAX_CHUNK_CHARS);
         let committed = Self::commit_document_chunks(
             memory,
             &path,
@@ -444,15 +444,10 @@ fn has_active_memory_record(
     trimmed_text: &str,
     subject_key: &str,
 ) -> Result<bool> {
-    let chunks = chunk_document(trimmed_text, MAX_CHUNK_CHARS);
-    let Some(first_chunk) = chunks.first() else {
+    if trimmed_text.is_empty() {
         return Ok(true);
-    };
-    let query_slice: String = first_chunk.chars().take(400).collect();
-    let hits = memory.search_semantic(&query_slice, 8, AccessClass::Internal, false, None)?;
-    Ok(hits
-        .iter()
-        .any(|hit| hit.record.subject_key.as_deref() == Some(subject_key)))
+    }
+    memory.has_active_subject_key(subject_key, AccessClass::Internal)
 }
 
 fn read_bounded_file(path: &Path, rel: &str, report: &mut LibraryCheckReport) -> Option<Vec<u8>> {
@@ -479,14 +474,17 @@ fn read_bounded_file(path: &Path, rel: &str, report: &mut LibraryCheckReport) ->
     }
 }
 
-fn is_already_in_memory(memory: &MemoryEngine, raw_text: &str, now: DateTime<Utc>) -> Result<bool> {
-    let chunks = chunk_document(raw_text, MAX_CHUNK_CHARS);
+fn is_already_in_memory(
+    memory: &MemoryEngine,
+    chunks: &[String],
+    now: DateTime<Utc>,
+) -> Result<bool> {
     if chunks.is_empty() {
         return Ok(false);
     }
 
     for chunk in chunks {
-        let chunk_norm = normalize_text(&chunk);
+        let chunk_norm = normalize_text(chunk);
         let query_slice: String = chunk.chars().take(400).collect();
         let hits =
             memory.search_semantic(&query_slice, 8, AccessClass::Internal, false, Some(now))?;
@@ -512,10 +510,16 @@ fn strip_library_prefix(content: &str) -> &str {
 }
 
 fn normalize_text(s: &str) -> String {
-    s.split_whitespace()
-        .map(str::to_ascii_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in word.chars() {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
 }
 
 fn chunk_document(text: &str, max_chars: usize) -> Vec<String> {
@@ -532,14 +536,12 @@ fn chunk_document(text: &str, max_chars: usize) -> Vec<String> {
         }
         let p_chars = p.chars().count();
         if !current.is_empty() && current_chars + p_chars + 2 > max_chars {
-            chunks.push(current.clone());
-            current.clear();
+            chunks.push(std::mem::take(&mut current));
             current_chars = 0;
         }
         if p_chars > max_chars {
             if !current.is_empty() {
-                chunks.push(current.clone());
-                current.clear();
+                chunks.push(std::mem::take(&mut current));
                 current_chars = 0;
             }
             let mut buf = String::new();
@@ -548,16 +550,14 @@ fn chunk_document(text: &str, max_chars: usize) -> Vec<String> {
                 let word_chars = word.chars().count();
                 if word_chars > max_chars {
                     if !buf.is_empty() {
-                        chunks.push(buf.clone());
-                        buf.clear();
+                        chunks.push(std::mem::take(&mut buf));
                         buf_chars = 0;
                     }
                     let mut piece = String::new();
                     let mut piece_chars = 0usize;
                     for ch in word.chars() {
                         if piece_chars >= max_chars {
-                            chunks.push(piece.clone());
-                            piece.clear();
+                            chunks.push(std::mem::take(&mut piece));
                             piece_chars = 0;
                         }
                         piece.push(ch);
@@ -570,8 +570,7 @@ fn chunk_document(text: &str, max_chars: usize) -> Vec<String> {
                     continue;
                 }
                 if !buf.is_empty() && buf_chars + word_chars + 1 > max_chars {
-                    chunks.push(buf.clone());
-                    buf.clear();
+                    chunks.push(std::mem::take(&mut buf));
                     buf_chars = 0;
                 }
                 if !buf.is_empty() {
@@ -612,7 +611,6 @@ fn collect_supported_files_inner(dir: &Path, out: &mut Vec<PathBuf>, depth: usiz
         path: dir.display().to_string(),
         source,
     })?;
-    let exts: BTreeSet<&str> = SUPPORTED_EXTENSIONS.iter().copied().collect();
 
     for entry in entries {
         if out.len() >= MAX_LIBRARY_FILES {
@@ -635,11 +633,12 @@ fn collect_supported_files_inner(dir: &Path, out: &mut Vec<PathBuf>, depth: usiz
         if ft.is_dir() {
             collect_supported_files_inner(&path, out, depth + 1)?;
         } else if ft.is_file() {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase);
-            if ext.as_deref().is_some_and(|e| exts.contains(e)) {
+            let is_supported = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                SUPPORTED_EXTENSIONS
+                    .iter()
+                    .any(|ext| e.eq_ignore_ascii_case(ext))
+            });
+            if is_supported {
                 out.push(path);
             }
         }

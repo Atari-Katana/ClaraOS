@@ -90,8 +90,11 @@ impl BureauStore {
             );",
         )?;
 
-        Self::ensure_column(&conn, "bureau_tasks", "project_id", "TEXT")?;
-        Self::ensure_column(&conn, "bureau_tasks", "error", "TEXT")?;
+        Self::ensure_columns(
+            &conn,
+            "bureau_tasks",
+            &[("project_id", "TEXT"), ("error", "TEXT")],
+        )?;
 
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_bureau_tasks_lifecycle ON bureau_tasks(lifecycle);
@@ -105,16 +108,18 @@ impl BureauStore {
         })
     }
 
-    fn ensure_column(conn: &Connection, table: &str, column: &str, col_type: &str) -> Result<()> {
+    fn ensure_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
         let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-        let exists = stmt
+        let existing: Vec<String> = stmt
             .query_map([], |r| r.get::<_, String>(1))?
             .filter_map(std::result::Result::ok)
-            .any(|name| name == column);
-        if !exists {
-            conn.execute_batch(&format!(
-                "ALTER TABLE {table} ADD COLUMN {column} {col_type};"
-            ))?;
+            .collect();
+        for &(column, col_type) in columns {
+            if !existing.iter().any(|name| name == column) {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} {col_type};"
+                ))?;
+            }
         }
         Ok(())
     }

@@ -341,14 +341,54 @@ struct LlamaSlotRaw {
     id_task: Option<i64>,
 }
 
+#[derive(Serialize)]
+struct ApplyTemplateRequest<'a> {
+    messages: &'a [ChatMessage],
+}
+
 #[derive(Deserialize)]
 struct ApplyTemplateResponse {
     prompt: String,
 }
 
+#[derive(Serialize)]
+struct TokenizeRequest<'a> {
+    content: &'a str,
+    add_special: bool,
+}
+
 #[derive(Deserialize)]
 struct TokenizeResponse {
-    tokens: Vec<serde_json::Value>,
+    #[serde(deserialize_with = "deserialize_token_count")]
+    tokens: usize,
+}
+
+fn deserialize_token_count<'de, D>(deserializer: D) -> std::result::Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct CountSeqVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for CountSeqVisitor {
+        type Value = usize;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON array of token IDs")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut count = 0usize;
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                count += 1;
+            }
+            Ok(count)
+        }
+    }
+
+    deserializer.deserialize_seq(CountSeqVisitor)
 }
 
 /// Primary `llama.cpp` (`llama-server`) inference backend.
@@ -673,7 +713,7 @@ impl LlamaCppBackend {
         let apply_req = self
             .http
             .post(format!("{base}/apply-template"))
-            .json(&serde_json::json!({ "messages": messages }))
+            .json(&ApplyTemplateRequest { messages })
             .send();
         let apply_resp = tokio::time::timeout_at(deadline, apply_req)
             .await
@@ -687,10 +727,10 @@ impl LlamaCppBackend {
             let tok_req = self
                 .http
                 .post(format!("{base}/tokenize"))
-                .json(&serde_json::json!({
-                    "content": templated.prompt,
-                    "add_special": false,
-                }))
+                .json(&TokenizeRequest {
+                    content: &templated.prompt,
+                    add_special: false,
+                })
                 .send();
             let tok_resp = tokio::time::timeout_at(deadline, tok_req)
                 .await
@@ -710,7 +750,7 @@ impl LlamaCppBackend {
                 .await
                 .map_err(|_| InferenceError::Timeout(timeout_ms))??;
             return Ok(ChatTokenCount {
-                prompt_tokens: tokenized.tokens.len(),
+                prompt_tokens: tokenized.tokens,
                 max_context_tokens: max_ctx,
             });
         }
@@ -963,7 +1003,7 @@ impl LlamaCppBackend {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(4096);
         let mut state = StreamState::default();
         'stream: loop {
             let next_bytes = await_with_cancel_and_timeout(
@@ -982,8 +1022,8 @@ impl LlamaCppBackend {
 
             let Some(chunk_res) = next_bytes else {
                 if !buf.is_empty() {
-                    let line = String::from_utf8_lossy(&buf).trim().to_string();
-                    let _ = process_sse_line(&line, started, &mut state, &mut on_delta);
+                    let line = String::from_utf8_lossy(&buf);
+                    let _ = process_sse_line(line.trim(), started, &mut state, &mut on_delta);
                     check_stream_limit(state.full_text.len(), MAX_STREAM_TEXT_BYTES)?;
                 }
                 break 'stream;
@@ -1199,21 +1239,37 @@ fn drain_sse_lines<F>(
 where
     F: FnMut(&TokenDelta),
 {
-    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-        let line = String::from_utf8_lossy(&buf[..pos]).trim().to_string();
-        buf.drain(..=pos);
-        let done = process_sse_line(&line, started, state, on_delta);
-        check_stream_limit(state.full_text.len(), MAX_STREAM_TEXT_BYTES)?;
-        if done {
-            return Ok(true);
+    let mut start = 0usize;
+    let mut done = false;
+    while let Some(rel_pos) = buf[start..].iter().position(|&b| b == b'\n') {
+        let end = start + rel_pos;
+        let raw_line = &buf[start..end];
+        start = end + 1;
+        let line = String::from_utf8_lossy(raw_line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line_done = process_sse_line(trimmed, started, state, on_delta);
+        if let Err(err) = check_stream_limit(state.full_text.len(), MAX_STREAM_TEXT_BYTES) {
+            buf.drain(..start);
+            return Err(err);
+        }
+        if line_done {
+            done = true;
+            break;
         }
     }
-    Ok(false)
+    if start > 0 {
+        buf.drain(..start);
+    }
+    Ok(done)
 }
 
 fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
+        .tcp_nodelay(true)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }

@@ -267,10 +267,21 @@ impl Default for SettingRegistry {
 }
 
 impl SettingRegistry {
+    /// Shared canonical setting registry initialized once per process.
+    #[must_use]
+    pub fn global() -> &'static Self {
+        static GLOBAL: std::sync::OnceLock<SettingRegistry> = std::sync::OnceLock::new();
+        GLOBAL.get_or_init(Self::build_canonical)
+    }
+
     /// Build the canonical registry covering every tunable setting in Clara OS.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn new() -> Self {
+        Self::global().clone()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_canonical() -> Self {
         let mut settings = BTreeMap::new();
         let mut add = |key: &str,
                        subsystem: &str,
@@ -726,11 +737,10 @@ impl TunableSnapshot {
         sandbox: &SandboxPolicy,
         sampling: &SamplingDefaults,
     ) -> Self {
-        let registry = SettingRegistry::new();
-        let mut values: BTreeMap<String, SettingValue> = registry
-            .list()
-            .into_iter()
-            .map(|s| (s.key.clone(), s.default_value.clone()))
+        let mut values: BTreeMap<String, SettingValue> = SettingRegistry::global()
+            .settings
+            .iter()
+            .map(|(k, s)| (k.clone(), s.default_value.clone()))
             .collect();
 
         // InferenceConfig

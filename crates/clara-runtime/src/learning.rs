@@ -153,24 +153,12 @@ fn find_source_turn(sessions: &SessionStore, item: &OutboxItem) -> Result<Option
     let Ok(session_id) = RecordId::from_str(sid_str) else {
         return Ok(None);
     };
-
-    let mut before_seq: Option<u64> = None;
-    loop {
-        let page = sessions.list_turns_page(session_id, before_seq, 64)?;
-        if page.is_empty() {
-            return Ok(None);
+    if let Some(turn) = sessions.get_turn_by_id(&item.source_id)? {
+        if turn.session_id == session_id {
+            return Ok(Some(turn));
         }
-        for turn in &page {
-            if turn.id.to_string() == item.source_id {
-                return Ok(Some(turn.clone()));
-            }
-        }
-        let oldest_seq = page.first().map(|t| t.seq);
-        if oldest_seq == before_seq || oldest_seq == Some(0) {
-            return Ok(None);
-        }
-        before_seq = oldest_seq;
     }
+    Ok(None)
 }
 
 /// Deterministic structured extraction for explicit user corrections and preferences.

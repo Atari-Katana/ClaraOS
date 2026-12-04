@@ -295,9 +295,13 @@ impl MemoryEngine {
     }
 
     fn hydrate_graph_in_conn(conn: &Connection, graph: &mut MemoryGraph) -> Result<()> {
-        let records = list_all_records_in_conn(conn)?;
-        for rec in &records {
-            graph.ensure_node(rec.id);
+        let mut node_stmt = conn.prepare("SELECT id FROM memory_records")?;
+        let node_ids = node_stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for id_res in node_ids {
+            let id_str = id_res?;
+            if let Ok(uuid) = Uuid::parse_str(&id_str) {
+                graph.ensure_node(RecordId(uuid));
+            }
         }
 
         let mut edge_stmt = conn.prepare("SELECT from_id, to_id, kind FROM memory_edges")?;
@@ -1727,10 +1731,13 @@ impl MemoryEngine {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for chunk in raw_matches.chunks(500) {
-                let placeholders = (1..=chunk.len())
-                    .map(|i| format!("?{i}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let mut placeholders = String::with_capacity(chunk.len() * 3);
+                for i in 0..chunk.len() {
+                    if i > 0 {
+                        placeholders.push_str(", ");
+                    }
+                    placeholders.push('?');
+                }
                 let sql = format!(
                     "SELECT {RECORD_SELECT_MR_COLS}, vm.vector_key
                      FROM vector_mappings vm
@@ -1758,32 +1765,35 @@ impl MemoryEngine {
             .graph
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut hits = Vec::new();
+        let mut hits = Vec::with_capacity(limit.min(raw_matches.len()));
         for &(vkey, score) in raw_matches {
-            let Some(rec) = records_by_vkey.get(&vkey).cloned() else {
+            let Some(rec_ref) = records_by_vkey.get(&vkey) else {
                 continue;
             };
-            if rec.tombstoned_at.is_some() {
+            if rec_ref.tombstoned_at.is_some() {
                 continue;
             }
-            if rec.access_class > max_access {
+            if rec_ref.access_class > max_access {
                 continue;
             }
             if !include_superseded
                 && matches!(
-                    rec.verification_status,
+                    rec_ref.verification_status,
                     VerificationStatus::Superseded | VerificationStatus::Retracted
                 )
             {
                 continue;
             }
             if (at_time.is_some() || !include_superseded)
-                && (rec.valid_from.is_some_and(|vf| effective_time < vf)
-                    || rec.valid_until.is_some_and(|vu| effective_time > vu))
+                && (rec_ref.valid_from.is_some_and(|vf| effective_time < vf)
+                    || rec_ref.valid_until.is_some_and(|vu| effective_time > vu))
             {
                 continue;
             }
 
+            let Some(rec) = records_by_vkey.remove(&vkey) else {
+                continue;
+            };
             let neighbors = graph.neighbors_within_hops(rec.id, 1);
             hits.push(MemorySearchHit {
                 record: rec,
@@ -1815,23 +1825,23 @@ impl MemoryEngine {
         let new_ver = self.embedder.version().to_string();
 
         let mut count = 0usize;
-        for rec in &records {
-            let vkey: Option<i64> = tx
-                .query_row(
-                    "SELECT vector_key FROM vector_mappings WHERE memory_id = ?1",
-                    params![rec.id.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(vk) = vkey {
-                let emb = self.embedder.embed(&rec.content)?;
-                #[allow(clippy::cast_sign_loss)]
-                new_index.upsert(vk as u64, &emb)?;
-                tx.execute(
-                    "UPDATE memory_records SET embedding_version = ?1 WHERE id = ?2",
-                    params![new_ver, rec.id.to_string()],
-                )?;
-                count += 1;
+        {
+            let mut sel_stmt =
+                tx.prepare_cached("SELECT vector_key FROM vector_mappings WHERE memory_id = ?1")?;
+            let mut upd_stmt = tx
+                .prepare_cached("UPDATE memory_records SET embedding_version = ?1 WHERE id = ?2")?;
+            for rec in &records {
+                let id_str = rec.id.to_string();
+                let vkey: Option<i64> = sel_stmt
+                    .query_row(params![&id_str], |r| r.get(0))
+                    .optional()?;
+                if let Some(vk) = vkey {
+                    let emb = self.embedder.embed(&rec.content)?;
+                    #[allow(clippy::cast_sign_loss)]
+                    new_index.upsert(vk as u64, &emb)?;
+                    upd_stmt.execute(params![&new_ver, &id_str])?;
+                    count += 1;
+                }
             }
         }
         tx.commit()?;
@@ -2049,6 +2059,36 @@ impl MemoryEngine {
             collect_recent_rows(mapped, max_access, effective_time, limit)?
         };
         Ok(rows)
+    }
+
+    /// Fast indexed check for whether at least one active (non-tombstoned, non-superseded)
+    /// record exists for `subject_key` at or below `max_access`.
+    pub fn has_active_subject_key(
+        &self,
+        subject_key: &str,
+        max_access: AccessClass,
+    ) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare_cached(
+            "SELECT access_class
+             FROM memory_records
+             WHERE subject_key = ?1
+               AND tombstoned_at IS NULL
+               AND verification_status NOT IN ('superseded', 'retracted')",
+        )?;
+        let rows = stmt.query_map(params![subject_key], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let raw = row?;
+            if let Some(ac) = AccessClass::from_db_str(&raw) {
+                if ac <= max_access {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// List memory records matching `subject_key`, ordered by `observed_at DESC`,

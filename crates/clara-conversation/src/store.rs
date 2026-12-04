@@ -445,6 +445,23 @@ impl SessionStore {
         Ok(Some((session, turns)))
     }
 
+    /// Fetch a non-tombstoned turn by its primary-key `id`.
+    pub fn get_turn_by_id(&self, turn_id: &str) -> Result<Option<TurnRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sql = format!(
+            "SELECT {TURN_SELECT_COLS}
+             FROM conversation_turns
+             WHERE id = ?1 AND tombstoned_at IS NULL"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        stmt.query_row(params![turn_id], row_to_turn)
+            .optional()
+            .map_err(Into::into)
+    }
+
     /// List turns for a session ordered by `seq ASC`.
     pub fn list_turns(
         &self,
@@ -500,7 +517,7 @@ impl SessionStore {
                  LIMIT ?2"
             )
         };
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let mut rows = if let Some(seq) = before_seq {
             stmt.query_map(
                 params![session_id.to_string(), u64_to_i64(seq), limit_i64],
@@ -1084,16 +1101,18 @@ impl SessionStore {
             collected
         };
         let now_str = now.to_rfc3339();
-        for item in &mut items {
-            tx.execute(
+        {
+            let mut upd_stmt = tx.prepare_cached(
                 "UPDATE learning_outbox
                  SET status = 'claimed', attempts = attempts + 1, updated_at = ?2
                  WHERE id = ?1",
-                params![item.id, now_str],
             )?;
-            item.status = OutboxStatus::Claimed;
-            item.attempts = item.attempts.saturating_add(1);
-            item.updated_at = now;
+            for item in &mut items {
+                upd_stmt.execute(params![&item.id, &now_str])?;
+                item.status = OutboxStatus::Claimed;
+                item.attempts = item.attempts.saturating_add(1);
+                item.updated_at = now;
+            }
         }
         tx.commit()?;
         Ok(items)
@@ -1400,60 +1419,57 @@ impl SessionStore {
 
 fn apply_additive_migrations(conn: &Connection) -> Result<()> {
     let current_version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure_column(
-        conn,
-        "conversation_turns",
-        "payload_blob",
-        "ALTER TABLE conversation_turns ADD COLUMN payload_blob BLOB",
-    )?;
-    ensure_column(
-        conn,
-        "conversation_turns",
-        "uncompressed_bytes",
-        "ALTER TABLE conversation_turns ADD COLUMN uncompressed_bytes INTEGER NOT NULL DEFAULT 0",
-    )?;
-    ensure_column(
-        conn,
-        "conversation_turns",
-        "compressed_bytes",
-        "ALTER TABLE conversation_turns ADD COLUMN compressed_bytes INTEGER NOT NULL DEFAULT 0",
-    )?;
-    ensure_column(
-        conn,
-        "conversation_turns",
-        "pinned",
-        "ALTER TABLE conversation_turns ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
-    )?;
-    ensure_column(
-        conn,
-        "conversation_turns",
-        "tombstoned_at",
-        "ALTER TABLE conversation_turns ADD COLUMN tombstoned_at TEXT",
-    )?;
-    ensure_column(
-        conn,
-        "conversation_turns",
-        "purge_after",
-        "ALTER TABLE conversation_turns ADD COLUMN purge_after TEXT",
-    )?;
-    ensure_column(
-        conn,
-        "conversation_summaries",
-        "source_turn_ids_json",
-        "ALTER TABLE conversation_summaries ADD COLUMN source_turn_ids_json TEXT NOT NULL DEFAULT '[]'",
-    )?;
-    ensure_column(
-        conn,
-        "conversation_summaries",
-        "source_revision",
-        "ALTER TABLE conversation_summaries ADD COLUMN source_revision INTEGER NOT NULL DEFAULT 1",
-    )?;
-    ensure_column(
-        conn,
-        "conversation_summaries",
-        "invalidated_at",
-        "ALTER TABLE conversation_summaries ADD COLUMN invalidated_at TEXT",
-    )?;
+    let turn_cols = table_columns(conn, "conversation_turns")?;
+    for (col, alter_sql) in [
+        (
+            "payload_blob",
+            "ALTER TABLE conversation_turns ADD COLUMN payload_blob BLOB",
+        ),
+        (
+            "uncompressed_bytes",
+            "ALTER TABLE conversation_turns ADD COLUMN uncompressed_bytes INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "compressed_bytes",
+            "ALTER TABLE conversation_turns ADD COLUMN compressed_bytes INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "pinned",
+            "ALTER TABLE conversation_turns ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "tombstoned_at",
+            "ALTER TABLE conversation_turns ADD COLUMN tombstoned_at TEXT",
+        ),
+        (
+            "purge_after",
+            "ALTER TABLE conversation_turns ADD COLUMN purge_after TEXT",
+        ),
+    ] {
+        if !turn_cols.iter().any(|name| name == col) {
+            conn.execute_batch(alter_sql)?;
+        }
+    }
+
+    let summary_cols = table_columns(conn, "conversation_summaries")?;
+    for (col, alter_sql) in [
+        (
+            "source_turn_ids_json",
+            "ALTER TABLE conversation_summaries ADD COLUMN source_turn_ids_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "source_revision",
+            "ALTER TABLE conversation_summaries ADD COLUMN source_revision INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "invalidated_at",
+            "ALTER TABLE conversation_summaries ADD COLUMN invalidated_at TEXT",
+        ),
+    ] {
+        if !summary_cols.iter().any(|name| name == col) {
+            conn.execute_batch(alter_sql)?;
+        }
+    }
 
     if current_version < SCHEMA_VERSION {
         let now_str = Utc::now().to_rfc3339();
@@ -1472,17 +1488,12 @@ fn apply_additive_migrations(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn ensure_column(conn: &Connection, table: &str, column: &str, alter_sql: &str) -> Result<()> {
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let exists = stmt
+    let cols = stmt
         .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .iter()
-        .any(|name| name == column);
-    if !exists {
-        conn.execute_batch(alter_sql)?;
-    }
-    Ok(())
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(cols)
 }
 
 fn encode_turn_content(content: &str, turn_id: RecordId, seq: u64) -> Result<(Vec<u8>, u64, u64)> {
